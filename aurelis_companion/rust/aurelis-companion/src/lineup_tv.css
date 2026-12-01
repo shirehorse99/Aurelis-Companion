@@ -1,6 +1,6 @@
 /* Channels page: a sidebar to choose the group, the group itself beside it. */
 main.tv-page { max-width: 86rem; }
-.tv-layout { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 1rem; align-items: start; margin-top: 1rem; }
+.tv-layout { display: grid; grid-template-columns: 19rem minmax(0, 1fr); gap: 1rem; align-items: start; margin-top: 1rem; }
 .tv-side { position: sticky; top: .5rem; max-height: calc(100vh - 1rem); overflow-y: auto; display: flex; flex-direction: column; gap: .6rem; padding: .75rem; background: var(--surface); border: 1px solid var(--border); border-radius: .75rem; }
 .side-field { display: grid; gap: .25rem; font-size: .85rem; color: var(--muted); }
 .side-field select { font: inherit; font-size: 1rem; color: CanvasText; padding: .4rem .5rem; border-radius: .4rem; border: 1px solid var(--border); background: Canvas; }
@@ -11,7 +11,9 @@ main.tv-page { max-width: 86rem; }
 .group-item.active { background: color-mix(in srgb, #3a7bd5 22%, Canvas); font-weight: 600; }
 .group-item.sub { padding-left: 1.4rem; font-size: .92rem; }
 .group-heading { display: flex; justify-content: space-between; padding: .5rem .55rem .2rem; font-size: .8rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-.count { color: var(--muted); font-size: .85em; font-variant-numeric: tabular-nums; }
+.count { color: var(--muted); font-size: .85em; font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+/* A group or folder name wraps between words, never letter by letter (the page allows breaks anywhere). */
+.group-item > span:first-child { min-width: 0; overflow-wrap: break-word; }
 .side-box { border-top: 1px solid var(--border); padding-top: .4rem; }
 .side-box summary { cursor: pointer; font-weight: 600; font-size: .92rem; padding: .2rem 0; }
 .country-list { list-style: none; margin: .25rem 0 0; padding: 0; display: grid; gap: 2px; }
@@ -98,10 +100,15 @@ body.saving .tv-list { opacity: .7; pointer-events: none; }
 .group-row.sub.depth-2 { padding-left: 1.8rem; }
 .group-row.sub.depth-3 { padding-left: 2.7rem; }
 .group-row .group-item.sub { padding-left: .55rem; }
-.group-row .tool { opacity: .35; min-width: 1.6rem; min-height: 1.6rem; }
+.group-row .tool { opacity: .35; min-width: 1.5rem; min-height: 1.6rem; padding: 0; flex: none; }
 .group-row:hover .tool, .group-row .tool:focus-visible, .group-row.active .tool { opacity: 1; }
 .lock { font-size: .75rem; opacity: .45; padding: 0 .3rem; cursor: help; }
 .group-add { margin-top: .4rem; font: inherit; text-align: left; padding: .4rem .55rem; border: 1px dashed var(--border); border-radius: .4rem; background: none; color: var(--muted); cursor: pointer; }
 .group-add:hover { color: CanvasText; border-color: CanvasText; }
 .empty-note { padding: 1rem .8rem; }
 @media (hover: none) { .group-row .tool { opacity: 1; } }
+
+/* Folding: an arrow before a category or folder that holds folders; a spacer keeps the rest aligned. */
+.twisty { flex: none; width: 1.3rem; min-height: 1.6rem; padding: 0; border: 0; border-radius: .3rem; background: none; color: var(--muted); font: inherit; font-size: .8rem; cursor: pointer; }
+.twisty:hover, .twisty:focus-visible { color: CanvasText; background: color-mix(in srgb, CanvasText 6%, Canvas); }
+.twisty.spacer { display: inline-block; cursor: default; }

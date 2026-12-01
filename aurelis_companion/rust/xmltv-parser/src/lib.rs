@@ -178,12 +178,14 @@ fn parse_timestamp_fast(raw: &str) -> Option<i64> {
     let days = days_from_civil(year, month, day);
     let mut millis = days * 86_400_000 + hour * 3_600_000 + min * 60_000 + sec * 1000;
 
-    if t.len() >= 20 {
-        let bytes = t.as_bytes();
-        let sign_char = *bytes.get(15)?;
-        let sign: i64 = if sign_char == b'+' { -1 } else { 1 };
-        let off_hour: i64 = t.get(16..18)?.parse().ok()?;
-        let off_min: i64 = t.get(18..20)?.parse().ok()?;
+    // The space before the offset is optional in XMLTV; `20261128190000+0100` used to be read
+    // as UTC. Same rule as XmltvParser.kt's parseTimestampFast.
+    let rest = t.get(14..)?.trim_start();
+    let rb = rest.as_bytes();
+    if rb.len() >= 5 && (rb[0] == b'+' || rb[0] == b'-') && rb[1..5].iter().all(|b| b.is_ascii_digit()) {
+        let sign: i64 = if rb[0] == b'+' { -1 } else { 1 };
+        let off_hour: i64 = rest.get(1..3)?.parse().ok()?;
+        let off_min: i64 = rest.get(3..5)?.parse().ok()?;
         millis += sign * (off_hour * 3_600_000 + off_min * 60_000);
     }
     Some(millis)
@@ -861,6 +863,18 @@ mod tests {
         assert_eq!(strip_glued_new_marker("NewsWatch".into()), "NewsWatch");
         assert_eq!(strip_glued_new_marker("New Tricks".into()), "New Tricks");
         assert_eq!(strip_glued_new_marker("New".into()), "New");
+    }
+
+    #[test]
+    fn offset_without_a_space_is_applied() {
+        assert_eq!(
+            parse_timestamp_fast("20260101120000+0100"),
+            parse_timestamp_fast("20260101120000 +0100"),
+        );
+        assert_ne!(
+            parse_timestamp_fast("20260101120000+0100"),
+            parse_timestamp_fast("20260101120000"),
+        );
     }
 
     #[test]

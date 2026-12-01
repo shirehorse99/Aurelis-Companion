@@ -1,6 +1,6 @@
 [package]
 name = "aurelis-companion"
-version = "0.1.27"
+version = "0.1.35"
 edition = "2021"
 description = "Aurelis Companion: an optional helper server for Aurelis TV boxes (Home Assistant add-on and Docker image)."
 
@@ -12,7 +12,7 @@ path = "src/main.rs"
 companion-protocol = { path = "../companion-protocol" }
 aurelis-heuristics = { path = "../aurelis-heuristics" }
 tokio = { workspace = true, features = ["io-util", "sync", "process"] }
-axum = { workspace = true }
+axum = { workspace = true, features = ["form"] }
 sysinfo = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

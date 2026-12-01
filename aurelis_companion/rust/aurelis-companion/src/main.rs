@@ -5,6 +5,7 @@ mod ai_failure;
 mod auth;
 mod betfair_relay;
 mod bundle_store;
+mod sources_ui;
 mod config;
 mod dvr;
 mod glm_jwt;
@@ -80,6 +81,18 @@ async fn card(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// May this request see the pairing code and press Unpair? See `status_page::is_operator`.
+/// Refuses a caller whose address is public. See the router: the unauthenticated `/v1` routes.
+async fn require_private_network(req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(a)| a.ip());
+    // No connection info is the in-process test router; the server always records it.
+    if let Some(ip) = peer {
+        if !status_page::is_lineup_editor(Some(ip), req.headers().contains_key("x-ingress-path")) {
+            return (StatusCode::FORBIDDEN, "this Companion answers its home network only").into_response();
+        }
+    }
+    next.run(req).await
+}
+
 fn operator_request(peer: Option<ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> bool {
     status_page::is_operator(peer.map(|ConnectInfo(a)| a.ip()), headers.contains_key("x-ingress-path"))
 }
@@ -874,11 +887,17 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/lineup/channels", get(lineup::handle_get_channels))
         .route("/v1/lineup/channels/report", post(lineup::handle_report_channels))
         .route("/v1/lineup/assign_numbers", post(lineup::handle_assign_numbers))
+        // These routes carry no household proof (Home Assistant automations and the televisions'
+        // plain calls use them), so at least the caller must be on a private network: a queued TV
+        // command, a pushed on-screen alert or a lineup change from a public address is refused.
+        .layer(middleware::from_fn(require_private_network))
         .merge(authed)
         .layer(middleware::from_fn(require_known_version));
     Router::new()
         .route("/", get(status))
         .route("/lineup", get(lineup_view))
+        .route("/sources", get(sources_ui::get))
+        .route("/ui/source", post(sources_ui::post).layer(DefaultBodyLimit::max(24 * 1024)))
         .route("/ui/pause", post(pause))
         .route("/ui/unpair", post(ui_unpair))
         .route("/ui/toggle_notifications", post(toggle_notifications))

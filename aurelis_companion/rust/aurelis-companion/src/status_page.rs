@@ -64,6 +64,8 @@ pub fn render(view: &PageView, operator: bool) -> String {
     h.push_str("<nav class=\"nav-tabs\">");
     h.push_str("<a href=\"./\" class=\"nav-tab active\">System Status</a>");
     h.push_str("<a href=\"lineup\" class=\"nav-tab\">Channels</a>");
+    h.push_str("<a href=\"lineup?view=table\" class=\"nav-tab\">Spreadsheet view</a>");
+    h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a>");
     h.push_str("</nav>");
 
     let state_line = match &c.busy_reason {
@@ -105,16 +107,17 @@ pub fn render(view: &PageView, operator: bool) -> String {
         const ACTIVITY_PREVIEW: usize = 8;
         let mut jobs = view.jobs.iter().collect::<Vec<_>>();
         jobs.sort_by_key(|(at, _)| *at);
-        let mut newest = jobs.into_iter().rev();
+        let merged = merge_repeats(jobs.into_iter().rev().map(|(at, line)| (at, line)));
+        let mut newest = merged.into_iter();
         h.push_str("<ul class=\"activity\">");
-        for (at, line) in newest.by_ref().take(ACTIVITY_PREVIEW) {
-            h.push_str(&format!("<li><time>{}</time> · {}</li>", crate::guide_store::iso_utc(*at), escape(line)));
+        for (at, line, times) in newest.by_ref().take(ACTIVITY_PREVIEW) {
+            h.push_str(&activity_item(at, line, times));
         }
         h.push_str("</ul>");
         if newest.len() > 0 {
             h.push_str(&format!("<details><summary>Show {} older entries</summary><ul class=\"activity\">", newest.len()));
-            for (at, line) in newest {
-                h.push_str(&format!("<li><time>{}</time> · {}</li>", crate::guide_store::iso_utc(*at), escape(line)));
+            for (at, line, times) in newest {
+                h.push_str(&activity_item(at, line, times));
             }
             h.push_str("</ul></details>");
         }
@@ -125,7 +128,7 @@ pub fn render(view: &PageView, operator: bool) -> String {
         if view.devices.is_empty() {
             h.push_str("<p>No devices have checked in since Companion started.</p>");
         } else {
-            h.push_str("<table><tr><th>Device</th><th>Network</th><th>Lineup sync</th><th>Last Aurelis check-in (UTC)</th></tr>");
+            h.push_str("<table><tr><th>Device</th><th>Network</th><th>Lineup sync</th><th>Last Aurelis check-in</th></tr>");
             let mut devices = view.devices.iter().collect::<Vec<_>>();
             devices.sort_by_key(|device| std::cmp::Reverse(device.last_seen_ms));
             for device in devices {
@@ -145,8 +148,8 @@ pub fn render(view: &PageView, operator: bool) -> String {
                     ),
                     _ => "<span class=\"job-meta\">Not synced yet</span>".to_string(),
                 };
-                h.push_str(&format!("<tr><td>{}</td><td>{network}</td><td>{sync_cell}</td><td><time>{}</time></td></tr>",
-                    escape(&device.name), crate::guide_store::iso_utc(device.last_seen_ms)));
+                h.push_str(&format!("<tr><td>{}</td><td>{network}</td><td>{sync_cell}</td><td>{}</td></tr>",
+                    escape(&device.name), when(device.last_seen_ms)));
             }
             h.push_str("</table>");
         }
@@ -172,17 +175,17 @@ pub fn render(view: &PageView, operator: bool) -> String {
     }
 
     let held = match c.household_bundle_at_ms {
-        Some(ms) => format!("captured {}", crate::guide_store::iso_utc(ms as i64)),
+        Some(ms) => format!("captured {}", when(ms as i64)),
         None => "none yet".to_string(),
     };
-    h.push_str(&format!("<p>Household settings held: {}</p>", escape(&held)));
+    h.push_str(&format!("<p>Household settings held: {held}</p>"));
 
     h.push_str("</section><section><h2>This machine</h2><table>");
     let row = |k: &str, v: String| format!("<tr><th>{}</th><td>{}</td></tr>", escape(k), escape(&v));
     h.push_str(&row("Machine", c.host.label.clone()));
     h.push_str(&row("Architecture", c.host.arch.clone()));
-    h.push_str(&row("Memory", format!("{} MB free of {} MB", c.host.free_ram_mb, c.host.ram_mb)));
-    h.push_str(&row("Disk free", format!("{} MB", c.host.disk_free_mb)));
+    h.push_str(&row("Memory", format!("{} free of {}", size_mb(c.host.free_ram_mb), size_mb(c.host.ram_mb))));
+    h.push_str(&row("Disk free", size_mb(c.host.disk_free_mb)));
     h.push_str(&row("On an SD card", yes_no(c.host.on_sd_card).to_string()));
     h.push_str(&row("Speed score", format!("{} MB/s", c.host.bench_score)));
     h.push_str(&row("Version", c.version.clone()));
@@ -206,11 +209,11 @@ pub fn render(view: &PageView, operator: bool) -> String {
     h.push_str(&format!("<p>{}</p>", escape(&betfair_line(view))));
 
     h.push_str("</section><section><h2>Disk use</h2><table>");
-    h.push_str(&row("Budget", format!("{} MB", c.disk.budget_mb)));
-    h.push_str(&row("AI answers", format!("{} MB", c.disk.used_mb.ai)));
-    h.push_str(&row("Guides", format!("{} MB", c.disk.used_mb.guide)));
-    h.push_str(&row("Pictures", format!("{} MB", c.disk.used_mb.picture)));
-    h.push_str(&row("DVR", format!("{} MB", c.disk.used_mb.dvr)));
+    h.push_str(&row("Budget", size_mb(c.disk.budget_mb)));
+    h.push_str(&row("AI answers", size_mb(c.disk.used_mb.ai)));
+    h.push_str(&row("Guides", size_mb(c.disk.used_mb.guide)));
+    h.push_str(&row("Pictures", size_mb(c.disk.used_mb.picture)));
+    h.push_str(&row("DVR", size_mb(c.disk.used_mb.dvr)));
     h.push_str("</table>");
 
     h.push_str("</section><section><h2>DVR Recordings</h2>");
@@ -287,53 +290,35 @@ pub fn render(view: &PageView, operator: bool) -> String {
         for (id, name, status) in &view.guides {
             let short_id: String = id.chars().take(12).collect();
             let label = if name.is_empty() { short_id.as_str() } else { name.as_str() };
-            h.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>", escape(label), escape(status)));
+            h.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>", escape(label), escape(&grouped_in(status))));
         }
         h.push_str("</table>");
     }
 
     h.push_str("</section><section><h2>Master Switches</h2>");
-    h.push_str("<table><tr><th>Master Switch</th><th>State</th><th>Action</th></tr>");
-    
-    let notif_label = if view.notifications_enabled { "Turn Off" } else { "Turn On" };
-    let notif_state = if view.notifications_enabled { "ON" } else { "OFF" };
-    let notif_form = if operator {
-        format!("<form method=\"post\" action=\"ui/toggle_notifications\"><button type=\"submit\">{notif_label}</button></form>")
+    h.push_str(if operator {
+        "<table><tr><th>Master Switch</th><th>State</th><th></th></tr>"
     } else {
-        notif_state.to_string()
+        "<table><tr><th>Master Switch</th><th>State</th></tr>"
+    });
+    // Only Home Assistant (or this machine) may press a switch; elsewhere the row shows its state alone.
+    let switch_row = |name: &str, on: bool, action: &str| {
+        let state = if on { "<span class=\"badge done\">On</span>" } else { "<span class=\"badge\">Off</span>" };
+        if operator {
+            let label = if on { "Turn off" } else { "Turn on" };
+            format!("<tr><td>{name}</td><td>{state}</td><td><form method=\"post\" action=\"ui/{action}\"><button type=\"submit\">{label}</button></form></td></tr>")
+        } else {
+            format!("<tr><td>{name}</td><td>{state}</td></tr>")
+        }
     };
-    h.push_str(&format!("<tr><td>Camera & Doorbell Notifications</td><td><strong>{}</strong></td><td>{}</td></tr>", notif_state, notif_form));
-
-    let dedup_label = if view.suppress_cctv_duplicates { "Turn Off" } else { "Turn On" };
-    let dedup_state = if view.suppress_cctv_duplicates { "ON" } else { "OFF" };
-    let dedup_form = if operator {
-        format!("<form method=\"post\" action=\"ui/toggle_cctv_dedup\"><button type=\"submit\">{dedup_label}</button></form>")
-    } else {
-        dedup_state.to_string()
-    };
-    h.push_str(&format!("<tr><td>CCTV Duplicate Alert Suppression</td><td><strong>{}</strong></td><td>{}</td></tr>", dedup_state, dedup_form));
-
-    let skip_label = if view.catchup_ad_skip_enabled { "Turn Off" } else { "Turn On" };
-    let skip_state = if view.catchup_ad_skip_enabled { "ON" } else { "OFF" };
-    let skip_form = if operator {
-        format!("<form method=\"post\" action=\"ui/toggle_catchup_ad_skip\"><button type=\"submit\">{skip_label}</button></form>")
-    } else {
-        skip_state.to_string()
-    };
-    h.push_str(&format!("<tr><td>Catch-Up Advert Skipping Master</td><td><strong>{}</strong></td><td>{}</td></tr>", skip_state, skip_form));
-
-    let handoff_label = if view.catchup_live_handoff_enabled { "Turn Off" } else { "Turn On" };
-    let handoff_state = if view.catchup_live_handoff_enabled { "ON" } else { "OFF" };
-    let handoff_form = if operator {
-        format!("<form method=\"post\" action=\"ui/toggle_catchup_live_handoff\"><button type=\"submit\">{handoff_label}</button></form>")
-    } else {
-        handoff_state.to_string()
-    };
-    h.push_str(&format!("<tr><td>Catch-Up Live Handoff Master</td><td><strong>{}</strong></td><td>{}</td></tr>", handoff_state, handoff_form));
+    h.push_str(&switch_row("Camera &amp; doorbell notifications", view.notifications_enabled, "toggle_notifications"));
+    h.push_str(&switch_row("CCTV duplicate alert suppression", view.suppress_cctv_duplicates, "toggle_cctv_dedup"));
+    h.push_str(&switch_row("Catch-up advert skipping", view.catchup_ad_skip_enabled, "toggle_catchup_ad_skip"));
+    h.push_str(&switch_row("Catch-up live handoff", view.catchup_live_handoff_enabled, "toggle_catchup_live_handoff"));
     h.push_str("</table>");
 
     h.push_str("</section><section><h2>Channel Lineup & Household Overrides</h2>");
-    h.push_str(&format!("<p>Total channels known: <strong>{}</strong> · Active overrides: <strong>{}</strong></p>", view.lineup_channels_count, view.lineup_overrides_count));
+    h.push_str(&format!("<p>Total channels known: <strong>{}</strong> · Active overrides: <strong>{}</strong></p>", grouped(view.lineup_channels_count as u64), grouped(view.lineup_overrides_count as u64)));
     h.push_str("<p><a href=\"lineup\" class=\"nav-tab active\" style=\"display:inline-block; font-size: 0.95rem;\">Open the channel editor →</a></p>");
 
     h.push_str("</section><section><h2>Pause</h2>");
@@ -349,7 +334,9 @@ pub fn render(view: &PageView, operator: bool) -> String {
         h.push_str("<p>Pause and resume only from Home Assistant or this machine.</p>");
     }
 
-    h.push_str("</section></div></main></body></html>");
+    h.push_str("</section></div></main>");
+    h.push_str(LOCAL_TIMES_SCRIPT);
+    h.push_str("</body></html>");
     h
 }
 
@@ -462,6 +449,7 @@ pub fn render_lineup_with_flash(
     h.push_str("<a href=\"./\" class=\"nav-tab\">System Status</a>");
     h.push_str("<a href=\"lineup\" class=\"nav-tab\">Channels</a>");
     h.push_str("<a href=\"lineup?view=table\" class=\"nav-tab active\">Spreadsheet view</a>");
+    h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a>");
     h.push_str("</nav>");
 
     if let Some(notice) = flash {
@@ -582,9 +570,9 @@ pub fn render_lineup_with_flash(
     h.push_str("<p><strong>For bulk changes and backups.</strong> To order channels and see them as the televisions do, use <a href=\"lineup\">Channels</a>.</p>");
     h.push_str("<p>Manage household channel assignments, permanent country/category moves, and dial numbers across all Aurelis TV boxes.</p>");
     h.push_str("<div class=\"stats-row\">");
-    h.push_str(&format!("<span class=\"stat-chip\">Channels reported: <strong>{total_count}</strong></span>"));
-    h.push_str(&format!("<span class=\"stat-chip\">Active overrides: <strong>{overrides_count}</strong></span>"));
-    h.push_str(&format!("<span class=\"stat-chip\">Matching filter: <strong>{total}</strong></span>"));
+    h.push_str(&format!("<span class=\"stat-chip\">Channels reported: <strong>{}</strong></span>", grouped(total_count as u64)));
+    h.push_str(&format!("<span class=\"stat-chip\">Active overrides: <strong>{}</strong></span>", grouped(overrides_count as u64)));
+    h.push_str(&format!("<span class=\"stat-chip\">Matching filter: <strong>{}</strong></span>", grouped(total as u64)));
     h.push_str("</div>");
 
     if !view.devices.is_empty() {
@@ -1050,6 +1038,84 @@ fn state_name(state: crate::ai_jobs::JobState) -> &'static str {
     }
 }
 
+/// `577754` -> `577,754`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Groups every run of five or more digits in a stored line (`parsed 577754 programmes` ->
+/// `parsed 577,754 programmes`), leaving years and short numbers alone.
+fn grouped_in(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        match (run.len() >= 5).then(|| run.parse::<u64>().ok()).flatten() {
+            Some(n) => out.push_str(&grouped(n)),
+            None => out.push_str(run),
+        }
+        run.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            run.push(ch);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// A size given in MB, in GB once it passes 1 GB: `260 MB`, `21.6 GB`.
+fn size_mb(mb: u64) -> String {
+    if mb < 1024 {
+        format!("{mb} MB")
+    } else {
+        format!("{:.1} GB", mb as f64 / 1024.0)
+    }
+}
+
+/// A moment as a `<time>`: UTC in the markup, turned into the viewer's own clock by the page's
+/// script (`Today 21:30`, `Yesterday 15:09`, `22 Nov 15:09`), with the full time on hover.
+fn when(ms: i64) -> String {
+    let iso = crate::guide_store::iso_utc(ms);
+    format!("<time datetime=\"{iso}\">{iso}</time>")
+}
+
+const LOCAL_TIMES_SCRIPT: &str = "<script>(()=>{const now=new Date();const day=(d)=>d.toDateString();\
+const yest=new Date(now);yest.setDate(now.getDate()-1);\
+for(const t of document.querySelectorAll('time[datetime]')){const d=new Date(t.dateTime);if(isNaN(d))continue;\
+const hm=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});\
+t.textContent=day(d)===day(now)?'Today '+hm:day(d)===day(yest)?'Yesterday '+hm:d.toLocaleDateString([],{day:'numeric',month:'short'})+' '+hm;\
+t.title=d.toLocaleString();}})();</script>";
+
+/// Activity lines with the same words one after another, as one line with a count: five
+/// "Order saved" in a minute are one entry `×5`, timed at the newest.
+fn merge_repeats<'a>(lines: impl Iterator<Item = (&'a i64, &'a String)>) -> Vec<(i64, &'a str, usize)> {
+    let mut out: Vec<(i64, &str, usize)> = Vec::new();
+    for (at, line) in lines {
+        match out.last_mut() {
+            Some((_, last, n)) if *last == line.as_str() => *n += 1,
+            _ => out.push((*at, line.as_str(), 1)),
+        }
+    }
+    out
+}
+
+fn activity_item(at: i64, line: &str, times: usize) -> String {
+    let times = if times > 1 { format!(" <span class=\"badge\">×{times}</span>") } else { String::new() };
+    format!("<li>{} · {}{times}</li>", when(at), escape(line))
+}
+
 /// How long ago a job was handed over: `under a minute`, `12 min`, `3 h`, `2 d`.
 fn age(now_ms: i64, then_ms: u64) -> String {
     let mins = (now_ms.max(0) as u64).saturating_sub(then_ms) / 60_000;
@@ -1121,13 +1187,32 @@ mod tests {
     use crate::state::{test_config, test_state};
 
     #[test]
+    fn numbers_sizes_and_repeats_read_plainly() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(3169), "3,169");
+        assert_eq!(grouped(577754), "577,754");
+        assert_eq!(grouped(1234567), "1,234,567");
+        assert_eq!(grouped_in("parsed 577754 programmes in 5 s"), "parsed 577,754 programmes in 5 s");
+        assert_eq!(grouped_in("since 2026, 31162 rows"), "since 2026, 31,162 rows", "a year is left alone");
+        assert_eq!(size_mb(260), "260 MB");
+        assert_eq!(size_mb(22162), "21.6 GB");
+        let lines = [(5, "Order saved".to_string()), (4, "Order saved".to_string()), (3, "Saved Mysteryx.".to_string()), (2, "Order saved".to_string())];
+        let merged = merge_repeats(lines.iter().map(|(at, line)| (at, line)));
+        assert_eq!(merged, vec![(5, "Order saved", 2), (3, "Saved Mysteryx.", 1), (2, "Order saved", 1)]);
+        assert!(when(0).starts_with("<time datetime=\"1970-01-01T00:00:00Z\">"));
+    }
+
+    #[test]
     fn page_is_titled_and_uses_only_relative_urls() {
         let s = test_state(test_config());
         let html = render(&s.page_view(), true);
         assert!(html.contains("<title>Aurelis Companion</title>"));
         assert!(html.contains("action=\"ui/pause\""));
         assert!(!html.contains("href=\"/") && !html.contains("action=\"/") && !html.contains("src="));
-        assert!(!html.contains("<script"));
+        // One script only: it turns UTC times into the viewer's clock. Without it the page still reads (UTC).
+        assert_eq!(html.matches("<script").count(), 1);
+        assert!(html.contains(LOCAL_TIMES_SCRIPT));
     }
 
     #[test]

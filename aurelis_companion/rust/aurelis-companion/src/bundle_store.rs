@@ -56,9 +56,9 @@ impl BundleMeta {
 }
 
 #[derive(Clone, Copy)]
-struct OwnershipWrite {
-    expected_revision: u64,
-    companion_owned: bool,
+pub(crate) struct OwnershipWrite {
+    pub(crate) expected_revision: u64,
+    pub(crate) companion_owned: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -148,7 +148,7 @@ impl BundleStore {
 
     /// Replaces the held copy. `still_paired` is asked under the lock, so a put cannot land after
     /// an unpair has taken the household away. `check_floor` is the host's disk floor.
-    async fn put(
+    pub(crate) async fn put(
         &self,
         sealed: Vec<u8>,
         captured_at_ms: u64,
@@ -409,6 +409,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn home_assistant_sources_edit_revisions_without_disclosing_credentials() {
+        let r = rig();
+        let initial = serde_json::json!({
+            "v": 3, "at": 10, "master": true, "sources": [], "keys": {"TEST": "existing-secret"},
+            "unknownFutureSetting": true
+        });
+        let seal_json = |value: &serde_json::Value| b64(&seal::seal(value.to_string().as_bytes(), &SECRET));
+        assert_eq!(r.put(seal_json(&initial).as_bytes(), 10).await.0, StatusCode::OK);
+        let mut owned = initial.clone();
+        owned["at"] = 11.into();
+        assert_eq!(r.authed("PUT", &format!("{OWNERSHIP_PATH}?capturedAtMs=11&expectedRevision=10&owner=companion"), seal_json(&owned).as_bytes()).await.0, StatusCode::OK);
+        let browser = |method: &str, path: &str, body: String, ip: &str, origin: &str| {
+            Request::builder().method(method).uri(path)
+                .extension(axum::extract::ConnectInfo(ip.parse::<std::net::SocketAddr>().unwrap()))
+                .header("host", "companion.local")
+                .header("origin", origin)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(body)).unwrap()
+        };
+        let add = "action=add&revision=11&kind=plex&name=Films&address=https%3A%2F%2Fplex.invalid&password=private-token";
+        assert_eq!(r.send(browser("POST", "/ui/source", add.into(), "192.168.1.20:8765", "http://companion.local")).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(r.send(browser("POST", "/ui/source", add.into(), "127.0.0.1:8765", "http://unrelated.invalid")).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(r.send(browser("POST", "/ui/source", add.into(), "127.0.0.1:8765", "http://companion.local")).await.0, StatusCode::SEE_OTHER);
+        assert_eq!(r.send(browser("POST", "/ui/source", add.into(), "127.0.0.1:8765", "http://companion.local")).await.0, StatusCode::CONFLICT);
+        let (status, headers, page) = r.send(browser("GET", "/sources", String::new(), "127.0.0.1:8765", "http://companion.local")).await;
+        let page = String::from_utf8(page).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("default-src 'none'") && csp.contains("form-action 'self'"));
+        assert!(page.contains("Films") && page.contains("Remove from household"));
+        assert!(!page.contains("private-token") && !page.contains("plex.invalid") && !page.contains("existing-secret"));
+        let (sealed, meta) = r.state.bundle.get().await.unwrap().unwrap();
+        let added: serde_json::Value = serde_json::from_slice(&seal::open(&unb64(std::str::from_utf8(&sealed).unwrap()).unwrap(), &SECRET).unwrap()).unwrap();
+        assert_eq!(added["sources"][0]["p"], "private-token");
+        let id = added["sources"][0]["id"].as_str().unwrap();
+        let remove = format!("action=remove&revision={}&id={id}", meta.captured_at_ms);
+        assert_eq!(r.send(browser("POST", "/ui/source", remove, "127.0.0.1:8765", "http://companion.local")).await.0, StatusCode::SEE_OTHER);
+        let (sealed, _) = r.state.bundle.get().await.unwrap().unwrap();
+        let removed: serde_json::Value = serde_json::from_slice(&seal::open(&unb64(std::str::from_utf8(&sealed).unwrap()).unwrap(), &SECRET).unwrap()).unwrap();
+        assert_eq!(removed["sources"], serde_json::json!([]));
+        assert_eq!(removed["removed"][0]["id"], id);
+        assert_eq!(removed["keys"]["TEST"], "existing-secret");
+        assert_eq!(removed["unknownFutureSetting"], true);
+    }
+
     /// Stands in for `HouseholdCipher.sealText(payload, secret)`: any bytes the Companion must not read.
     fn bundle_bytes(tag: u8) -> Vec<u8> {
         seal::seal(format!("{{\"secret-ish\":\"{tag}\",\"apiKey\":\"sk-must-never-be-read\"}}").as_bytes(), &SECRET)
@@ -534,7 +583,7 @@ mod tests {
         r.put(&bundle_bytes(1), 1_700_000_000_000).await;
         assert_eq!(r.state.card().household_bundle_at_ms, Some(1_700_000_000_000));
         let page = crate::status_page::render(&r.state.page_view(), false);
-        assert!(page.contains("Household settings held: captured 2023-11-14T22:13:20Z"), "{page}");
+        assert!(page.contains("Household settings held: captured <time datetime=\"2023-11-14T22:13:20Z\">2023-11-14T22:13:20Z</time>"), "{page}");
         let none = crate::status_page::render(&rig().state.page_view(), false);
         assert!(none.contains("Household settings held: none yet"), "{none}");
         // It survives a restart (opened again from the folder).

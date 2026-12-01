@@ -120,6 +120,34 @@
     return v === null ? null : v.trim();
   }
 
+  // Folding in the side list. A category or folder that holds folders has an arrow; it starts folded
+  // unless the open tab is inside it, and what the owner folds or unfolds is remembered in this
+  // browser. The tab that is open is never hidden: its parents are always drawn unfolded.
+  const FOLD_KEY = "aurelis-lineup-fold:";
+  const foldSaved = (id) => { try { return localStorage.getItem(FOLD_KEY + id); } catch (e) { return null; } };
+  const foldSave = (id, open) => { try { localStorage.setItem(FOLD_KEY + id, open ? "1" : "0"); } catch (e) { /* private window: folds for this visit only */ } };
+  const foldMemory = {};
+  function isUnfolded(key, folder) {
+    const id = key + (folder ? "::" + folder : "");
+    const activeFolder = (data.tab && data.tab.group === key) ? (data.tab.folder || "") : null;
+    if (activeFolder !== null && (folder ? activeFolder.startsWith(folder + "::") : activeFolder !== "")) return true;
+    const saved = id in foldMemory ? foldMemory[id] : foldSaved(id);
+    return saved === "1";
+  }
+  function setUnfolded(key, folder, open) {
+    const id = key + (folder ? "::" + folder : "");
+    foldMemory[id] = open ? "1" : "0";
+    foldSave(id, open);
+    drawPickers();
+  }
+  function twisty(key, folder, name, hasChildren) {
+    if (!hasChildren) return el("span", { class: "twisty spacer", "aria-hidden": "true" });
+    const open = isUnfolded(key, folder);
+    return el("button", { type: "button", class: "twisty", "aria-expanded": open ? "true" : "false",
+      title: (open ? "Fold " : "Unfold ") + name, "aria-label": (open ? "Fold " : "Unfold ") + name,
+      onclick: (e) => { e.stopPropagation(); setUnfolded(key, folder, !open); } }, open ? "▾" : "▸");
+  }
+
   // The side list: every category as the televisions list it, its folders under it. Built-in
   // categories carry a padlock; the household's own can be renamed and deleted, and any
   // category can hold folders.
@@ -178,15 +206,34 @@
       // With folders, the category's own row opens the channels in no folder, so it counts those.
       const own = folders.length ? count(root) : total;
       const head = el("div", { class: "group-row" + (isActive(key, null) ? " active" : "") },
+        twisty(key, null, label, folders.length > 0),
         el("button", { type: "button", class: "group-item" + (isActive(key, null) ? " active" : "") + (folders.length ? " parent" : ""), "aria-current": isActive(key, null) ? "true" : false, onclick: () => open(key, null),
           title: folders.length ? total + " in all; " + own + " in no folder" : null },
           el("span", { text: label }), el("span", { class: "count", text: folders.length ? own + " of " + total : String(total) })),
         ...tools);
       items.push(head);
       options.push(el("option", { value: JSON.stringify([key, ""]), selected: isActive(key, null), text: label + " (" + total + ")" }));
+      // A folder is drawn under the nearest ancestor that is listed. With none listed (this country has
+      // "EFL::National League" but no "EFL"), it sits at the top and names its path, so it never looks
+      // as if it were inside the folder drawn above it.
+      const drawnDepth = {};
+      const categoryOpen = folders.length > 0 && isUnfolded(key, null);
       for (const folder of folders) {
         const t = tabs.find((x) => x.folder === folder);
         const depth = folder.split("::").length;
+        let anc = folder.includes("::") ? folder.slice(0, folder.lastIndexOf("::")) : null;
+        while (anc && !folders.includes(anc)) anc = anc.includes("::") ? anc.slice(0, anc.lastIndexOf("::")) : null;
+        const shownDepth = anc ? drawnDepth[anc] + 1 : 1;
+        drawnDepth[folder] = shownDepth;
+        const shownName = anc ? folderLabel(folder.slice(anc.length + 2)) : folderLabel(folder);
+        // The drop-down (narrow screens) always lists every folder; only the side list folds.
+        options.push(el("option", { value: JSON.stringify([key, folder]), selected: isActive(key, folder), text: label + " / " + folderLabel(folder) + " (" + count(t) + ")" }));
+        let shown = categoryOpen;
+        for (let a = anc; shown && a; a = a.includes("::") ? a.slice(0, a.lastIndexOf("::")) : null) {
+          if (folders.includes(a) && !isUnfolded(key, a)) shown = false;
+        }
+        if (!shown) continue;
+        const hasChildren = folders.some((f) => f.startsWith(folder + "::"));
         const editable = editor && (key === "SPORT_EXTRA" || listed.includes(folder)) && key !== "OTHERS";
         const ftools = [];
         if (editable) {
@@ -206,11 +253,12 @@
             if (name) groupsCall("addFolder", { category: key, path: folder, name });
           }));
         }
-        items.push(el("div", { class: "group-row sub depth-" + depth + (isActive(key, folder) ? " active" : "") },
-          el("button", { type: "button", class: "group-item sub" + (isActive(key, folder) ? " active" : ""), "aria-current": isActive(key, folder) ? "true" : false, onclick: () => open(key, folder) },
-            el("span", { text: leaf(folder) }), el("span", { class: "count", text: String(count(t)) })),
+        items.push(el("div", { class: "group-row sub depth-" + shownDepth + (isActive(key, folder) ? " active" : "") },
+          twisty(key, folder, shownName, hasChildren),
+          el("button", { type: "button", class: "group-item sub" + (isActive(key, folder) ? " active" : ""), "aria-current": isActive(key, folder) ? "true" : false, onclick: () => open(key, folder),
+            title: shownName === folderLabel(folder) ? null : folderLabel(folder) },
+            el("span", { text: shownName }), el("span", { class: "count", text: String(count(t)) })),
           ...ftools));
-        options.push(el("option", { value: JSON.stringify([key, folder]), selected: isActive(key, folder), text: label + " / " + folderLabel(folder) + " (" + count(t) + ")" }));
       }
     }
     if (editor) {

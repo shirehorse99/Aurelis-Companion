@@ -47,12 +47,12 @@ quick-xml = "0.42"
 unicode-normalization = "0.1"
 sha1 = "0.11"
 rayon = "1"
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 hmac = "0.12"
 sha2 = "0.10"
 rand = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 spake2 = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "fs", "signal"] }
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }

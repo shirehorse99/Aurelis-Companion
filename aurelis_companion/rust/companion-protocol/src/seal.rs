@@ -11,7 +11,38 @@ pub const ITERATIONS: u32 = 10_000;
 
 /// PBKDF2-HMAC-SHA256 over the secret's lowercase hex rendering (64 ASCII bytes),
 /// exactly as `HouseholdCipher.deriveKey` feeds `PBEKeySpec`.
+/// Derived keys by (secret, salt), in memory, bounded. A television polls the Companion every three
+/// seconds, and every request and reply ran a 10,000-round PBKDF2 — about 60% of an idle stick's
+/// CPU (simpleperf on `.16`, 28 Nov 2026). Reusing a sealing salt for a while (see [`seal`]) and
+/// remembering the keys it gives makes each of those one HMAC-free cache read.
+static KEY_CACHE: std::sync::Mutex<Option<std::collections::HashMap<([u8; 32], Vec<u8>), [u8; 32]>>> =
+    std::sync::Mutex::new(None);
+const KEY_CACHE_MAX: usize = 64;
+
+/// How long one sealing salt serves before a fresh one is drawn. The IV stays random per message.
+const SALT_REUSE: std::time::Duration = std::time::Duration::from_secs(600);
+static SEAL_SALT: std::sync::Mutex<Option<([u8; 32], [u8; SALT_BYTES], std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
 pub(crate) fn derive_key(secret: &[u8; 32], salt: &[u8]) -> [u8; 32] {
+    let cache_key = (*secret, salt.to_vec());
+    if let Ok(guard) = KEY_CACHE.lock() {
+        if let Some(key) = guard.as_ref().and_then(|m| m.get(&cache_key)) {
+            return *key;
+        }
+    }
+    let key = derive_key_uncached(secret, salt);
+    if let Ok(mut guard) = KEY_CACHE.lock() {
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if map.len() >= KEY_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(cache_key, key);
+    }
+    key
+}
+
+fn derive_key_uncached(secret: &[u8; 32], salt: &[u8]) -> [u8; 32] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = [0u8; 64];
     for (i, b) in secret.iter().enumerate() {
@@ -23,13 +54,31 @@ pub(crate) fn derive_key(secret: &[u8; 32], salt: &[u8]) -> [u8; 32] {
     key
 }
 
-/// Seal `plain` under `secret` with a fresh salt and IV.
+/// Seal `plain` under `secret`: a random IV per message, and a salt (so a derived key) reused for
+/// up to [`SALT_REUSE`] per secret — the same rule as the television's `HouseholdCipher.seal`.
 pub fn seal(plain: &[u8], secret: &[u8; 32]) -> Vec<u8> {
-    let mut salt = [0u8; SALT_BYTES];
+    let salt = current_salt(secret);
     let mut iv = [0u8; IV_BYTES];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
     rand::rngs::OsRng.fill_bytes(&mut iv);
     seal_with(plain, secret, &salt, &iv)
+}
+
+fn current_salt(secret: &[u8; 32]) -> [u8; SALT_BYTES] {
+    let now = std::time::Instant::now();
+    if let Ok(mut guard) = SEAL_SALT.lock() {
+        if let Some((held_for, salt, at)) = guard.as_ref() {
+            if held_for == secret && now.duration_since(*at) < SALT_REUSE {
+                return *salt;
+            }
+        }
+        let mut salt = [0u8; SALT_BYTES];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        *guard = Some((*secret, salt, now));
+        return salt;
+    }
+    let mut salt = [0u8; SALT_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    salt
 }
 
 /// Deterministic variant for tests.
@@ -72,6 +121,15 @@ mod tests {
         assert_eq!(sealed[0], VERSION);
         assert_eq!(open(&sealed, &SECRET).as_deref(), Some(&b"hello household"[..]));
         assert_eq!(open(&seal(b"", &SECRET), &SECRET), Some(Vec::new()));
+    }
+
+    #[test]
+    fn seals_in_one_window_share_a_salt_but_not_bytes() {
+        let a = seal(b"x", &SECRET);
+        let b = seal(b"x", &SECRET);
+        assert_eq!(a[1..1 + SALT_BYTES], b[1..1 + SALT_BYTES]);
+        assert_ne!(a, b);
+        assert_eq!(open(&b, &SECRET).as_deref(), Some(&b"x"[..]));
     }
 
     #[test]

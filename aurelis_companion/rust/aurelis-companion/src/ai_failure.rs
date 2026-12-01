@@ -19,8 +19,15 @@ const EXHAUSTED_429_CODES: [&str; 2] = ["1113", "1304"];
 /// Same phrases as `AiChatClient.EXHAUSTED_429_PHRASES`, matched case-insensitively.
 const EXHAUSTED_429_PHRASES: [&str; 5] = ["credits are depleted", "insufficient balance", "quota exceeded", "billing", "daily free allocation"];
 
+/// Same list as `AiChatClient.PER_MINUTE_429`: a limit that resets within a minute is never a park,
+/// whatever else the body says (Groq's TPM refusal links to its billing page).
+const PER_MINUTE_429: [&str; 4] = ["per minute", "(tpm)", "(rpm)", "try again in"];
+
 fn is_account_exhausted_429(body: &str) -> bool {
     let lower = body.to_lowercase();
+    if PER_MINUTE_429.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
     EXHAUSTED_429_CODES.iter().any(|c| body.contains(c)) || EXHAUSTED_429_PHRASES.iter().any(|p| lower.contains(p))
 }
 

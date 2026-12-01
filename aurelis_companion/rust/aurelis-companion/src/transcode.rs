@@ -27,6 +27,14 @@ pub fn is_ffmpeg_available() -> bool {
     })
 }
 
+/// True for a URL ffmpeg may open on a television's behalf: a network stream, never a local path.
+pub fn is_network_stream_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    ["http://", "https://", "rtsp://", "rtsps://", "rtmp://", "rtmps://", "udp://", "rtp://"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+}
+
 /// Generates the argument vector for FFmpeg based on the requested profile.
 pub fn build_ffmpeg_args(stream_url: &str, profile: &str) -> Vec<String> {
     let mut args = vec![
@@ -191,6 +199,11 @@ pub async fn transcode_stream_route(
     if !is_ffmpeg_available() {
         return (StatusCode::NOT_IMPLEMENTED, "ffmpeg is not installed on companion host").into_response();
     }
+    // A network stream only. ffmpeg also reads `file:`, `concat:` and friends, so a URL is checked
+    // here as well as by the token above: a stream relay must never become a way to read the host.
+    if !is_network_stream_url(&upstream_url) {
+        return (StatusCode::BAD_REQUEST, "only http, https, rtsp, rtmp, udp and rtp streams are relayed").into_response();
+    }
 
     let args = build_ffmpeg_args(&upstream_url, &profile);
 
@@ -266,6 +279,16 @@ pub async fn probe_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_network_streams_reach_ffmpeg() {
+        assert!(is_network_stream_url("http://example.test/live.ts"));
+        assert!(is_network_stream_url(" HTTPS://example.test/a.m3u8"));
+        assert!(!is_network_stream_url("file:///config/aurelis/secret"));
+        assert!(!is_network_stream_url("concat:/etc/passwd|x"));
+        assert!(!is_network_stream_url("/etc/passwd"));
+        assert!(!is_network_stream_url("-i"));
+    }
 
     #[test]
     fn build_ffmpeg_args_compatibility_profile() {
