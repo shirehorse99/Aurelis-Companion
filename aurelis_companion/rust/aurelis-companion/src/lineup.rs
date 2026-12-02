@@ -53,7 +53,7 @@ pub struct ChannelOverride {
     pub sports_extra_group: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelSummary {
     pub id: String,
@@ -87,7 +87,7 @@ pub struct ChannelSummary {
     pub reported_by: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveOverrideRequest {
     pub channel_id: String,
@@ -3389,6 +3389,232 @@ mod tests {
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert_eq!(state.lineup.get_override("a").and_then(|o| o.hidden), Some(true));
         assert_eq!(state.lineup.get_override("b").and_then(|o| o.hidden), Some(true));
+    }
+
+    #[test]
+    fn import_export_roundtrip_preserves_channel_numbers() {
+        let dir = temp_test_dir();
+        let store = LineupStore::new(dir.0.clone(), test_clock(1000));
+
+        // Report some channels
+        store.report_channels(vec![
+            ChannelSummary {
+                id: "bbc1".into(),
+                name: "BBC One".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+            ChannelSummary {
+                id: "itv1".into(),
+                name: "ITV1".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+            ChannelSummary {
+                id: "nbc".into(),
+                name: "NBC East".into(),
+                country_code: Some("US".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+        ]).unwrap();
+
+        // Assign channel numbers
+        store.assign_channel_numbers(AssignNumbersRequest {
+            country_code: Some("GB".into()),
+            group: None,
+            start_number: Some(101),
+            overwrite_existing: Some(true),
+            order: None,
+        }).unwrap();
+        store.assign_channel_numbers(AssignNumbersRequest {
+            country_code: Some("US".into()),
+            group: None,
+            start_number: Some(1),
+            overwrite_existing: Some(true),
+            order: None,
+        }).unwrap();
+
+        // Also set a custom channel number manually
+        store.set_override(SaveOverrideRequest {
+            channel_id: "itv1".into(),
+            channel_number: Some(105),
+            row_edit: true,
+            ..Default::default()
+        }).unwrap();
+
+        // Export
+        let exported = store.export_overrides_json().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        let overrides = parsed.get("overrides").and_then(|v| v.as_array()).unwrap();
+
+        // Verify channel numbers are in the export
+        let bbc_export = overrides.iter().find(|o| o["channelId"] == "bbc1").unwrap();
+        let itv_export = overrides.iter().find(|o| o["channelId"] == "itv1").unwrap();
+        let nbc_export = overrides.iter().find(|o| o["channelId"] == "nbc").unwrap();
+        assert_eq!(bbc_export["channelNumber"], 101);
+        assert_eq!(itv_export["channelNumber"], 105); // manual override
+        assert_eq!(nbc_export["channelNumber"], 1);
+
+        // Import into a fresh store
+        let dir2 = temp_test_dir();
+        let store2 = LineupStore::new(dir2.0.clone(), test_clock(2000));
+        store2.report_channels(vec![
+            ChannelSummary {
+                id: "bbc1".into(),
+                name: "BBC One".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+            ChannelSummary {
+                id: "itv1".into(),
+                name: "ITV1".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+            ChannelSummary {
+                id: "nbc".into(),
+                name: "NBC East".into(),
+                country_code: Some("US".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+        ]).unwrap();
+
+        let imported = store2.import_overrides_json(&exported, false).unwrap();
+        assert_eq!(imported, 3);
+
+        // Verify channel numbers persisted
+        let bbc = store2.get_override("bbc1").unwrap();
+        let itv = store2.get_override("itv1").unwrap();
+        let nbc = store2.get_override("nbc").unwrap();
+        assert_eq!(bbc.channel_number, Some(101));
+        assert_eq!(itv.channel_number, Some(105));
+        assert_eq!(nbc.channel_number, Some(1));
+    }
+
+    #[test]
+    fn import_merge_vs_replace_modes() {
+        let dir = temp_test_dir();
+        let store = LineupStore::new(dir.0.clone(), test_clock(1000));
+
+        // First export with some overrides
+        store.report_channels(vec![
+            ChannelSummary {
+                id: "ch1".into(),
+                name: "Channel 1".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+            ChannelSummary {
+                id: "ch2".into(),
+                name: "Channel 2".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+        ]).unwrap();
+
+        store.set_override(SaveOverrideRequest {
+            channel_id: "ch1".into(),
+            channel_number: Some(101),
+            row_edit: true,
+            ..Default::default()
+        }).unwrap();
+        store.set_override(SaveOverrideRequest {
+            channel_id: "ch2".into(),
+            channel_number: Some(102),
+            row_edit: true,
+            ..Default::default()
+        }).unwrap();
+
+        let exported = store.export_overrides_json().unwrap();
+
+        // Import into fresh store in REPLACE mode
+        let dir2 = temp_test_dir();
+        let store2 = LineupStore::new(dir2.0.clone(), test_clock(2000));
+        store2.report_channels(vec![
+            ChannelSummary {
+                id: "ch1".into(),
+                name: "Channel 1".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+            ChannelSummary {
+                id: "ch2".into(),
+                name: "Channel 2".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+            ChannelSummary {
+                id: "ch3".into(),
+                name: "Channel 3".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+        ]).unwrap();
+
+        // Pre-set ch3 with a number
+        store2.set_override(SaveOverrideRequest {
+            channel_id: "ch3".into(),
+            channel_number: Some(200),
+            row_edit: true,
+            ..Default::default()
+        }).unwrap();
+
+        let replaced = store2.import_overrides_json(&exported, true).unwrap(); // replace=true
+        assert_eq!(replaced, 2); // only ch1 and ch2 from export
+
+        // ch3 should be gone (replace mode clears existing)
+        assert!(store2.get_override("ch3").is_none());
+
+        // Import again in MERGE mode
+        let dir3 = temp_test_dir();
+        let store3 = LineupStore::new(dir3.0.clone(), test_clock(3000));
+        store3.report_channels(vec![
+            ChannelSummary {
+                id: "ch1".into(),
+                name: "Channel 1".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+            ChannelSummary {
+                id: "ch2".into(),
+                name: "Channel 2".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+            ChannelSummary {
+                id: "ch3".into(),
+                name: "Channel 3".into(),
+                country_code: Some("GB".into()),
+                aurelis_category: Some("ENTERTAINMENT".into()),
+                ..Default::default()
+            },
+        ]).unwrap();
+        store3.set_override(SaveOverrideRequest {
+            channel_id: "ch3".into(),
+            channel_number: Some(200),
+            row_edit: true,
+            ..Default::default()
+        }).unwrap();
+
+        let merged = store3.import_overrides_json(&exported, false).unwrap(); // replace=false
+        assert_eq!(merged, 2);
+
+        // ch3 should remain (merge mode keeps existing)
+        let ch3 = store3.get_override("ch3").unwrap();
+        assert_eq!(ch3.channel_number, Some(200));
     }
 }
 
