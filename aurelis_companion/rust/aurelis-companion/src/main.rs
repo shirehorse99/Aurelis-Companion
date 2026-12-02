@@ -41,6 +41,8 @@ use config::Config;
 use state::{AppState, PROTOCOL_VERSION};
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::{info, Level};
+use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 /// `EX_CONFIG`: the machine or its settings cannot run the Companion.
 const EXIT_REFUSED: i32 = 78;
@@ -895,6 +897,7 @@ fn router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(require_known_version));
     Router::new()
         .route("/", get(status))
+        .route("/healthz", get(health_check))
         .route("/lineup", get(lineup_view))
         .route("/sources", get(sources_ui::get))
         .route("/ui/source", post(sources_ui::post).layer(DefaultBodyLimit::max(24 * 1024)))
@@ -931,7 +934,40 @@ fn router(state: Arc<AppState>) -> Router {
         )
         .merge(v1)
         .layer(DefaultBodyLimit::max(8 * 1024))
+        .layer(axum::middleware::from_fn(tracing_middleware))
         .with_state(state)
+}
+
+async fn health_check(State(state): State<Arc<AppState>>) -> Response {
+    let card = state.card();
+    let healthy = !state.is_paused() && card.state == "available";
+    let status = if healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let body = serde_json::json!({
+        "status": if healthy { "healthy" } else { "unhealthy" },
+        "state": card.state,
+        "paused": state.is_paused(),
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    (status, [(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
+}
+
+async fn tracing_middleware(req: Request, next: Next) -> Response {
+    let start = std::time::Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let response = next.run(req).await;
+    let duration = start.elapsed().as_secs_f64();
+    let status = response.status().as_u16();
+
+    tracing::info!(
+        method = %method,
+        path = %path,
+        status = status,
+        duration_ms = duration * 1000.0,
+        "http request"
+    );
+
+    response
 }
 
 /// Ctrl-C, or SIGTERM (what `docker stop` sends to PID 1).
@@ -963,8 +999,33 @@ fn refuse(why: &str) -> ! {
     std::process::exit(EXIT_REFUSED);
 }
 
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,aurelis_companion=debug,axum=debug,tower=debug"));
+
+    let fmt_layer = fmt::layer()
+        .json()
+        .with_current_span(true)
+        .with_span_list(true);
+
+    let registry = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt_layer);
+
+    // Optionally add OpenTelemetry OTLP exporter if endpoint is configured
+    if std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok() {
+        eprintln!("OpenTelemetry OTLP exporter configured via OTEL_EXPORTER_OTLP_ENDPOINT but not implemented in this build; skipping");
+    }
+
+    registry.init();
+
+    info!(version = env!("CARGO_PKG_VERSION"), "Aurelis Companion starting");
+}
+
 #[tokio::main]
 async fn main() {
+    init_tracing();
+
     let config = Config::load().unwrap_or_else(|e| refuse(&e));
     if let Err(e) = std::fs::create_dir_all(&config.data_dir) {
         refuse(&format!("cannot create the data folder {}: {e}", config.data_dir.display()));

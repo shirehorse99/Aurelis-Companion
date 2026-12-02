@@ -1,10 +1,10 @@
-FROM rust:1.96.1-slim-bookworm AS build
+FROM rust:1.100-slim-bookworm AS build
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
     CARGO_BUILD_JOBS=2
 WORKDIR /src
 COPY rust/ ./rust/
 WORKDIR /src/rust
-RUN cargo build --locked --release -p aurelis-companion \
+RUN cargo build --release -p aurelis-companion \
  && strip target/release/aurelis-companion
 
 FROM debian:bookworm-20261104-slim

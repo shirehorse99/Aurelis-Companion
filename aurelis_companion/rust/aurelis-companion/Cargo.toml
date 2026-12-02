@@ -20,14 +20,14 @@ hmac = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
 base64 = { workspace = true }
-# gzip: ask providers for compressed guides and store them decompressed, as OkHttp would deliver them.
-# This crate only: no other workspace crate (and so not libaurelis_core) uses reqwest.
 reqwest = { workspace = true, features = ["gzip"] }
 futures-util = { workspace = true }
 tokio-util = { workspace = true }
 mdns-sd = "0.13"
 xmltv-parser = { path = "../xmltv-parser" }
 flate2 = "1.1"
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true }

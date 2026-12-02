@@ -38,6 +38,14 @@ options:
   betfair_relay: true
   stream_relay: true
   tuner: true
+  dvr: true
+  timeshift: true
+  timeshift_minutes: 60
+  transcode: true
+  stage: true
+  homeassistant: true
+  hass_url: ""
+  hass_token: ""
 schema:
   pictures: bool
   picture_dir: str?
@@ -46,3 +54,11 @@ schema:
   betfair_relay: bool
   stream_relay: bool
   tuner: bool
+  dvr: bool
+  timeshift: bool
+  timeshift_minutes: int(1,)
+  transcode: bool
+  stage: bool
+  homeassistant: bool
+  hass_url: str?
+  hass_token: password?
