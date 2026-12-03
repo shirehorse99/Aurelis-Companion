@@ -1,0 +1,128 @@
+{
+  "failures": [
+    {
+      "httpCode": 200,
+      "body": "OK",
+      "timedOut": false,
+      "class": "Failed"
+    },
+    {
+      "httpCode": 429,
+      "body": "Rate limit exceeded",
+      "timedOut": false,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 429,
+      "body": "quota exceeded",
+      "timedOut": false,
+      "class": "Park"
+    },
+    {
+      "httpCode": 500,
+      "body": "Internal server error",
+      "timedOut": false,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 502,
+      "body": "Bad gateway",
+      "timedOut": false,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 503,
+      "body": "Service unavailable",
+      "timedOut": false,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 504,
+      "body": "Gateway timeout",
+      "timedOut": false,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 408,
+      "body": "Request timeout",
+      "timedOut": false,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 401,
+      "body": "Unauthorized",
+      "timedOut": false,
+      "class": "AuthPark"
+    },
+    {
+      "httpCode": 403,
+      "body": "Forbidden",
+      "timedOut": false,
+      "class": "AuthPark"
+    },
+    {
+      "httpCode": 200,
+      "body": "OK",
+      "timedOut": true,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 429,
+      "body": "Rate limit exceeded",
+      "timedOut": true,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 500,
+      "body": "Internal server error",
+      "timedOut": true,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 401,
+      "body": "Unauthorized",
+      "timedOut": true,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 403,
+      "body": "Forbidden",
+      "timedOut": true,
+      "class": "Retry"
+    },
+    {
+      "httpCode": 404,
+      "body": "Not found",
+      "timedOut": false,
+      "class": "Failed"
+    },
+    {
+      "httpCode": 400,
+      "body": "Bad request",
+      "timedOut": false,
+      "class": "Failed"
+    }
+  ],
+  "glm": [
+    {
+      "key": "test-id-1.test-secret-1",
+      "nowMs": 1700000000000,
+      "token": "eyJhbGciOiJIUzI1NiIsInNpZ25fdHlwZSI6IlNJR04ifQ.eyJhcGlfa2V5IjoidGVzdC1pZC0xIiwiZXhwIjoxNzAwMDAzNjAwMDAwLCJ0aW1lc3RhbXAiOjE3MDAwMDAwMDAwMDB9.zZmITk30l__etiCex-dQ_aWk2bkWqgOszpa_upydUS0"
+    },
+    {
+      "key": "test-id-2.test-secret-2",
+      "nowMs": 1700000000001,
+      "token": "eyJhbGciOiJIUzI1NiIsInNpZ25fdHlwZSI6IlNJR04ifQ.eyJhcGlfa2V5IjoidGVzdC1pZC0yIiwiZXhwIjoxNzAwMDAzNjAwMDAxLCJ0aW1lc3RhbXAiOjE3MDAwMDAwMDAwMDF9.F1Og6WITwiBzpNqGKee-6sgQHFBU8OiPNnZ00dndQfg"
+    },
+    {
+      "key": "test-id-3.test-secret-3",
+      "nowMs": 1700000000002,
+      "token": "eyJhbGciOiJIUzI1NiIsInNpZ25fdHlwZSI6IlNJR04ifQ.eyJhcGlfa2V5IjoidGVzdC1pZC0zIiwiZXhwIjoxNzAwMDAzNjAwMDAyLCJ0aW1lc3RhbXAiOjE3MDAwMDAwMDAwMDJ9.ZnauGj-8aOuIqeDhre0-LA9b7qSPKrAUvsRZnbPv6ws"
+    },
+    {
+      "key": "another-id.another-secret",
+      "nowMs": 1700000000003,
+      "token": "eyJhbGciOiJIUzI1NiIsInNpZ25fdHlwZSI6IlNJR04ifQ.eyJhcGlfa2V5IjoiYW5vdGhlci1pZCIsImV4cCI6MTcwMDAwMzYwMDAwMywidGltZXN0YW1wIjoxNzAwMDAwMDAwMDAzfQ.g6BhaC8QfWKltvGO1Kn1-7kE5TP_OWOlF23E4ub44gk"
+    }
+  ]
+}
