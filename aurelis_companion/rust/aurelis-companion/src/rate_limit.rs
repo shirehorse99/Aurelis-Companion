@@ -1,5 +1,5 @@
 use axum::{
-    extract::Request,
+    extract::{Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -34,7 +34,7 @@ pub fn rate_limiter_with_burst(rpm: u32, burst_size: u32) -> Arc<Mutex<RateLimit
 
 /// Rate limiting middleware function
 pub async fn rate_limit_middleware(
-    axum::Extension(limiter): axum::Extension<Arc<Mutex<RateLimiter<NotKeyed, governor::state::InMemoryState, DefaultClock>>>>,
+    State(limiter): State<Arc<Mutex<RateLimiter<NotKeyed, governor::state::InMemoryState, DefaultClock>>>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
