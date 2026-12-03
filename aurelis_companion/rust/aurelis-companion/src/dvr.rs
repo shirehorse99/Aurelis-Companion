@@ -77,6 +77,70 @@ pub struct RecordingEntry {
     pub padding_after_ms: i64,
 }
 
+/// Conflict resolution strategy for overlapping recordings
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictStrategy {
+    /// Reject the new recording (default)
+    Reject,
+    /// Trim the new recording to avoid overlap
+    TrimNew,
+    /// Trim the existing recording to make room
+    TrimExisting,
+    /// Split the new recording into two parts (before and after overlap)
+    SplitNew,
+    /// Cancel the existing recording
+    CancelExisting,
+    /// Cancel both recordings
+    CancelBoth,
+}
+
+impl Default for ConflictStrategy {
+    fn default() -> Self {
+        Self::Reject
+    }
+}
+
+/// Information about a scheduling conflict
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictInfo {
+    pub existing_recording_id: String,
+    pub existing_title: String,
+    pub existing_channel_id: String,
+    pub existing_channel_name: String,
+    pub existing_start_ms: i64,
+    pub existing_end_ms: i64,
+    pub existing_padding_before_ms: i64,
+    pub existing_padding_after_ms: i64,
+    pub overlap_start_ms: i64,
+    pub overlap_end_ms: i64,
+    pub overlap_duration_ms: i64,
+    pub suggested_trim_new_start_ms: Option<i64>,
+    pub suggested_trim_new_end_ms: Option<i64>,
+    pub suggested_trim_existing_start_ms: Option<i64>,
+    pub suggested_trim_existing_end_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckConflictRequest {
+    pub channel_id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub padding_before_ms: i64,
+    pub padding_after_ms: i64,
+    pub exclude_recording_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveConflictRequest {
+    pub strategy: ConflictStrategy,
+    pub new_recording: ScheduleRequest,
+    pub conflict_info: ConflictInfo,
+}
+
 /// Recurrence pattern for series recordings
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
@@ -498,6 +562,179 @@ impl DvrStore {
         }
         let _ = self.persist_series_rules_locked(&lock);
         Ok(())
+    }
+
+    /// Check for conflicts with a proposed recording time
+    pub fn check_conflicts(&self, req: &CheckConflictRequest) -> Vec<ConflictInfo> {
+        let lock = self.lock();
+        let padded_start = req.start_ms.saturating_sub(req.padding_before_ms);
+        let padded_end = req.end_ms.saturating_add(req.padding_after_ms);
+        
+        let mut conflicts = Vec::new();
+        
+        for existing in lock.values() {
+            if existing.channel_id != req.channel_id {
+                continue;
+            }
+            if !matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording) {
+                continue;
+            }
+            if let Some(exclude_id) = &req.exclude_recording_id {
+                if existing.id == *exclude_id {
+                    continue;
+                }
+            }
+            
+            let existing_padded_start = existing.scheduled_start_ms.saturating_sub(existing.padding_before_ms);
+            let existing_padded_end = existing.scheduled_end_ms.saturating_add(existing.padding_after_ms);
+            
+            let overlap_start = padded_start.max(existing_padded_start);
+            let overlap_end = padded_end.min(existing_padded_end);
+            
+            if overlap_start < overlap_end {
+                let overlap_duration = overlap_end - overlap_start;
+                
+                // Calculate suggested trim times
+                let suggested_trim_new_start = if overlap_start == padded_start {
+                    Some(overlap_end)
+                } else {
+                    None
+                };
+                let suggested_trim_new_end = if overlap_end == padded_end {
+                    Some(overlap_start)
+                } else {
+                    None
+                };
+                let suggested_trim_existing_start = if overlap_start == existing_padded_start {
+                    Some(overlap_end)
+                } else {
+                    None
+                };
+                let suggested_trim_existing_end = if overlap_end == existing_padded_end {
+                    Some(overlap_start)
+                } else {
+                    None
+                };
+                
+                conflicts.push(ConflictInfo {
+                    existing_recording_id: existing.id.clone(),
+                    existing_title: existing.title.clone(),
+                    existing_channel_id: existing.channel_id.clone(),
+                    existing_channel_name: existing.channel_name.clone(),
+                    existing_start_ms: existing.scheduled_start_ms,
+                    existing_end_ms: existing.scheduled_end_ms,
+                    existing_padding_before_ms: existing.padding_before_ms,
+                    existing_padding_after_ms: existing.padding_after_ms,
+                    overlap_start_ms: overlap_start,
+                    overlap_end_ms: overlap_end,
+                    overlap_duration_ms: overlap_duration,
+                    suggested_trim_new_start_ms: suggested_trim_new_start,
+                    suggested_trim_new_end_ms: suggested_trim_new_end,
+                    suggested_trim_existing_start_ms: suggested_trim_existing_start,
+                    suggested_trim_existing_end_ms: suggested_trim_existing_end,
+                });
+            }
+        }
+        
+        conflicts
+    }
+
+    /// Resolve a conflict by applying the specified strategy
+    pub fn resolve_conflict(&self, req: &ResolveConflictRequest, free_disk_mb: u64) -> Result<RecordingEntry, (StatusCode, String)> {
+        let conflicts = self.check_conflicts(&CheckConflictRequest {
+            channel_id: req.new_recording.channel_id.clone(),
+            start_ms: req.new_recording.start_ms,
+            end_ms: req.new_recording.end_ms,
+            padding_before_ms: req.new_recording.padding_before_ms,
+            padding_after_ms: req.new_recording.padding_after_ms,
+            exclude_recording_id: None,
+        });
+        
+        // Verify the conflict matches
+        if !conflicts.iter().any(|c| c.existing_recording_id == req.conflict_info.existing_recording_id) {
+            return Err((StatusCode::NOT_FOUND, "Conflict no longer exists".to_string()));
+        }
+        
+        let existing = match self.lock().get(&req.conflict_info.existing_recording_id).cloned() {
+            Some(e) => e,
+            None => return Err((StatusCode::NOT_FOUND, "Existing recording not found".to_string())),
+        };
+        
+        match req.strategy {
+            ConflictStrategy::Reject => {
+                Err((StatusCode::CONFLICT, format!("Channel '{}' is already scheduled during that time window", existing.channel_name)))
+            }
+            ConflictStrategy::TrimNew => {
+                // Trim new recording to end before overlap starts
+                let new_end = req.conflict_info.overlap_start_ms;
+                if new_end <= req.new_recording.start_ms {
+                    return Err((StatusCode::BAD_REQUEST, "Trimmed recording would have zero or negative duration".to_string()));
+                }
+                let mut new_req = req.new_recording.clone();
+                new_req.end_ms = new_end;
+                self.schedule(new_req, free_disk_mb)
+            }
+            ConflictStrategy::TrimExisting => {
+                // Trim existing recording to end before new recording starts
+                let existing_end = req.conflict_info.overlap_start_ms;
+                if existing_end <= existing.scheduled_start_ms {
+                    return Err((StatusCode::BAD_REQUEST, "Trimmed recording would have zero or negative duration".to_string()));
+                }
+                let mut lock = self.lock();
+                if let Some(entry) = lock.get_mut(&existing.id) {
+                    entry.scheduled_end_ms = existing_end;
+                    entry.padding_after_ms = 0; // Remove padding since we're trimming
+                    let _ = self.persist_locked(&lock);
+                }
+                // Now schedule the new one
+                self.schedule(req.new_recording.clone(), free_disk_mb)
+            }
+            ConflictStrategy::SplitNew => {
+                // Create two recordings: before and after the overlap
+                let before_end = req.conflict_info.overlap_start_ms;
+                let after_start = req.conflict_info.overlap_end_ms;
+                
+                if before_end <= req.new_recording.start_ms && after_start >= req.new_recording.end_ms {
+                    return Err((StatusCode::BAD_REQUEST, "Overlap covers entire recording, cannot split".to_string()));
+                }
+                
+                let mut results = Vec::new();
+                
+                // Before part
+                if before_end > req.new_recording.start_ms {
+                    let mut before_req = req.new_recording.clone();
+                    before_req.end_ms = before_end;
+                    before_req.title = format!("{} (Part 1)", before_req.title);
+                    let result = self.schedule(before_req, free_disk_mb)?;
+                    results.push(result);
+                }
+                
+                // After part
+                if after_start < req.new_recording.end_ms {
+                    let mut after_req = req.new_recording.clone();
+                    after_req.start_ms = after_start;
+                    after_req.title = format!("{} (Part 2)", after_req.title);
+                    let result = self.schedule(after_req, free_disk_mb)?;
+                    results.push(result);
+                }
+                
+                // Return the first part (or the only part)
+                results.into_iter().next()
+                    .ok_or((StatusCode::BAD_REQUEST, "Failed to create split recordings".to_string()))
+            }
+            ConflictStrategy::CancelExisting => {
+                // Delete the existing recording
+                self.delete(&existing.id)?;
+                // Schedule the new one
+                self.schedule(req.new_recording.clone(), free_disk_mb)
+            }
+            ConflictStrategy::CancelBoth => {
+                // Delete the existing recording
+                self.delete(&existing.id)?;
+                // Don't schedule the new one
+                Err((StatusCode::CONFLICT, "Both recordings cancelled due to conflict".to_string()))
+            }
+        }
     }
 
     pub fn list(&self) -> Vec<RecordingEntry> {
@@ -984,6 +1221,37 @@ pub async fn schedule_from_epg_route(
         padding_after,
         free_disk_mb,
     ) {
+        Ok(entry) => session.sealed_json(StatusCode::CREATED, &serde_json::to_value(&entry).unwrap_or_default()),
+        Err((status, reason)) => session.sealed_reason(status, &reason),
+    }
+}
+
+pub async fn check_conflicts_route(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<crate::auth::Session>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: CheckConflictRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return session.sealed_reason(StatusCode::BAD_REQUEST, &format!("invalid request JSON: {e}")),
+    };
+
+    let conflicts = state.dvr.check_conflicts(&req);
+    session.sealed_json(StatusCode::OK, &serde_json::to_value(&conflicts).unwrap_or_default())
+}
+
+pub async fn resolve_conflict_route(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<crate::auth::Session>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: ResolveConflictRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return session.sealed_reason(StatusCode::BAD_REQUEST, &format!("invalid request JSON: {e}")),
+    };
+
+    let free_disk_mb = state.facts().disk_free_mb;
+    match state.dvr.resolve_conflict(&req, free_disk_mb) {
         Ok(entry) => session.sealed_json(StatusCode::CREATED, &serde_json::to_value(&entry).unwrap_or_default()),
         Err((status, reason)) => session.sealed_reason(status, &reason),
     }

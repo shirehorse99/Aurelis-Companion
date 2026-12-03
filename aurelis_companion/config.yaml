@@ -1,6 +1,6 @@
 name: "Aurelis Companion"
 slug: aurelis_companion
-version: "0.1.38"
+version: "0.1.40"
 description: "A helper server for Aurelis TV boxes: shares AI answers and guide downloads across your household."
 # {arch} is amd64 or aarch64. The image is published by CI under the repository owner.
 arch:
@@ -44,6 +44,7 @@ options:
   transcode: true
   stage: true
   homeassistant: true
+  guides: true
   hass_url: ""
   hass_token: ""
 schema:
@@ -60,5 +61,6 @@ schema:
   transcode: bool
   stage: bool
   homeassistant: bool
+  guides: bool
   hass_url: str?
   hass_token: password?

@@ -87,7 +87,7 @@ pub fn check_floor(facts: &HostFacts) -> Result<(), String> {
     Ok(())
 }
 
-pub fn assess(facts: &HostFacts, history: &LoadHistory, paused: bool, pictures: &PicturePolicy) -> Assessment {
+pub fn assess(facts: &HostFacts, history: &LoadHistory, paused: bool, pictures: &PicturePolicy, guides_enabled: bool) -> Assessment {
     let busy_reason = if paused {
         Some("paused on the status page".to_string())
     } else if facts.free_ram_mb < MIN_FREE_RAM_MB {
@@ -103,6 +103,16 @@ pub fn assess(facts: &HostFacts, history: &LoadHistory, paused: bool, pictures: 
         declined.insert("aiStore".to_string(), why.clone());
         declined.insert("guideStore".to_string(), why.clone());
     }
+
+    let guide_store = if !guides_enabled {
+        declined.insert("guideStore".to_string(), "switched off in the Companion's options (guides)".to_string());
+        false
+    } else if !stores {
+        declined.insert("guideStore".to_string(), "this machine is below the Companion's minimum".to_string());
+        false
+    } else {
+        true
+    };
 
     let picture_dir_ok: Result<(), String> = match (&pictures.picture_dir, facts.picture_dir_on_sd) {
         (Some(_), Some(false)) => Ok(()),
@@ -140,7 +150,7 @@ pub fn assess(facts: &HostFacts, history: &LoadHistory, paused: bool, pictures: 
     Assessment {
         state: if busy_reason.is_some() { "busy" } else { "available" }.to_string(),
         busy_reason,
-        capabilities: Capabilities { ai_store: stores, guide_store: stores, picture_store, ai_runner: false, heavy_pass, dvr: false, stream_relay: true, timeshift: true, transcode: true, stage: false, tuner: true, homeassistant: true, notifications: true, lineup: true },
+        capabilities: Capabilities { ai_store: stores, guide_store, picture_store, ai_runner: false, heavy_pass, dvr: false, stream_relay: true, timeshift: true, transcode: true, stage: false, tuner: true, homeassistant: true, notifications: true, lineup: true },
         declined,
     }
 }
@@ -375,25 +385,25 @@ mod tests {
     fn busy_after_two_high_load_samples_not_one() {
         let mut h = LoadHistory::default();
         h.push(3.4, 4);
-        assert_eq!(assess(&good(), &h, false, &off()).state, "available");
+        assert_eq!(assess(&good(), &h, false, &off(), true).state, "available");
         h.push(3.4, 4);
-        let a = assess(&good(), &h, false, &off());
+        let a = assess(&good(), &h, false, &off(), true);
         assert_eq!(a.state, "busy");
         assert_eq!(a.busy_reason.as_deref(), Some("load 3.4 on 4 cores"));
         h.push(0.2, 4);
-        assert_eq!(assess(&good(), &h, false, &off()).state, "available");
+        assert_eq!(assess(&good(), &h, false, &off(), true).state, "available");
     }
 
     #[test]
     fn busy_under_300mb_free() {
-        let a = assess(&HostFacts { free_ram_mb: 280, ..good() }, &LoadHistory::default(), false, &off());
+        let a = assess(&HostFacts { free_ram_mb: 280, ..good() }, &LoadHistory::default(), false, &off(), true);
         assert_eq!(a.state, "busy");
         assert_eq!(a.busy_reason.as_deref(), Some("free memory 280 MB (needs 300 MB)"));
     }
 
     #[test]
     fn busy_when_paused_and_capabilities_stay_as_assessed() {
-        let a = assess(&good(), &LoadHistory::default(), true, &off());
+        let a = assess(&good(), &LoadHistory::default(), true, &off(), true);
         assert_eq!(a.state, "busy");
         assert_eq!(a.busy_reason.as_deref(), Some("paused on the status page"));
         assert!(a.capabilities.ai_store && a.capabilities.guide_store);
@@ -401,40 +411,40 @@ mod tests {
 
     #[test]
     fn stores_follow_the_floor_and_later_stages_stay_declined() {
-        let a = assess(&good(), &LoadHistory::default(), false, &off());
+        let a = assess(&good(), &LoadHistory::default(), false, &off(), true);
         assert!(a.capabilities.ai_store && a.capabilities.guide_store);
         assert!(!a.capabilities.ai_runner);
         assert_eq!(a.declined["aiRunner"], "stage 2");
-        let below = assess(&HostFacts { disk_free_mb: 100, ..good() }, &LoadHistory::default(), false, &off());
+        let below = assess(&HostFacts { disk_free_mb: 100, ..good() }, &LoadHistory::default(), false, &off(), true);
         assert!(!below.capabilities.ai_store && !below.capabilities.guide_store);
         assert!(below.declined.contains_key("aiStore") && below.declined.contains_key("guideStore"));
     }
 
     #[test]
     fn pictures_declined_on_sd_card_without_picture_dir() {
-        let a = assess(&HostFacts { on_sd_card: true, ..good() }, &LoadHistory::default(), false, &on());
+        let a = assess(&HostFacts { on_sd_card: true, ..good() }, &LoadHistory::default(), false, &on(), true);
         assert!(!a.capabilities.picture_store);
         assert!(a.declined["pictureStore"].contains("SD card"));
         // a picture folder on other storage lifts the refusal
         let p = PicturePolicy { enabled: true, picture_dir: Some("/media/pics".into()) };
-        let b = assess(&HostFacts { on_sd_card: true, picture_dir_on_sd: Some(false), ..good() }, &LoadHistory::default(), false, &p);
+        let b = assess(&HostFacts { on_sd_card: true, picture_dir_on_sd: Some(false), ..good() }, &LoadHistory::default(), false, &p, true);
         assert!(b.capabilities.picture_store);
         // but not one that is itself on an SD card
-        let c = assess(&HostFacts { on_sd_card: true, picture_dir_on_sd: Some(true), ..good() }, &LoadHistory::default(), false, &p);
+        let c = assess(&HostFacts { on_sd_card: true, picture_dir_on_sd: Some(true), ..good() }, &LoadHistory::default(), false, &p, true);
         assert!(!c.capabilities.picture_store);
         assert!(c.declined["pictureStore"].contains("/media/pics"));
         // and one whose storage cannot be told is declined with that reason, not enabled
-        let d = assess(&HostFacts { picture_dir_on_sd: None, ..good() }, &LoadHistory::default(), false, &p);
+        let d = assess(&HostFacts { picture_dir_on_sd: None, ..good() }, &LoadHistory::default(), false, &p, true);
         assert!(!d.capabilities.picture_store);
         assert!(d.declined["pictureStore"].contains("cannot tell what storage /media/pics is on"));
     }
 
     #[test]
     fn pictures_declined_until_enabled() {
-        let a = assess(&good(), &LoadHistory::default(), false, &off());
+        let a = assess(&good(), &LoadHistory::default(), false, &off(), true);
         assert!(!a.capabilities.picture_store);
         assert_eq!(a.declined["pictureStore"], "switched off in the Companion's options (pictures)");
-        assert!(assess(&good(), &LoadHistory::default(), false, &on()).capabilities.picture_store);
+        assert!(assess(&good(), &LoadHistory::default(), false, &on(), true).capabilities.picture_store);
     }
 
     #[test]
@@ -446,10 +456,10 @@ mod tests {
 
     #[test]
     fn card_offers_heavy_pass_with_the_memory() {
-        let roomy = assess(&HostFacts { free_ram_mb: 2048, ..good() }, &LoadHistory::default(), false, &off());
+        let roomy = assess(&HostFacts { free_ram_mb: 2048, ..good() }, &LoadHistory::default(), false, &off(), true);
         assert!(roomy.capabilities.heavy_pass);
         assert!(!roomy.declined.contains_key("heavyPass"));
-        let tight = assess(&HostFacts { free_ram_mb: 800, ..good() }, &LoadHistory::default(), false, &off());
+        let tight = assess(&HostFacts { free_ram_mb: 800, ..good() }, &LoadHistory::default(), false, &off(), true);
         assert!(!tight.capabilities.heavy_pass);
         let why = &tight.declined["heavyPass"];
         assert!(why.contains("1024 MB") && why.contains("800 MB"), "{why}");

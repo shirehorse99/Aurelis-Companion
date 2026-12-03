@@ -853,6 +853,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route(betfair_relay::PATH, post(betfair_relay::relay_route))
         .route("/v1/dvr/schedule", post(dvr::schedule_route))
         .route("/v1/dvr/schedule-from-epg", post(dvr::schedule_from_epg_route))
+        .route("/v1/dvr/check-conflicts", post(dvr::check_conflicts_route))
+        .route("/v1/dvr/resolve-conflict", post(dvr::resolve_conflict_route))
         .route("/v1/dvr/schedule-series", post(dvr::schedule_series_route))
         .route("/v1/dvr/series-rules", get(dvr::list_series_rules_route))
         .route("/v1/dvr/series-rules/:id", axum::routing::delete(dvr::delete_series_rule_route))

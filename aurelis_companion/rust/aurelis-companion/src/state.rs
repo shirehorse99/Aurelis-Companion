@@ -158,7 +158,7 @@ impl AppState {
         let mut history = LoadHistory::default();
         history.push(facts.load_1m, facts.cores);
         let policy = picture_policy(&config);
-        let assessment = assess(&facts, &history, false, &policy);
+        let assessment = assess(&facts, &history, false, &policy, config.guides_enabled);
         let auth = Arc::new(Auth::new(config.data_dir.clone(), clock));
         let view = auth.snapshot();
         let wall: WallClock = Arc::new(now_ms);
@@ -353,7 +353,7 @@ impl AppState {
     fn reassess(&self) {
         let policy = picture_policy(&self.config);
         let mut inner = self.lock();
-        inner.assessment = assess(&inner.facts, &inner.history, inner.paused, &policy);
+        inner.assessment = assess(&inner.facts, &inner.history, inner.paused, &policy, self.config.guides_enabled);
         inner.assessed_at_ms = now_ms();
     }
 
@@ -812,7 +812,7 @@ pub fn test_state_with(mut config: Config, clock: Clock) -> AppState {
 
 #[cfg(test)]
 pub fn test_config() -> Config {
-    Config { data_dir: "/data".into(), picture_dir: None, port: 8765, disk_budget_mb: None, picture_store_enabled: false, ai_runner: true, betfair_relay: true, dvr_enabled: true, stream_relay: true, timeshift_enabled: true, timeshift_minutes: 60, transcode_enabled: true, stage_enabled: true, tuner_enabled: true, homeassistant_enabled: true, hass_url: None, hass_token: None }
+    Config { data_dir: "/data".into(), picture_dir: None, port: 8765, disk_budget_mb: None, picture_store_enabled: false, ai_runner: true, betfair_relay: true, dvr_enabled: true, stream_relay: true, timeshift_enabled: true, timeshift_minutes: 60, transcode_enabled: true, stage_enabled: true, tuner_enabled: true, homeassistant_enabled: true, guides_enabled: true, hass_url: None, hass_token: None }
 }
 
 #[cfg(test)]

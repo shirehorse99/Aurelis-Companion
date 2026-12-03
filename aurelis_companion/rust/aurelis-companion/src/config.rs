@@ -31,6 +31,8 @@ pub struct Config {
     pub tuner_enabled: bool,
     /// Whether Home Assistant integration (media_player bridge and notifications) is enabled (default on).
     pub homeassistant_enabled: bool,
+    /// Whether this Companion serves EPG guide data to televisions (default on).
+    pub guides_enabled: bool,
     /// Home Assistant Core API URL (e.g. http://supervisor/core/api or http://192.168.1.60:8123/api).
     pub hass_url: Option<String>,
     /// Home Assistant Long-Lived Token or SUPERVISOR_TOKEN.
@@ -131,11 +133,12 @@ impl Config {
         let stage_enabled = switch("AURELIS_STAGE", "stage", true)?;
         let tuner_enabled = switch("AURELIS_TUNER", "tuner", true)?;
         let homeassistant_enabled = switch("AURELIS_HOMEASSISTANT", "homeassistant", true)?;
+        let guides_enabled = switch("AURELIS_GUIDES", "guides", true)?;
         let hass_url = env_str("HASS_URL").or_else(|| opt("hass_url").and_then(|v| v.as_str().map(String::from)))
             .or_else(|| if env_str("SUPERVISOR_TOKEN").is_some() { Some("http://supervisor/core/api".to_string()) } else { None });
         let hass_token = env_str("HASS_TOKEN").or_else(|| env_str("SUPERVISOR_TOKEN"))
             .or_else(|| opt("hass_token").and_then(|v| v.as_str().map(String::from)));
-        Ok(Config { data_dir, picture_dir, port, disk_budget_mb, picture_store_enabled, ai_runner, betfair_relay, dvr_enabled, stream_relay, timeshift_enabled, timeshift_minutes, transcode_enabled, stage_enabled, tuner_enabled, homeassistant_enabled, hass_url, hass_token })
+        Ok(Config { data_dir, picture_dir, port, disk_budget_mb, picture_store_enabled, ai_runner, betfair_relay, dvr_enabled, stream_relay, timeshift_enabled, timeshift_minutes, transcode_enabled, stage_enabled, tuner_enabled, homeassistant_enabled, guides_enabled, hass_url, hass_token })
     }
 }
 
