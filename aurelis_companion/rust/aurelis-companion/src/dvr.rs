@@ -75,6 +75,16 @@ pub struct RecordingEntry {
     pub padding_before_ms: i64,
     #[serde(default)]
     pub padding_after_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programme_year: Option<String>,
 }
 
 /// Conflict resolution strategy for overlapping recordings
@@ -401,6 +411,11 @@ impl DvrStore {
             protected: false,
             padding_before_ms: padding_before,
             padding_after_ms: padding_after,
+            catchup_url: None,
+            series_title: None,
+            episode_number: None,
+            episode_title: None,
+            programme_year: None,
         };
 
         lock.insert(id, entry.clone());
@@ -468,6 +483,10 @@ impl DvrStore {
         let padding_before = if padding_before_ms > 0 { padding_before_ms } else { DEFAULT_PADDING_BEFORE_MS };
         let padding_after = if padding_after_ms > 0 { padding_after_ms } else { DEFAULT_PADDING_AFTER_MS };
         
+        // Note: catchup_url would need to come from channel configuration
+        // For now, set to None - can be enhanced later with channel-specific catchup URL
+        let catchup_url = None;
+        
         let entry = RecordingEntry {
             id: id.clone(),
             channel_id: channel_id.to_string(),
@@ -489,6 +508,11 @@ impl DvrStore {
             protected: false,
             padding_before_ms: padding_before,
             padding_after_ms: padding_after,
+            catchup_url,
+            series_title: None,
+            episode_number: None,
+            episode_title: None,
+            programme_year: None,
         };
 
         lock.insert(id, entry.clone());
