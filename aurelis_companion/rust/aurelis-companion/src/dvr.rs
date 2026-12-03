@@ -11,6 +11,7 @@ use axum::Extension;
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -76,6 +77,86 @@ pub struct RecordingEntry {
     pub padding_after_ms: i64,
 }
 
+/// Recurrence pattern for series recordings
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "type")]
+pub enum RecurrencePattern {
+    /// Record daily
+    Daily,
+    /// Record on specific weekdays (1=Mon, 7=Sun)
+    Weekly { days: Vec<u8> },
+    /// Record weekdays only (Mon-Fri)
+    Weekdays,
+    /// Record weekends only (Sat-Sun)
+    Weekends,
+    /// Custom cron-like expression (future extensibility)
+    #[serde(skip)]
+    Custom(String),
+}
+
+impl Default for RecurrencePattern {
+    fn default() -> Self {
+        Self::Weekly { days: vec![] }
+    }
+}
+
+/// Series recording rule - links EPG series to recurring recordings
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesRecordingRule {
+    pub id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub series_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programme_year: Option<String>,
+    pub stream_url: String,
+    pub recurrence: RecurrencePattern,
+    #[serde(default)]
+    pub new_episodes_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date_ms: Option<i64>,
+    pub padding_before_ms: i64,
+    pub padding_after_ms: i64,
+    pub created_at_ms: i64,
+    pub created_by_device: String,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesScheduleRequest {
+    pub channel_id: String,
+    pub channel_name: String,
+    pub series_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programme_year: Option<String>,
+    pub stream_url: String,
+    pub recurrence: RecurrencePattern,
+    #[serde(default)]
+    pub new_episodes_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date_ms: Option<i64>,
+    #[serde(default)]
+    pub padding_before_ms: i64,
+    #[serde(default)]
+    pub padding_after_ms: i64,
+    pub device_name: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleRequest {
@@ -102,10 +183,19 @@ struct StoredRecordings {
     recordings: Vec<RecordingEntry>,
 }
 
+const SERIES_RULES_FILE: &str = "series_rules.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSeriesRules {
+    version: u32,
+    rules: Vec<SeriesRecordingRule>,
+}
+
 pub struct DvrStore {
     dir: PathBuf,
     files_dir: PathBuf,
     recordings: Mutex<HashMap<String, RecordingEntry>>,
+    series_rules: Mutex<HashMap<String, SeriesRecordingRule>>,
     gate: tokio::sync::Mutex<()>,
     wall: WallClock,
     total_bytes: AtomicU64,
@@ -141,10 +231,22 @@ impl DvrStore {
             }
         }
 
+        // Load series rules
+        let mut series_rules = HashMap::new();
+        let series_path = dir.join(SERIES_RULES_FILE);
+        if let Ok(content) = std::fs::read_to_string(&series_path) {
+            if let Ok(stored) = serde_json::from_str::<StoredSeriesRules>(&content) {
+                for rule in stored.rules {
+                    series_rules.insert(rule.id.clone(), rule);
+                }
+            }
+        }
+
         Arc::new(DvrStore {
             dir,
             files_dir,
             recordings: Mutex::new(recordings),
+            series_rules: Mutex::new(series_rules),
             gate: tokio::sync::Mutex::new(()),
             wall,
             total_bytes: AtomicU64::new(total_bytes),
@@ -161,6 +263,18 @@ impl DvrStore {
         let stored = StoredRecordings { version: 1, recordings: list };
         let bytes = serde_json::to_vec_pretty(&stored).map_err(|e| format!("serialization error: {e}"))?;
         write_atomic(&self.dir, RECORDINGS_FILE, &bytes)
+    }
+
+    fn persist_series_rules_locked(&self, map: &HashMap<String, SeriesRecordingRule>) -> Result<(), String> {
+        let mut list: Vec<SeriesRecordingRule> = map.values().cloned().collect();
+        list.sort_by_key(|r| r.created_at_ms);
+        let stored = StoredSeriesRules { version: 1, rules: list };
+        let bytes = serde_json::to_vec_pretty(&stored).map_err(|e| format!("serialization error: {e}"))?;
+        write_atomic(&self.dir, SERIES_RULES_FILE, &bytes)
+    }
+
+    fn lock_series(&self) -> MutexGuard<'_, HashMap<String, SeriesRecordingRule>> {
+        self.series_rules.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn schedule(&self, req: ScheduleRequest, free_disk_mb: u64) -> Result<RecordingEntry, (StatusCode, String)> {
@@ -319,6 +433,71 @@ impl DvrStore {
         }
 
         Ok(entry)
+    }
+
+    /// Schedule a series recording rule.
+    /// This creates a rule that will match future EPG programmes and schedule recordings.
+    pub fn schedule_series(&self, req: SeriesScheduleRequest, free_disk_mb: u64) -> Result<SeriesRecordingRule, (StatusCode, String)> {
+        let now = (self.wall)();
+        if free_disk_mb < crate::host::MIN_FREE_DISK_MB {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Companion free disk ({free_disk_mb} MB) is below 2048 MB floor"),
+            ));
+        }
+
+        let mut lock = self.lock_series();
+
+        let id = generate_id();
+        let padding_before = if req.padding_before_ms > 0 { req.padding_before_ms } else { DEFAULT_PADDING_BEFORE_MS };
+        let padding_after = if req.padding_after_ms > 0 { req.padding_after_ms } else { DEFAULT_PADDING_AFTER_MS };
+
+        let rule = SeriesRecordingRule {
+            id: id.clone(),
+            channel_id: req.channel_id,
+            channel_name: req.channel_name,
+            series_title: req.series_title,
+            episode_number: req.episode_number,
+            episode_title: req.episode_title,
+            programme_year: req.programme_year,
+            stream_url: req.stream_url,
+            recurrence: req.recurrence,
+            new_episodes_only: req.new_episodes_only,
+            start_date_ms: req.start_date_ms,
+            end_date_ms: req.end_date_ms,
+            padding_before_ms: padding_before,
+            padding_after_ms: padding_after,
+            created_at_ms: now,
+            created_by_device: req.device_name,
+            active: true,
+        };
+
+        lock.insert(id, rule.clone());
+        if let Err(e) = self.persist_series_rules_locked(&lock) {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist series rule: {e}")));
+        }
+
+        Ok(rule)
+    }
+
+    pub fn list_series_rules(&self) -> Vec<SeriesRecordingRule> {
+        let lock = self.lock_series();
+        let mut list: Vec<SeriesRecordingRule> = lock.values().cloned().collect();
+        list.sort_by_key(|r| r.created_at_ms);
+        list
+    }
+
+    pub fn get_series_rule(&self, id: &str) -> Option<SeriesRecordingRule> {
+        self.lock_series().get(id).cloned()
+    }
+
+    pub fn delete_series_rule(&self, id: &str) -> Result<(), (StatusCode, String)> {
+        let mut lock = self.lock_series();
+        if lock.remove(id).is_none() {
+            return Err((StatusCode::NOT_FOUND, "series rule not found".to_string()));
+        }
+        let _ = self.persist_series_rules_locked(&lock);
+        Ok(())
     }
 
     pub fn list(&self) -> Vec<RecordingEntry> {
@@ -806,6 +985,42 @@ pub async fn schedule_from_epg_route(
         free_disk_mb,
     ) {
         Ok(entry) => session.sealed_json(StatusCode::CREATED, &serde_json::to_value(&entry).unwrap_or_default()),
+        Err((status, reason)) => session.sealed_reason(status, &reason),
+    }
+}
+
+pub async fn schedule_series_route(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<crate::auth::Session>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: SeriesScheduleRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return session.sealed_reason(StatusCode::BAD_REQUEST, &format!("invalid request JSON: {e}")),
+    };
+
+    let free_disk_mb = state.facts().disk_free_mb;
+    match state.dvr.schedule_series(req, free_disk_mb) {
+        Ok(rule) => session.sealed_json(StatusCode::CREATED, &serde_json::to_value(&rule).unwrap_or_default()),
+        Err((status, reason)) => session.sealed_reason(status, &reason),
+    }
+}
+
+pub async fn list_series_rules_route(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<crate::auth::Session>,
+) -> Response {
+    let list = state.dvr.list_series_rules();
+    session.sealed_json(StatusCode::OK, &serde_json::to_value(&list).unwrap_or_default())
+}
+
+pub async fn delete_series_rule_route(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<crate::auth::Session>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    match state.dvr.delete_series_rule(&id) {
+        Ok(()) => session.sealed_json(StatusCode::OK, &json!({ "deleted": true })),
         Err((status, reason)) => session.sealed_reason(status, &reason),
     }
 }
