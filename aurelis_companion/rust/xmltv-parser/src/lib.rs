@@ -94,7 +94,7 @@ pub struct ParseInput {
 }
 
 /// Mirrors `LocalEpgEntry` (core/common/.../data/local/LocalEpgEntry.kt) field-for-field.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryOut {
     pub id: String,
@@ -107,7 +107,7 @@ pub struct EntryOut {
     pub end_time: i64,
     pub has_catchup: bool,
     pub episode_number: Option<String>,
-    pub airing_kind: Option<&'static str>,
+    pub airing_kind: Option<String>,
     pub episode_title: Option<String>,
     pub programme_year: Option<String>,
 }
@@ -354,7 +354,7 @@ struct ProgrammeChildren {
     image_url: String,
     has_catchup: bool,
     episode_number: Option<String>,
-    airing_kind: Option<&'static str>,
+    airing_kind: Option<String>,
     episode_title: Option<String>,
     programme_year: Option<String>,
 }
@@ -425,14 +425,14 @@ fn parse_programme_children(reader: &mut Reader<&[u8]>) -> ProgrammeChildren {
                     // See the note above: a repeat marker is not an archive.
                     "previously-shown" => {
                         depth += 1;
-                        if airing_kind != Some("new") {
-                            airing_kind = Some("repeat");
+                        if airing_kind != Some("new".to_string()) {
+                            airing_kind = Some("repeat".to_string());
                         }
                     }
                     "new" => {
                         tally_child("new");
                         depth += 1;
-                        airing_kind = Some("new");
+                        airing_kind = Some("new".to_string());
                     }
                     other => {
                         tally_child(other);
@@ -459,13 +459,13 @@ fn parse_programme_children(reader: &mut Reader<&[u8]>) -> ProgrammeChildren {
                     }
                     // See the note above: a repeat marker is not an archive.
                     "previously-shown" => {
-                        if airing_kind != Some("new") {
-                            airing_kind = Some("repeat");
+                        if airing_kind != Some("new".to_string()) {
+                            airing_kind = Some("repeat".to_string());
                         }
                     }
                     "new" => {
                         tally_child("new");
-                        airing_kind = Some("new");
+                        airing_kind = Some("new".to_string());
                     }
                     other => tally_child(other),
                 }
@@ -693,7 +693,7 @@ mod tests {
         let out = parse_xmltv(xml, "src");
         assert_eq!(out.entries.len(), 1, "the programme must still parse");
         assert_eq!(out.entries[0].episode_number.as_deref(), Some("2.4."));
-        assert_eq!(out.entries[0].airing_kind, Some("new"));
+        assert_eq!(out.entries[0].airing_kind, Some("new".to_string()));
         assert_eq!(out.entries[0].programme_year.as_deref(), Some("2013"));
         assert_eq!(out.entries[0].episode_title.as_deref(), Some("The Weight of One Man's Heart"));
         assert_eq!(SEEN_EPISODE_NUM.load(Ordering::Relaxed), before + 1);
@@ -803,8 +803,8 @@ mod tests {
         assert_eq!(output.entries.len(), 3);
         assert!(!output.entries[0].has_catchup, "self-closing repeat marker");
         assert!(!output.entries[1].has_catchup, "paired repeat marker");
-        assert_eq!(output.entries[0].airing_kind, Some("repeat"));
-        assert_eq!(output.entries[1].airing_kind, Some("repeat"));
+        assert_eq!(output.entries[0].airing_kind, Some("repeat".to_string()));
+        assert_eq!(output.entries[1].airing_kind, Some("repeat".to_string()));
         // The genuine per-programme extension still counts.
         assert!(
             output.entries[2].has_catchup,

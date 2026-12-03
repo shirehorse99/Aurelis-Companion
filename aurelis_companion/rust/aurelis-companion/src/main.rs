@@ -852,6 +852,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route(bundle_store::OWNERSHIP_PATH, put(bundle_store::put_route).get(bundle_store::settings_route))
         .route(betfair_relay::PATH, post(betfair_relay::relay_route))
         .route("/v1/dvr/schedule", post(dvr::schedule_route))
+        .route("/v1/dvr/schedule-from-epg", post(dvr::schedule_from_epg_route))
         .route("/v1/dvr/recordings", get(dvr::list_route))
         .route("/v1/dvr/recordings/:id", axum::routing::delete(dvr::delete_route))
         .route("/v1/dvr/recordings/:id/protect", post(dvr::protect_route))

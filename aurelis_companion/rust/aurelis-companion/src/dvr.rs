@@ -25,6 +25,8 @@ pub const FILES_DIR: &str = "files";
 pub const RECORDINGS_FILE: &str = "recordings.json";
 pub const STREAM_TOKEN_VALIDITY_MS: i64 = 24 * 3600 * 1000; // 24 hours
 pub const AUTO_PRUNE_WATERMARK_MB: u64 = 5120; // 5 GB floor before auto-pruning old unprotected captures
+pub const DEFAULT_PADDING_BEFORE_MS: i64 = 60_000; // 60 seconds
+pub const DEFAULT_PADDING_AFTER_MS: i64 = 120_000; // 120 seconds
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -68,6 +70,10 @@ pub struct RecordingEntry {
     pub playback_url: Option<String>,
     #[serde(default)]
     pub protected: bool,
+    #[serde(default)]
+    pub padding_before_ms: i64,
+    #[serde(default)]
+    pub padding_after_ms: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,6 +88,12 @@ pub struct ScheduleRequest {
     pub start_ms: i64,
     pub end_ms: i64,
     pub device_name: String,
+    #[serde(default)]
+    pub padding_before_ms: i64,
+    #[serde(default)]
+    pub padding_after_ms: i64,
+    #[serde(default)]
+    pub epg_programme_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -185,6 +197,11 @@ impl DvrStore {
 
         let id = generate_id();
         let file_name = format!("{id}.ts");
+        
+        // Apply padding defaults if not provided
+        let padding_before = if req.padding_before_ms > 0 { req.padding_before_ms } else { DEFAULT_PADDING_BEFORE_MS };
+        let padding_after = if req.padding_after_ms > 0 { req.padding_after_ms } else { DEFAULT_PADDING_AFTER_MS };
+        
         let entry = RecordingEntry {
             id: id.clone(),
             channel_id: req.channel_id,
@@ -204,6 +221,96 @@ impl DvrStore {
             created_at_ms: now,
             playback_url: None,
             protected: false,
+            padding_before_ms: padding_before,
+            padding_after_ms: padding_after,
+        };
+
+        lock.insert(id, entry.clone());
+        if let Err(e) = self.persist_locked(&lock) {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist recording: {e}")));
+        }
+
+        Ok(entry)
+    }
+
+    /// Schedule a recording from an EPG programme.
+    /// This applies padding and validates the programme exists in the guide.
+    pub fn schedule_from_epg(
+        &self,
+        channel_id: &str,
+        channel_name: &str,
+        programme: &xmltv_parser::EntryOut,
+        stream_url: String,
+        device_name: String,
+        padding_before_ms: i64,
+        padding_after_ms: i64,
+        free_disk_mb: u64,
+    ) -> Result<RecordingEntry, (StatusCode, String)> {
+        let now = (self.wall)();
+        if free_disk_mb < crate::host::MIN_FREE_DISK_MB {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Companion free disk ({free_disk_mb} MB) is below 2048 MB floor"),
+            ));
+        }
+
+        let start_ms = programme.start_time;
+        let end_ms = programme.end_time;
+        
+        if end_ms <= start_ms {
+            return Err((StatusCode::BAD_REQUEST, "programme end time must be after start time".to_string()));
+        }
+        if end_ms <= now {
+            return Err((StatusCode::BAD_REQUEST, "programme is already in the past".to_string()));
+        }
+
+        // Apply padding
+        let padded_start = start_ms.saturating_sub(padding_before_ms);
+        let padded_end = end_ms.saturating_add(padding_after_ms);
+
+        // Check for conflicts
+        let mut lock = self.lock();
+        for existing in lock.values() {
+            if existing.channel_id == channel_id
+                && matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording)
+            {
+                let overlap = !(padded_end <= existing.scheduled_start_ms || padded_start >= existing.scheduled_end_ms);
+                if overlap {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!("channel '{}' is already scheduled during that time window", channel_name),
+                    ));
+                }
+            }
+        }
+
+        let id = generate_id();
+        let file_name = format!("{id}.ts");
+        
+        let padding_before = if padding_before_ms > 0 { padding_before_ms } else { DEFAULT_PADDING_BEFORE_MS };
+        let padding_after = if padding_after_ms > 0 { padding_after_ms } else { DEFAULT_PADDING_AFTER_MS };
+        
+        let entry = RecordingEntry {
+            id: id.clone(),
+            channel_id: channel_id.to_string(),
+            channel_name: channel_name.to_string(),
+            title: programme.title.clone(),
+            description: programme.description.clone(),
+            stream_url,
+            scheduled_start_ms: start_ms,
+            scheduled_end_ms: end_ms,
+            actual_start_ms: None,
+            actual_end_ms: None,
+            status: RecordingStatus::Scheduled,
+            file_name: Some(file_name),
+            bytes_written: 0,
+            scheduled_by_device: device_name,
+            failure_reason: None,
+            created_at_ms: (self.wall)(),
+            playback_url: None,
+            protected: false,
+            padding_before_ms: padding_before,
+            padding_after_ms: padding_after,
         };
 
         lock.insert(id, entry.clone());
@@ -661,6 +768,48 @@ pub async fn schedule_route(
     }
 }
 
+pub async fn schedule_from_epg_route(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<crate::auth::Session>,
+    body: axum::body::Bytes,
+) -> Response {
+    #[derive(serde::Deserialize)]
+    struct ScheduleFromEpgRequest {
+        channel_id: String,
+        channel_name: String,
+        programme: xmltv_parser::EntryOut,
+        device_name: String,
+        stream_url: String,
+        #[serde(default)]
+        padding_before_ms: i64,
+        #[serde(default)]
+        padding_after_ms: i64,
+    }
+
+    let req: ScheduleFromEpgRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return session.sealed_reason(StatusCode::BAD_REQUEST, &format!("invalid request JSON: {e}")),
+    };
+
+    let free_disk_mb = state.facts().disk_free_mb;
+    let padding_before = if req.padding_before_ms > 0 { req.padding_before_ms } else { DEFAULT_PADDING_BEFORE_MS };
+    let padding_after = if req.padding_after_ms > 0 { req.padding_after_ms } else { DEFAULT_PADDING_AFTER_MS };
+
+    match state.dvr.schedule_from_epg(
+        &req.channel_id,
+        &req.channel_name,
+        &req.programme,
+        req.stream_url,
+        req.device_name,
+        padding_before,
+        padding_after,
+        free_disk_mb,
+    ) {
+        Ok(entry) => session.sealed_json(StatusCode::CREATED, &serde_json::to_value(&entry).unwrap_or_default()),
+        Err((status, reason)) => session.sealed_reason(status, &reason),
+    }
+}
+
 pub async fn list_route(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<crate::auth::Session>,
@@ -902,6 +1051,9 @@ mod tests {
             start_ms: 2_000_000,
             end_ms: 1_500_000,
             device_name: "Living Room TV".into(),
+            epg_programme_id: None,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
         };
         let err = store.schedule(req_invalid, 10_000).unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -916,6 +1068,9 @@ mod tests {
             start_ms: 1_100_000,
             end_ms: 1_200_000,
             device_name: "Living Room TV".into(),
+            epg_programme_id: None,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
         };
         let entry1 = store.schedule(req1, 10_000).unwrap();
         assert_eq!(entry1.status, RecordingStatus::Scheduled);
@@ -931,6 +1086,9 @@ mod tests {
             start_ms: 1_150_000,
             end_ms: 1_250_000,
             device_name: "Bedroom TV".into(),
+            epg_programme_id: None,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
         };
         let err_overlap = store.schedule(req_overlap, 10_000).unwrap_err();
         assert_eq!(err_overlap.0, StatusCode::CONFLICT);
@@ -945,6 +1103,9 @@ mod tests {
             start_ms: 1_200_000,
             end_ms: 1_300_000,
             device_name: "Living Room TV".into(),
+            epg_programme_id: None,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
         };
         let entry2 = store.schedule(req2, 10_000).unwrap();
         assert_eq!(entry2.channel_id, "bbc1");
@@ -959,6 +1120,9 @@ mod tests {
             start_ms: 1_150_000,
             end_ms: 1_250_000,
             device_name: "Bedroom TV".into(),
+            epg_programme_id: None,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
         };
         assert!(store.schedule(req_diff, 10_000).is_ok());
     }
@@ -977,6 +1141,9 @@ mod tests {
             start_ms: 1_100_000,
             end_ms: 1_200_000,
             device_name: "Living Room TV".into(),
+            epg_programme_id: None,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
         };
         // 1000 MB free < 2048 MB floor
         let err = store.schedule(req, 1000).unwrap_err();
@@ -999,6 +1166,9 @@ mod tests {
             start_ms: 1_500_000,
             end_ms: 1_600_000,
             device_name: "Living Room TV".into(),
+            epg_programme_id: None,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
         };
         let entry = store.schedule(req, 10_000).unwrap();
 
@@ -1059,6 +1229,9 @@ mod tests {
                 start_ms: 1_000_000 + i * 100_000,
                 end_ms: 1_000_000 + i * 100_000 + 50_000,
                 device_name: "TV".into(),
+                epg_programme_id: None,
+                padding_before_ms: 0,
+                padding_after_ms: 0,
             };
             let e = store.schedule(req, 10_000).unwrap();
             entries.push(e);
@@ -1133,8 +1306,17 @@ mod tests {
         let state = Arc::new(test_state(config));
         let now = state.wall_ms();
         let entry = state.dvr.schedule(ScheduleRequest {
-            channel_id: "c4".into(), channel_name: "Channel 4".into(), title: "Test".into(), description: None,
-            stream_url: format!("http://{addr}/live.ts"), start_ms: now, end_ms: now + 24_000, device_name: "test".into(),
+            channel_id: "c4".into(),
+            channel_name: "Channel 4".into(),
+            title: "Test".into(),
+            description: None,
+            stream_url: format!("http://{addr}/live.ts"),
+            start_ms: now,
+            end_ms: now + 24_000,
+            device_name: "test".into(),
+            epg_programme_id: None,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
         }, 100_000).unwrap();
         capture_stream(state.clone(), entry.clone()).await;
         let done = state.dvr.get(&entry.id).unwrap();

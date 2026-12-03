@@ -1362,8 +1362,17 @@ mod tests {
         let state = std::sync::Arc::new(crate::state::test_state(config));
         let now = crate::state::now_ms();
         let rec = state.dvr.schedule(crate::dvr::ScheduleRequest {
-            channel_id: "c4".into(), channel_name: "Channel 4".into(), title: "Help! We Bought a Village".into(), description: None,
-            stream_url: "http://example.invalid/x.ts".into(), start_ms: now + 3_600_000, end_ms: now + 7_200_000, device_name: "tv".into(),
+            channel_id: "c4".into(),
+            channel_name: "Channel 4".into(),
+            title: "Help! We Bought a Village".into(),
+            description: None,
+            stream_url: "http://example.invalid/x.ts".into(),
+            start_ms: now + 3_600_000,
+            end_ms: now + 7_200_000,
+            device_name: "tv".into(),
+            epg_programme_id: None,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
         }, 100_000).unwrap();
         let html = render(&state.page_view(), true);
         assert!(html.contains("action=\"ui/dvr_delete\"") && html.contains("Cancel this scheduled recording?"));

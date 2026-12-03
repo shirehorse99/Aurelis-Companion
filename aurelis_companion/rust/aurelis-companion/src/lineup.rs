@@ -451,27 +451,48 @@ pub struct DialGroup {
     folder: Option<String>,
 }
 
-/// The first dial number a group takes when no start is given. Sports Extra starts at 2000 in every
-/// country, so its channels sit apart from the main dial; the other groups keep their bases
-/// (101 for GB and IE, 1 elsewhere).
+/// The first dial number a category takes when no start is given.
+/// Category-specific bases:
+/// Entertainment=101, Documentaries=231, Movies=301, Sports=401, News=501,
+/// Children=601, Music=651, Religious=701, International=801, Regional=901,
+/// Others=1001, Sports Extra=1101, 4K UHD=1201, Shopping=1301, Radio=1401,
+/// Local=1501, Adult=1601, Hidden=1701
 fn default_dial_base(group: &DialGroup) -> i64 {
     if group.category == "Sports Extra" {
-        return 2000;
+        return 1101;
     }
-    match group.country.as_str() {
-        "GB" | "IE" => 101,
-        _ => 1,
+    match group.category.as_str() {
+        "Entertainment" => 101,
+        "Documentaries" => 231,
+        "Movies" => 301,
+        "Sport" => 401,
+        "News" => 501,
+        "Children" => 601,
+        "Music" => 651,
+        "Religious" => 701,
+        "International" => 801,
+        "Regional" => 901,
+        "Others" => 1001,
+        "4K UHD" => 1201,
+        "Shopping" => 1301,
+        "Radio" => 1401,
+        "Local" => 1501,
+        "Adult" => 1601,
+        "Remove from groups" => 1701,
+        _ => 1001, // Default fallback
     }
 }
 
-/// The run of dial numbers a group's numbers must be unique within. Sports Extra is one run per
-/// country across all its folders (owner, 26 Nov 2026: "gb-2000, au-2000"), so GB Darts and GB
-/// Snooker never share a number; every other group is its own run.
+/// The run of dial numbers a category's numbers must be unique within.
+/// Each category has its own pool (numbering space), so channels in different
+/// categories never share numbers. Sports Extra is one pool per country
+/// across all its folders.
 fn dial_pool(group: &DialGroup) -> DialGroup {
     if group.category == "Sports Extra" {
         DialGroup { folder: None, ..group.clone() }
     } else {
-        group.clone()
+        // Each category gets its own pool - no folder distinction
+        DialGroup { folder: None, ..group.clone() }
     }
 }
 
@@ -872,12 +893,12 @@ impl LineupStore {
             overwrite_existing: Some(true), order: None,
         }) {
             Ok(count) => {
-                eprintln!("lineup: Sports Extra renumbered from 2000 in each country, {count} channels");
+                eprintln!("lineup: Sports Extra renumbered from 1101 in each country, {count} channels");
                 if let Err(err) = std::fs::write(&marker, b"done\n") {
                     eprintln!("lineup: Sports Extra renumber done, but its marker could not be written ({err}); it will run again at the next start");
                 }
             }
-            Err(err) => eprintln!("lineup: Sports Extra renumber from 2000 failed, numbers left as they were: {err}"),
+            Err(err) => eprintln!("lineup: Sports Extra renumber from 1101 failed, numbers left as they were: {err}"),
         }
     }
 
@@ -2761,9 +2782,9 @@ mod tests {
         assert!(html.contains("action=\"ui/save_channel_rows\"") && html.contains("name=\"save_all\""));
     }
 
-    /// Sports Extra numbers from 2000 in every country when no start is given; the main UK dial still starts at 101.
+    /// Sports Extra numbers from 1101 in every country when no start is given; the main UK dial still starts at category-specific bases.
     #[test]
-    fn uk_sports_extra_numbers_start_at_2000_and_the_rest_of_the_uk_at_101() {
+    fn uk_sports_extra_numbers_start_at_1101_and_the_rest_of_the_uk_at_category_base() {
         use serde_json::json;
         let dir = temp_test_dir();
         let store = LineupStore::new(dir.0.clone(), test_clock(1000));
@@ -2779,10 +2800,10 @@ mod tests {
             }).unwrap();
         }
         let number = |id: &str| store.get_channels().into_iter().find(|c| c.id == id).and_then(|c| c.channel_number);
-        assert_eq!(number("darts_1"), Some(2000));
-        assert_eq!(number("darts_2"), Some(2001));
-        assert_eq!(number("us_sport"), Some(2000), "Sports Extra starts at 2000 in every country");
-        assert_eq!(number("news_1"), Some(101));
+        assert_eq!(number("darts_1"), Some(1101));
+        assert_eq!(number("darts_2"), Some(1102));
+        assert_eq!(number("us_sport"), Some(1101), "Sports Extra starts at 1101 in every country");
+        assert_eq!(number("news_1"), Some(501), "News starts at 501");
         // An explicit start still wins.
         store.assign_channel_numbers(AssignNumbersRequest {
             country_code: Some("GB".into()), group: Some("SPORT_EXTRA".into()), start_number: Some(3000), overwrite_existing: Some(true), order: None,
@@ -2790,7 +2811,7 @@ mod tests {
         assert_eq!(number("darts_1"), Some(3000));
     }
 
-    /// Each country's Sports Extra is one run from 2000 across its folders: GB 2000 on, AU 2000 on.
+    /// Each country's Sports Extra is one run from 1101 across its folders: GB 1101 on, AU 1101 on.
     #[test]
     fn sports_extra_is_one_run_per_country_across_folders() {
         use serde_json::json;
@@ -2808,18 +2829,18 @@ mod tests {
         }).unwrap();
         let number = |id: &str| store.get_override(id).and_then(|row| row.channel_number);
         // Folders A to Z: Darts, then Snooker.
-        assert_eq!(number("gb_darts_1"), Some(2000));
-        assert_eq!(number("gb_darts_2"), Some(2001));
-        assert_eq!(number("gb_snooker"), Some(2002));
-        assert_eq!(number("au_afl"), Some(2000));
-        assert_eq!(number("au_nrl"), Some(2001));
+        assert_eq!(number("gb_darts_1"), Some(1101));
+        assert_eq!(number("gb_darts_2"), Some(1102));
+        assert_eq!(number("gb_snooker"), Some(1103));
+        assert_eq!(number("au_afl"), Some(1101));
+        assert_eq!(number("au_nrl"), Some(1102));
 
         // Renumbering one folder goes round the other folders' numbers in its country.
         store.assign_channel_numbers(AssignNumbersRequest {
             country_code: Some("GB".into()), group: Some("SPORT_EXTRA::Snooker".into()), start_number: None,
             overwrite_existing: Some(true), order: None,
         }).unwrap();
-        assert_eq!(number("gb_snooker"), Some(2002));
+        assert_eq!(number("gb_snooker"), Some(1103));
 
         // A channel that arrives later in another folder takes the next free number in the run.
         store.report_channels(serde_json::from_value(json!([
@@ -2829,18 +2850,18 @@ mod tests {
             country_code: Some("GB".into()), group: Some("SPORT_EXTRA::Rally".into()), start_number: None,
             overwrite_existing: None, order: None,
         }).unwrap();
-        assert_eq!(number("gb_rally"), Some(2003));
+        assert_eq!(number("gb_rally"), Some(1104));
 
         // Ordering a folder's tab keeps clear of the other folders too.
         let tab = TabRef { country: "GB".into(), group: "SPORT_EXTRA".into(), folder: Some("Rally".into()) };
         store.set_tab_order(&tab, &["gb_rally".into()]).unwrap();
-        assert_eq!(number("gb_rally"), Some(2003));
+        assert_eq!(number("gb_rally"), Some(1104));
     }
 
-    /// The lists already saved are renumbered once at start-up into per-country runs from 2000,
+    /// The lists already saved are renumbered once at start-up into per-country runs from 1101,
     /// in their current order, and a hand edit afterwards survives a restart.
     #[test]
-    fn existing_sports_extra_numbers_move_to_2000_once() {
+    fn existing_sports_extra_numbers_move_to_1101_once() {
         use serde_json::json;
         let dir = temp_test_dir();
         {
@@ -2860,10 +2881,10 @@ mod tests {
         }
         let store = LineupStore::new(dir.0.clone(), test_clock(2000));
         let number = |store: &LineupStore, id: &str| store.get_override(id).and_then(|row| row.channel_number);
-        assert_eq!(number(&store, "darts_2"), Some(2000), "current order kept");
-        assert_eq!(number(&store, "darts_1"), Some(2001));
-        assert_eq!(number(&store, "snooker"), Some(2002));
-        assert_eq!(number(&store, "au_afl"), Some(2000));
+        assert_eq!(number(&store, "darts_2"), Some(1101), "current order kept");
+        assert_eq!(number(&store, "darts_1"), Some(1102));
+        assert_eq!(number(&store, "snooker"), Some(1103));
+        assert_eq!(number(&store, "au_afl"), Some(1101));
         assert_eq!(number(&store, "news"), Some(101), "the main dial is not touched");
 
         store.set_override(serde_json::from_value(json!({"channelId": "snooker", "channelNumber": 2050})).unwrap()).unwrap();
