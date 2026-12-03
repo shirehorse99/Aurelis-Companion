@@ -272,6 +272,56 @@ pub enum DiskPressure {
     Emergency,
 }
 
+/// Recording lifecycle event for notifications
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RecordingEvent {
+    /// Recording started
+    Started {
+        id: String,
+        title: String,
+        channel_name: String,
+        scheduled_start_ms: i64,
+        actual_start_ms: i64,
+    },
+    /// Recording finished successfully
+    Finished {
+        id: String,
+        title: String,
+        channel_name: String,
+        scheduled_start_ms: i64,
+        actual_start_ms: i64,
+        actual_end_ms: i64,
+        bytes_written: u64,
+    },
+    /// Recording failed
+    Failed {
+        id: String,
+        title: String,
+        channel_name: String,
+        scheduled_start_ms: i64,
+        error: String,
+    },
+    /// Recording was cancelled
+    Cancelled {
+        id: String,
+        title: String,
+        channel_name: String,
+        scheduled_start_ms: i64,
+        reason: Option<String>,
+    },
+    /// Recording was pruned (deleted to free space)
+    Pruned {
+        id: String,
+        title: String,
+        channel_name: String,
+        scheduled_start_ms: i64,
+    },
+}
+
+/// Callback type for recording event notifications
+pub type RecordingEventCallback = Arc<dyn Fn(RecordingEvent) + Send + Sync>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSeriesRules {
     version: u32,
@@ -286,6 +336,7 @@ pub struct DvrStore {
     gate: tokio::sync::Mutex<()>,
     wall: WallClock,
     total_bytes: AtomicU64,
+    event_callback: Mutex<Option<RecordingEventCallback>>,
 }
 
 fn generate_id() -> String {
@@ -337,6 +388,7 @@ impl DvrStore {
             gate: tokio::sync::Mutex::new(()),
             wall,
             total_bytes: AtomicU64::new(total_bytes),
+            event_callback: Mutex::new(None),
         })
     }
 
@@ -358,6 +410,26 @@ impl DvrStore {
         let stored = StoredSeriesRules { version: 1, rules: list };
         let bytes = serde_json::to_vec_pretty(&stored).map_err(|e| format!("serialization error: {e}"))?;
         write_atomic(&self.dir, SERIES_RULES_FILE, &bytes)
+    }
+
+    /// Set the callback for recording event notifications
+    pub fn set_event_callback(&self, callback: RecordingEventCallback) {
+        let mut lock = self.event_callback.lock().unwrap_or_else(|e| e.into_inner());
+        *lock = Some(callback);
+    }
+
+    /// Remove the event callback
+    pub fn clear_event_callback(&self) {
+        let mut lock = self.event_callback.lock().unwrap_or_else(|e| e.into_inner());
+        *lock = None;
+    }
+
+    /// Emit a recording event to the callback if set
+    fn emit_event(&self, event: RecordingEvent) {
+        let lock = self.event_callback.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cb) = lock.as_ref() {
+            cb(event);
+        }
     }
 
     fn lock_series(&self) -> MutexGuard<'_, HashMap<String, SeriesRecordingRule>> {
@@ -838,34 +910,49 @@ impl DvrStore {
         let needed_bytes = (target_free_mb.saturating_sub(current_free_mb)) * 1024 * 1024;
         let mut freed_bytes = 0u64;
         let mut pruned_count = 0usize;
+        let mut pruned_events = Vec::new();
 
-        let mut lock = self.lock();
-        let mut candidates: Vec<(String, i64, u64)> = lock.values()
-            .filter(|r| !r.protected && matches!(r.status, RecordingStatus::Finished | RecordingStatus::Partial | RecordingStatus::Failed | RecordingStatus::Cancelled))
-            .map(|r| (r.id.clone(), r.scheduled_start_ms, r.bytes_written))
-            .collect();
+        {
+            let mut lock = self.lock();
+            let mut candidates: Vec<(String, i64, u64, String, String)> = lock.values()
+                .filter(|r| !r.protected && matches!(r.status, RecordingStatus::Finished | RecordingStatus::Partial | RecordingStatus::Failed | RecordingStatus::Cancelled))
+                .map(|r| (r.id.clone(), r.scheduled_start_ms, r.bytes_written, r.title.clone(), r.channel_name.clone()))
+                .collect();
 
-        candidates.sort_by_key(|(_, start, _)| *start);
+            candidates.sort_by_key(|(_, start, _, _, _)| *start);
 
-        for (id, _, bytes) in candidates {
-            if freed_bytes >= needed_bytes {
-                break;
+            for (id, _, bytes, title, channel_name) in candidates {
+                if freed_bytes >= needed_bytes {
+                    break;
+                }
+                lock.remove(&id);
+                let path = self.files_dir.join(format!("{id}.ts"));
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    let file_len = meta.len();
+                    self.total_bytes.fetch_sub(file_len, Ordering::Relaxed);
+                    freed_bytes += file_len;
+                    let _ = std::fs::remove_file(path);
+                } else {
+                    freed_bytes += bytes;
+                }
+                // Collect Pruned event to emit after lock is released
+                pruned_events.push(RecordingEvent::Pruned {
+                    id: id.clone(),
+                    title,
+                    channel_name,
+                    scheduled_start_ms: 0,
+                });
+                pruned_count += 1;
             }
-            lock.remove(&id);
-            let path = self.files_dir.join(format!("{id}.ts"));
-            if let Ok(meta) = std::fs::metadata(&path) {
-                let file_len = meta.len();
-                self.total_bytes.fetch_sub(file_len, Ordering::Relaxed);
-                freed_bytes += file_len;
-                let _ = std::fs::remove_file(path);
-            } else {
-                freed_bytes += bytes;
-            }
-            pruned_count += 1;
-        }
 
-        if pruned_count > 0 {
-            let _ = self.persist_locked(&lock);
+            if pruned_count > 0 {
+                let _ = self.persist_locked(&lock);
+            }
+        } // lock dropped here
+
+        // Emit events after lock is released
+        for event in pruned_events {
+            self.emit_event(event);
         }
         pruned_count
     }
@@ -904,77 +991,150 @@ impl DvrStore {
             DiskPressure::Normal => return (0, 0, pressure),
         };
 
-        let mut lock = self.lock();
-        
-        // Build candidates: unprotected finished/partial/failed/cancelled recordings
-        // Sort by: oldest first, then largest first (to free space quickly)
-        let mut candidates: Vec<(String, i64, u64, bool)> = lock.values()
-            .filter(|r| matches!(r.status, RecordingStatus::Finished | RecordingStatus::Partial | RecordingStatus::Failed | RecordingStatus::Cancelled))
-            .map(|r| (r.id.clone(), r.scheduled_start_ms, r.bytes_written, r.protected))
-            .collect();
-
-        // Sort by protection status (unprotected first), then by age (oldest first), then by size (largest first)
-        candidates.sort_by(|a, b| {
-            // Unprotected first
-            if a.3 != b.3 {
-                return a.3.cmp(&b.3); // false (unprotected) < true (protected)
-            }
-            // Oldest first
-            a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)) // Then largest first
-        });
-
         let mut freed_bytes = 0u64;
         let mut pruned_count = 0usize;
         let needed_bytes = target_mb.saturating_sub(free_mb) * 1024 * 1024;
+        let mut pruned_events = Vec::new();
 
-        for (id, _, bytes, protected) in candidates {
-            if freed_bytes >= needed_bytes && pressure != DiskPressure::Emergency {
-                break;
-            }
+        {
+            let mut lock = self.lock();
             
-            // In emergency, prune even protected recordings if still needed
-            if protected && pressure != DiskPressure::Emergency {
-                continue;
+            // Build candidates: unprotected finished/partial/failed/cancelled recordings
+            // Sort by: oldest first, then largest first (to free space quickly)
+            let mut candidates: Vec<(String, i64, u64, bool, String, String)> = lock.values()
+                .filter(|r| matches!(r.status, RecordingStatus::Finished | RecordingStatus::Partial | RecordingStatus::Failed | RecordingStatus::Cancelled))
+                .map(|r| (r.id.clone(), r.scheduled_start_ms, r.bytes_written, r.protected, r.title.clone(), r.channel_name.clone()))
+                .collect();
+
+            // Sort by protection status (unprotected first), then by age (oldest first), then by size (largest first)
+            candidates.sort_by(|a, b| {
+                // Unprotected first
+                if a.3 != b.3 {
+                    return a.3.cmp(&b.3); // false (unprotected) < true (protected)
+                }
+                // Oldest first
+                a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)) // Then largest first
+            });
+
+            for (id, _, bytes, protected, title, channel_name) in candidates {
+                if freed_bytes >= needed_bytes && pressure != DiskPressure::Emergency {
+                    break;
+                }
+                
+                // In emergency, prune even protected recordings if still needed
+                if protected && pressure != DiskPressure::Emergency {
+                    continue;
+                }
+
+                lock.remove(&id);
+                let path = self.files_dir.join(format!("{id}.ts"));
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    let file_len = meta.len();
+                    self.total_bytes.fetch_sub(file_len, Ordering::Relaxed);
+                    freed_bytes += file_len;
+                    let _ = std::fs::remove_file(path);
+                } else {
+                    freed_bytes += bytes;
+                }
+                // Collect Pruned event to emit after lock is released
+                pruned_events.push(RecordingEvent::Pruned {
+                    id: id.clone(),
+                    title,
+                    channel_name,
+                    scheduled_start_ms: 0,
+                });
+                pruned_count += 1;
             }
 
-            lock.remove(&id);
-            let path = self.files_dir.join(format!("{id}.ts"));
-            if let Ok(meta) = std::fs::metadata(&path) {
-                let file_len = meta.len();
-                self.total_bytes.fetch_sub(file_len, Ordering::Relaxed);
-                freed_bytes += file_len;
-                let _ = std::fs::remove_file(path);
-            } else {
-                freed_bytes += bytes;
+            if pruned_count > 0 {
+                let _ = self.persist_locked(&lock);
             }
-            pruned_count += 1;
-        }
+        } // lock dropped here
 
-        if pruned_count > 0 {
-            let _ = self.persist_locked(&lock);
+        // Emit events after lock is released
+        for event in pruned_events {
+            self.emit_event(event);
         }
 
         (pruned_count, freed_bytes, pressure)
     }
 
     pub fn update_status(&self, id: &str, status: RecordingStatus, bytes: Option<u64>, error: Option<String>) {
-        let mut lock = self.lock();
-        if let Some(entry) = lock.get_mut(id) {
-            entry.status = status;
-            let now = (self.wall)();
-            if status == RecordingStatus::Recording && entry.actual_start_ms.is_none() {
-                entry.actual_start_ms = Some(now);
+        let mut event_to_emit: Option<RecordingEvent> = None;
+        
+        {
+            let mut lock = self.lock();
+            if let Some(entry) = lock.get_mut(id) {
+                let old_status = entry.status;
+                entry.status = status;
+                let now = (self.wall)();
+                if status == RecordingStatus::Recording && entry.actual_start_ms.is_none() {
+                    entry.actual_start_ms = Some(now);
+                }
+                if matches!(status, RecordingStatus::Finished | RecordingStatus::Partial | RecordingStatus::Failed | RecordingStatus::Cancelled) {
+                    entry.actual_end_ms = Some(now);
+                }
+                if let Some(b) = bytes {
+                    entry.bytes_written = b;
+                }
+                if let Some(err) = error {
+                    entry.failure_reason = Some(err);
+                }
+                // Drop mutable reference to entry before calling persist_locked
+                drop(entry);
+                let _ = self.persist_locked(&lock);
+                
+                // Emit event for status changes
+                event_to_emit = match (old_status, status) {
+                    (RecordingStatus::Scheduled, RecordingStatus::Recording) => {
+                        Some(RecordingEvent::Started {
+                            id: id.to_string(),
+                            title: lock.get(id).map(|e| e.title.clone()).unwrap_or_default(),
+                            channel_name: lock.get(id).map(|e| e.channel_name.clone()).unwrap_or_default(),
+                            scheduled_start_ms: lock.get(id).map(|e| e.scheduled_start_ms).unwrap_or(0),
+                            actual_start_ms: lock.get(id).and_then(|e| e.actual_start_ms).unwrap_or(now),
+                        })
+                    }
+                    (_, RecordingStatus::Finished | RecordingStatus::Partial) if old_status != status => {
+                        let entry_ref = lock.get(id);
+                        Some(RecordingEvent::Finished {
+                            id: id.to_string(),
+                            title: entry_ref.map(|e| e.title.clone()).unwrap_or_default(),
+                            channel_name: entry_ref.map(|e| e.channel_name.clone()).unwrap_or_default(),
+                            scheduled_start_ms: entry_ref.map(|e| e.scheduled_start_ms).unwrap_or(0),
+                            actual_start_ms: entry_ref.and_then(|e| e.actual_start_ms).unwrap_or(0),
+                            actual_end_ms: entry_ref.and_then(|e| e.actual_end_ms).unwrap_or(now),
+                            bytes_written: entry_ref.map(|e| e.bytes_written).unwrap_or(0),
+                        })
+                    }
+                    (_, RecordingStatus::Failed) if old_status != status => {
+                        let entry_ref = lock.get(id);
+                        Some(RecordingEvent::Failed {
+                            id: id.to_string(),
+                            title: entry_ref.map(|e| e.title.clone()).unwrap_or_default(),
+                            channel_name: entry_ref.map(|e| e.channel_name.clone()).unwrap_or_default(),
+                            scheduled_start_ms: entry_ref.map(|e| e.scheduled_start_ms).unwrap_or(0),
+                            error: entry_ref.and_then(|e| e.failure_reason.clone()).unwrap_or_else(|| "Unknown error".to_string()),
+                        })
+                    }
+                    (_, RecordingStatus::Cancelled) if old_status != status => {
+                        let entry_ref = lock.get(id);
+                        Some(RecordingEvent::Cancelled {
+                            id: id.to_string(),
+                            title: entry_ref.map(|e| e.title.clone()).unwrap_or_default(),
+                            channel_name: entry_ref.map(|e| e.channel_name.clone()).unwrap_or_default(),
+                            scheduled_start_ms: entry_ref.map(|e| e.scheduled_start_ms).unwrap_or(0),
+                            reason: entry_ref.and_then(|e| e.failure_reason.clone()),
+                        })
+                    }
+                    _ => None,
+                };
             }
-            if matches!(status, RecordingStatus::Finished | RecordingStatus::Partial | RecordingStatus::Failed | RecordingStatus::Cancelled) {
-                entry.actual_end_ms = Some(now);
-            }
-            if let Some(b) = bytes {
-                entry.bytes_written = b;
-            }
-            if let Some(err) = error {
-                entry.failure_reason = Some(err);
-            }
-            let _ = self.persist_locked(&lock);
+        } // lock dropped here
+        
+        // Emit event after lock is released
+        if let Some(event) = event_to_emit {
+            self.emit_event(event);
         }
     }
 
@@ -987,19 +1147,67 @@ impl DvrStore {
     }
 
     pub fn finish_recording(&self, id: &str, status: RecordingStatus, bytes: u64, error: Option<String>) {
-        let mut lock = self.lock();
-        if let Some(entry) = lock.get_mut(id) {
-            let old_bytes = entry.bytes_written;
-            entry.status = status;
-            entry.bytes_written = bytes;
-            entry.actual_end_ms = Some((self.wall)());
-            if let Some(err) = error {
-                entry.failure_reason = Some(err);
+        let mut event_to_emit: Option<RecordingEvent> = None;
+        
+        {
+            let mut lock = self.lock();
+            if let Some(entry) = lock.get_mut(id) {
+                let old_status = entry.status;
+                let old_bytes = entry.bytes_written;
+                entry.status = status;
+                entry.bytes_written = bytes;
+                entry.actual_end_ms = Some((self.wall)());
+                if let Some(err) = error {
+                    entry.failure_reason = Some(err);
+                }
+                if bytes > old_bytes {
+                    self.total_bytes.fetch_add(bytes - old_bytes, Ordering::Relaxed);
+                }
+                // Drop mutable reference to entry before calling persist_locked
+                drop(entry);
+                let _ = self.persist_locked(&lock);
+                
+                // Emit event for status changes
+                event_to_emit = match (old_status, status) {
+                    (_, RecordingStatus::Finished | RecordingStatus::Partial) if old_status != status => {
+                        let entry_ref = lock.get(id);
+                        Some(RecordingEvent::Finished {
+                            id: id.to_string(),
+                            title: entry_ref.map(|e| e.title.clone()).unwrap_or_default(),
+                            channel_name: entry_ref.map(|e| e.channel_name.clone()).unwrap_or_default(),
+                            scheduled_start_ms: entry_ref.map(|e| e.scheduled_start_ms).unwrap_or(0),
+                            actual_start_ms: entry_ref.and_then(|e| e.actual_start_ms).unwrap_or(0),
+                            actual_end_ms: entry_ref.and_then(|e| e.actual_end_ms).unwrap_or((self.wall)()),
+                            bytes_written: entry_ref.map(|e| e.bytes_written).unwrap_or(0),
+                        })
+                    }
+                    (_, RecordingStatus::Failed) if old_status != status => {
+                        let entry_ref = lock.get(id);
+                        Some(RecordingEvent::Failed {
+                            id: id.to_string(),
+                            title: entry_ref.map(|e| e.title.clone()).unwrap_or_default(),
+                            channel_name: entry_ref.map(|e| e.channel_name.clone()).unwrap_or_default(),
+                            scheduled_start_ms: entry_ref.map(|e| e.scheduled_start_ms).unwrap_or(0),
+                            error: entry_ref.and_then(|e| e.failure_reason.clone()).unwrap_or_else(|| "Unknown error".to_string()),
+                        })
+                    }
+                    (_, RecordingStatus::Cancelled) if old_status != status => {
+                        let entry_ref = lock.get(id);
+                        Some(RecordingEvent::Cancelled {
+                            id: id.to_string(),
+                            title: entry_ref.map(|e| e.title.clone()).unwrap_or_default(),
+                            channel_name: entry_ref.map(|e| e.channel_name.clone()).unwrap_or_default(),
+                            scheduled_start_ms: entry_ref.map(|e| e.scheduled_start_ms).unwrap_or(0),
+                            reason: entry_ref.and_then(|e| e.failure_reason.clone()),
+                        })
+                    }
+                    _ => None,
+                };
             }
-            if bytes > old_bytes {
-                self.total_bytes.fetch_add(bytes - old_bytes, Ordering::Relaxed);
-            }
-            let _ = self.persist_locked(&lock);
+        } // lock dropped here
+        
+        if let Some(event) = event_to_emit {
+            self.emit_event(event);
         }
     }
 
