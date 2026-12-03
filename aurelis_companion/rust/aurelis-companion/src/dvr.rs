@@ -259,6 +259,19 @@ struct StoredRecordings {
 
 const SERIES_RULES_FILE: &str = "series_rules.json";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskPressure {
+    /// Plenty of space available
+    Normal,
+    /// Below warning threshold (default: 5GB) - start considering pruning
+    Warning,
+    /// Below critical threshold (default: 2GB) - aggressive pruning
+    Critical,
+    /// Below emergency threshold (default: 1GB) - emergency pruning (including protected if needed)
+    Emergency,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSeriesRules {
     version: u32,
@@ -855,6 +868,93 @@ impl DvrStore {
             let _ = self.persist_locked(&lock);
         }
         pruned_count
+    }
+
+    /// Check current disk pressure level based on free space
+    pub fn check_disk_pressure(&self, free_mb: u64) -> DiskPressure {
+        const EMERGENCY_MB: u64 = 1024;    // 1 GB
+        const CRITICAL_MB: u64 = 2048;     // 2 GB
+        const WARNING_MB: u64 = 5120;      // 5 GB
+        
+        if free_mb < EMERGENCY_MB {
+            DiskPressure::Emergency
+        } else if free_mb < CRITICAL_MB {
+            DiskPressure::Critical
+        } else if free_mb < WARNING_MB {
+            DiskPressure::Warning
+        } else {
+            DiskPressure::Normal
+        }
+    }
+
+    /// Auto-prune based on disk pressure level
+    /// Returns (pruned_count, bytes_freed, pressure_level)
+    pub fn auto_prune_for_pressure(&self, free_mb: u64) -> (usize, u64, DiskPressure) {
+        let pressure = self.check_disk_pressure(free_mb);
+        
+        if pressure == DiskPressure::Normal {
+            return (0, 0, pressure);
+        }
+
+        // Target free space based on pressure level
+        let target_mb: u64 = match pressure {
+            DiskPressure::Warning => 5120,   // Target 5 GB
+            DiskPressure::Critical => 2048,  // Target 2 GB
+            DiskPressure::Emergency => 4096, // Target 4 GB aggressively
+            DiskPressure::Normal => return (0, 0, pressure),
+        };
+
+        let mut lock = self.lock();
+        
+        // Build candidates: unprotected finished/partial/failed/cancelled recordings
+        // Sort by: oldest first, then largest first (to free space quickly)
+        let mut candidates: Vec<(String, i64, u64, bool)> = lock.values()
+            .filter(|r| matches!(r.status, RecordingStatus::Finished | RecordingStatus::Partial | RecordingStatus::Failed | RecordingStatus::Cancelled))
+            .map(|r| (r.id.clone(), r.scheduled_start_ms, r.bytes_written, r.protected))
+            .collect();
+
+        // Sort by protection status (unprotected first), then by age (oldest first), then by size (largest first)
+        candidates.sort_by(|a, b| {
+            // Unprotected first
+            if a.3 != b.3 {
+                return a.3.cmp(&b.3); // false (unprotected) < true (protected)
+            }
+            // Oldest first
+            a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)) // Then largest first
+        });
+
+        let mut freed_bytes = 0u64;
+        let mut pruned_count = 0usize;
+        let needed_bytes = target_mb.saturating_sub(free_mb) * 1024 * 1024;
+
+        for (id, _, bytes, protected) in candidates {
+            if freed_bytes >= needed_bytes && pressure != DiskPressure::Emergency {
+                break;
+            }
+            
+            // In emergency, prune even protected recordings if still needed
+            if protected && pressure != DiskPressure::Emergency {
+                continue;
+            }
+
+            lock.remove(&id);
+            let path = self.files_dir.join(format!("{id}.ts"));
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let file_len = meta.len();
+                self.total_bytes.fetch_sub(file_len, Ordering::Relaxed);
+                freed_bytes += file_len;
+                let _ = std::fs::remove_file(path);
+            } else {
+                freed_bytes += bytes;
+            }
+            pruned_count += 1;
+        }
+
+        if pruned_count > 0 {
+            let _ = self.persist_locked(&lock);
+        }
+
+        (pruned_count, freed_bytes, pressure)
     }
 
     pub fn update_status(&self, id: &str, status: RecordingStatus, bytes: Option<u64>, error: Option<String>) {
