@@ -251,6 +251,60 @@ pub struct ScheduleRequest {
     pub epg_programme_id: Option<String>,
 }
 
+/// External Scheduler API request/response types
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalScheduleRequest {
+    pub channel_id: String,
+    pub channel_name: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub stream_url: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub padding_before_ms: Option<i64>,
+    #[serde(default)]
+    pub padding_after_ms: Option<i64>,
+    #[serde(default)]
+    pub protected: Option<bool>,
+    #[serde(default)]
+    pub catchup_url: Option<String>,
+    #[serde(default)]
+    pub series_title: Option<String>,
+    #[serde(default)]
+    pub episode_number: Option<String>,
+    #[serde(default)]
+    pub episode_title: Option<String>,
+    #[serde(default)]
+    pub programme_year: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalListFilter {
+    #[serde(default)]
+    pub status: Option<RecordingStatus>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub from_ms: Option<i64>,
+    #[serde(default)]
+    pub to_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskInfo {
+    pub used_bytes: u64,
+    pub used_mb: u64,
+    pub free_mb: u64,
+    pub pressure: DiskPressure,
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredRecordings {
     version: u32,
@@ -1264,6 +1318,165 @@ impl DvrStore {
         let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC can take 32-byte key");
         mac.update(format!("{id}:{expires_at_ms}").as_bytes());
         mac.verify_slice(&given_bytes).is_ok()
+    }
+
+    /// External Scheduler API: Schedule a recording from external system
+    /// Returns the created recording entry or error
+    pub fn external_schedule(&self, req: ExternalScheduleRequest, free_disk_mb: u64) -> Result<RecordingEntry, (StatusCode, String)> {
+        let now = (self.wall)();
+        if req.end_ms <= req.start_ms {
+            return Err((StatusCode::BAD_REQUEST, "recording end time must be after start time".to_string()));
+        }
+        if req.end_ms <= now {
+            return Err((StatusCode::BAD_REQUEST, "recording is already in the past".to_string()));
+        }
+        if free_disk_mb < crate::host::MIN_FREE_DISK_MB {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Companion free disk ({free_disk_mb} MB) is below 2048 MB floor"),
+            ));
+        }
+
+        let mut lock = self.lock();
+        
+        // Check for conflicts
+        let padded_start = req.start_ms.saturating_sub(req.padding_before_ms.unwrap_or(DEFAULT_PADDING_BEFORE_MS));
+        let padded_end = req.end_ms.saturating_add(req.padding_after_ms.unwrap_or(DEFAULT_PADDING_AFTER_MS));
+        
+        for existing in lock.values() {
+            if existing.channel_id == req.channel_id
+                && matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording)
+            {
+                let overlap = !(padded_end <= existing.scheduled_start_ms || padded_start >= existing.scheduled_end_ms);
+                if overlap {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!("channel '{}' is already scheduled during that time window", req.channel_name),
+                    ));
+                }
+            }
+        }
+
+        let id = generate_id();
+        let file_name = format!("{id}.ts");
+        
+        let padding_before = req.padding_before_ms.unwrap_or(DEFAULT_PADDING_BEFORE_MS);
+        let padding_after = req.padding_after_ms.unwrap_or(DEFAULT_PADDING_AFTER_MS);
+        
+        let entry = RecordingEntry {
+            id: id.clone(),
+            channel_id: req.channel_id,
+            channel_name: req.channel_name,
+            title: req.title,
+            description: req.description,
+            stream_url: req.stream_url,
+            scheduled_start_ms: req.start_ms,
+            scheduled_end_ms: req.end_ms,
+            actual_start_ms: None,
+            actual_end_ms: None,
+            status: RecordingStatus::Scheduled,
+            file_name: Some(file_name),
+            bytes_written: 0,
+            scheduled_by_device: req.device_name.unwrap_or_else(|| "external".to_string()),
+            failure_reason: None,
+            created_at_ms: now,
+            playback_url: None,
+            protected: req.protected.unwrap_or(false),
+            padding_before_ms: padding_before,
+            padding_after_ms: padding_after,
+            catchup_url: req.catchup_url,
+            series_title: req.series_title,
+            episode_number: req.episode_number,
+            episode_title: req.episode_title,
+            programme_year: req.programme_year,
+        };
+
+        lock.insert(id, entry.clone());
+        if let Err(e) = self.persist_locked(&lock) {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist recording: {e}")));
+        }
+
+        Ok(entry)
+    }
+
+    /// External Scheduler API: Get recording by ID
+    pub fn external_get(&self, id: &str) -> Option<RecordingEntry> {
+        self.lock().get(id).cloned()
+    }
+
+    /// External Scheduler API: List recordings with optional filters
+    pub fn external_list(&self, filter: ExternalListFilter) -> Vec<RecordingEntry> {
+        let lock = self.lock();
+        lock.values()
+            .filter(|r| {
+                if let Some(status) = filter.status {
+                    if r.status != status {
+                        return false;
+                    }
+                }
+                if let Some(channel_id) = &filter.channel_id {
+                    if r.channel_id != *channel_id {
+                        return false;
+                    }
+                }
+                if let Some(from_ms) = filter.from_ms {
+                    if r.scheduled_end_ms < from_ms {
+                        return false;
+                    }
+                }
+                if let Some(to_ms) = filter.to_ms {
+                    if r.scheduled_start_ms > to_ms {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// External Scheduler API: Cancel a scheduled recording
+    pub fn external_cancel(&self, id: &str) -> Result<(), (StatusCode, String)> {
+        let mut lock = self.lock();
+        match lock.get_mut(id) {
+            Some(entry) => {
+                if !matches!(entry.status, RecordingStatus::Scheduled) {
+                    return Err((StatusCode::BAD_REQUEST, "only scheduled recordings can be cancelled".to_string()));
+                }
+                entry.status = RecordingStatus::Cancelled;
+                entry.actual_end_ms = Some((self.wall)());
+                let _ = self.persist_locked(&lock);
+                Ok(())
+            }
+            None => Err((StatusCode::NOT_FOUND, "recording not found".to_string())),
+        }
+    }
+
+    /// External Scheduler API: Delete a recording (removes file and entry)
+    pub fn external_delete(&self, id: &str) -> Result<(), (StatusCode, String)> {
+        let mut lock = self.lock();
+        if lock.remove(id).is_none() {
+            return Err((StatusCode::NOT_FOUND, "recording not found".to_string()));
+        }
+        let path = self.files_dir.join(format!("{id}.ts"));
+        if let Ok(meta) = std::fs::metadata(&path) {
+            self.total_bytes.fetch_sub(meta.len(), Ordering::Relaxed);
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = self.persist_locked(&lock);
+        Ok(())
+    }
+
+    /// External Scheduler API: Get disk usage info
+    pub fn external_disk_info(&self, free_mb: u64) -> DiskInfo {
+        let used_bytes = self.total_bytes.load(Ordering::Relaxed);
+        let pressure = self.check_disk_pressure(free_mb);
+        DiskInfo {
+            used_bytes,
+            used_mb: used_bytes.div_ceil(1024 * 1024),
+            free_mb,
+            pressure,
+        }
     }
 }
 
