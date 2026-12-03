@@ -13,7 +13,8 @@ mod guide_parse;
 mod guide_store;
 mod host;
 mod household;
-pub mod household_groups;
+mod household_groups;
+mod keysafe;
 mod mdns;
 mod metrics;
 mod pairing_routes;
@@ -897,6 +898,13 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/notifications/push", post(homeassistant::handle_push_notification))
         .route("/v1/notifications/config", get(homeassistant::handle_get_notifications_config).post(homeassistant::handle_set_notifications_config))
         .route("/v1/catchup/config", get(homeassistant::handle_get_catchup_config).post(homeassistant::handle_set_catchup_config))
+        .route("/v1/keysafe", get(keysafe::list_route))
+        .route("/v1/keysafe/:key", get(keysafe::get_route).put(keysafe::set_route).delete(keysafe::delete_route))
+        .route("/v1/keysafe/unlock", post(keysafe::unlock_route))
+        .route("/v1/keysafe/lock", post(keysafe::lock_route))
+        .route("/v1/keysafe/export", get(keysafe::export_route))
+        .route("/v1/keysafe/import", post(keysafe::import_route))
+        .route("/v1/keysafe/category/:category", get(keysafe::list_category_route))
         .route("/v1/tv/command", post(homeassistant::handle_post_tv_command))
         .route("/v1/tv/commands", get(homeassistant::handle_poll_tv_commands))
         .route("/v1/lineup/overrides", get(lineup::handle_get_overrides))

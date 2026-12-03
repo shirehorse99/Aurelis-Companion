@@ -103,8 +103,10 @@ pub struct AppState {
     pub lineup: Arc<crate::lineup::LineupStore>,
     /// Circuit breaker registry for AI providers.
     pub circuit_breakers: Arc<CircuitBreakerRegistry>,
-    /// WebSocket manager for lineup editor.
+    /// Lineup editor websocket manager.
     pub lineup_ws_manager: Arc<LineupWsManager>,
+    /// Encrypted keysafe for API keys, secrets, and sensitive settings.
+    pub keysafe: Arc<crate::keysafe::Keysafe>,
     pub auth: Arc<Auth>,
     inner: Mutex<Inner>,
     /// Wall time in Unix milliseconds, for comparing with stamps televisions send. Injected so a
@@ -182,6 +184,11 @@ impl AppState {
             lineup: Arc::new(crate::lineup::LineupStore::new(config.data_dir.clone(), wall.clone())),
             circuit_breakers: Arc::new(CircuitBreakerRegistry::new()),
             lineup_ws_manager: Arc::new(LineupWsManager::new()),
+            keysafe: Arc::new(crate::keysafe::Keysafe::new(
+                &config.data_dir,
+                auth.household(),
+                wall.clone(),
+            )),
             stream_relay: crate::stream_relay::StreamRelayManager::new(
                 wall.clone(),
                 Some(config.data_dir.clone()),

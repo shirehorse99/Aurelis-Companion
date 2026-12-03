@@ -186,6 +186,11 @@ impl Auth {
         self.lock().household.as_ref().map(|h| h.secret)
     }
 
+    /// The full household, for sealing keysafe data.
+    pub fn household(&self) -> Option<Household> {
+        self.lock().household.clone()
+    }
+
     /// Replaces an expired code. True when a new one was made.
     pub fn tick(&self) -> bool {
         let now = (self.clock)();
