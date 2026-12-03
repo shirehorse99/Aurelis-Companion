@@ -2,6 +2,25 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.1.38] - 2026-12-03
+### Added
+- Structured JSON logging via `tracing` + `tracing-subscriber` (configurable via `RUST_LOG`)
+- Health check endpoint (`GET /healthz`) for container orchestration
+- Prometheus metrics endpoint (`/metrics`) with counters, gauges, histograms
+- Rate limiting middleware using governor crate (pairing: 10/min, public: 60/min, probe: 120/min)
+- Circuit breaker pattern for AI providers (configurable thresholds, half-open state)
+- WebSocket support for lineup editor real-time updates (`/ws/lineup`)
+- OpenTelemetry OTLP tracing support (activates with `OTEL_EXPORTER_OTLP_ENDPOINT`)
+- Request/response logging middleware (method, path, status, duration)
+
+### Changed
+- Dockerfile updated to Rust 1.100, removed `--locked` flag
+- All feature flags now in config schema: `dvr`, `timeshift`, `transcode`, `stage`, `homeassistant`, `hass_url`, `hass_token`
+- Secrets via environment variables (`HASS_URL`, `HASS_TOKEN`) taking precedence over options.json
+
+### Fixed
+- Metrics registry initialization (register before wrapping in Arc)
+
 ## [0.1.37] - 2026-12-03
 ### Fixed
 - Added import/export roundtrip tests for channel numbers (auto-assign + manual)
