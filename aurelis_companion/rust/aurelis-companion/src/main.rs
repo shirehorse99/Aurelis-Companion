@@ -5,7 +5,7 @@ mod ai_failure;
 mod auth;
 mod betfair_relay;
 mod bundle_store;
-mod sources_ui;
+mod circuit_breaker;
 mod config;
 mod dvr;
 mod glm_jwt;
@@ -15,8 +15,11 @@ mod host;
 mod household;
 pub mod household_groups;
 mod mdns;
+mod metrics;
 mod pairing_routes;
 mod picture_store;
+mod rate_limit;
+mod sources_ui;
 mod state;
 mod status_page;
 mod store;
@@ -29,6 +32,7 @@ pub mod tuner;
 pub mod homeassistant;
 pub mod lineup;
 pub mod lineup_tv;
+mod websocket;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use std::net::SocketAddr;
@@ -38,11 +42,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Router;
 use config::Config;
+use rate_limit::presets;
 use state::{AppState, PROTOCOL_VERSION};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, Level};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use circuit_breaker::CircuitBreakerRegistry;
 
 /// `EX_CONFIG`: the machine or its settings cannot run the Companion.
 const EXIT_REFUSED: i32 = 78;
@@ -826,6 +832,10 @@ async fn monitor_devices(state: Arc<AppState>) {
 }
 
 fn router(state: Arc<AppState>) -> Router {
+    // Rate limiters
+    let pairing_limiter = presets::pairing();
+    let probe_limiter = presets::probe();
+
     // Everything here needs the household secret: nonce, proof, version header, sealed body.
     // The inner body limit replaces the global 8 KiB, which is for the pause form.
     let authed = Router::new()
@@ -867,8 +877,8 @@ fn router(state: Arc<AppState>) -> Router {
     let v1 = Router::new()
         .route("/v1/card", get(card))
         .route("/v1/challenge", get(pairing_routes::challenge))
-        .route("/v1/pair/start", post(pairing_routes::pair_start))
-        .route("/v1/pair/finish", post(pairing_routes::pair_finish))
+        .route("/v1/pair/start", post(pairing_routes::pair_start).layer(axum::middleware::from_fn_with_state(pairing_limiter.clone(), rate_limit::rate_limit_middleware)))
+        .route("/v1/pair/finish", post(pairing_routes::pair_finish).layer(axum::middleware::from_fn_with_state(pairing_limiter.clone(), rate_limit::rate_limit_middleware)))
         .route("/v1/dvr/stream/:id", get(dvr::stream_route))
         .route("/v1/stage/stream/:id", get(stage::stream_route))
         .route("/v1/relay/live", get(stream_relay::live_relay_route))
@@ -898,6 +908,8 @@ fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(status))
         .route("/healthz", get(health_check))
+        .route("/metrics", get(metrics_handler))
+        .route("/ws/lineup", get(websocket::lineup_ws_handler))
         .route("/lineup", get(lineup_view))
         .route("/sources", get(sources_ui::get))
         .route("/ui/source", post(sources_ui::post).layer(DefaultBodyLimit::max(24 * 1024)))
@@ -936,6 +948,11 @@ fn router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(8 * 1024))
         .layer(axum::middleware::from_fn(tracing_middleware))
         .with_state(state)
+}
+
+async fn metrics_handler() -> Response {
+    let body = metrics::render_metrics();
+    (StatusCode::OK, [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
 }
 
 async fn health_check(State(state): State<Arc<AppState>>) -> Response {
@@ -1008,16 +1025,10 @@ fn init_tracing() {
         .with_current_span(true)
         .with_span_list(true);
 
-    let registry = tracing_subscriber::registry()
+    tracing_subscriber::registry()
         .with(filter)
-        .with(fmt_layer);
-
-    // Optionally add OpenTelemetry OTLP exporter if endpoint is configured
-    if std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok() {
-        eprintln!("OpenTelemetry OTLP exporter configured via OTEL_EXPORTER_OTLP_ENDPOINT but not implemented in this build; skipping");
-    }
-
-    registry.init();
+        .with(fmt_layer)
+        .init();
 
     info!(version = env!("CARGO_PKG_VERSION"), "Aurelis Companion starting");
 }

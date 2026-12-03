@@ -2,8 +2,10 @@
 
 use crate::auth::{system_clock, Auth, Clock};
 use crate::config::Config;
+use crate::circuit_breaker::CircuitBreakerRegistry;
 use crate::host::{assess, Assessment, HostFacts, LoadHistory, PicturePolicy};
 use crate::store::Stores;
+use crate::websocket::LineupWsManager;
 use companion_protocol::card::{Card, Disk, Host, UsedMb};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv4Addr;
@@ -99,6 +101,10 @@ pub struct AppState {
     pub ha: Arc<crate::homeassistant::HaManager>,
     /// Channel lineup, custom overrides, and numbering manager.
     pub lineup: Arc<crate::lineup::LineupStore>,
+    /// Circuit breaker registry for AI providers.
+    pub circuit_breakers: Arc<CircuitBreakerRegistry>,
+    /// WebSocket manager for lineup editor.
+    pub lineup_ws_manager: Arc<LineupWsManager>,
     pub auth: Arc<Auth>,
     inner: Mutex<Inner>,
     /// Wall time in Unix milliseconds, for comparing with stamps televisions send. Injected so a
@@ -174,6 +180,8 @@ impl AppState {
                 wall.clone(),
             ),
             lineup: Arc::new(crate::lineup::LineupStore::new(config.data_dir.clone(), wall.clone())),
+            circuit_breakers: Arc::new(CircuitBreakerRegistry::new()),
+            lineup_ws_manager: Arc::new(LineupWsManager::new()),
             stream_relay: crate::stream_relay::StreamRelayManager::new(
                 wall.clone(),
                 Some(config.data_dir.clone()),
