@@ -903,6 +903,11 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/lineup/tv/override/:channel_id", axum::routing::delete(lineup::handle_delete_override))
         .route("/v1/lineup/tv/channels/report", post(lineup::handle_report_channels))
         .route("/v1/lineup/tv/arbiter/:key", get(lineup::handle_get_arbiter).put(lineup::handle_put_arbiter))
+        // Sports Extra endpoints (require household auth)
+        .route("/v1/lineup/sports-extra/folders", get(lineup::handle_sports_extra_folders))
+        .route("/v1/lineup/sports-extra/folder", post(lineup::handle_sports_extra_folder))
+        .route("/v1/lineup/sports-extra/bulk-move", post(lineup::handle_sports_extra_bulk_move))
+        .route("/v1/lineup/sports-extra/preview", get(lineup::handle_sports_extra_preview))
         // The middleware caps what it reads per route; this inner limit only has to admit the largest.
         .layer(DefaultBodyLimit::max(bundle_store::MAX_REQUEST_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), auth::require_household));
@@ -938,11 +943,6 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/lineup/channels", get(lineup::handle_get_channels))
         .route("/v1/lineup/channels/report", post(lineup::handle_report_channels))
         .route("/v1/lineup/assign_numbers", post(lineup::handle_assign_numbers))
-        // Sports Extra endpoints
-        .route("/v1/lineup/sports-extra/folders", get(lineup::handle_sports_extra_folders))
-        .route("/v1/lineup/sports-extra/folder", post(lineup::handle_sports_extra_folder))
-        .route("/v1/lineup/sports-extra/bulk-move", post(lineup::handle_sports_extra_bulk_move))
-        .route("/v1/lineup/sports-extra/preview", get(lineup::handle_sports_extra_preview))
         // Diagnostics endpoints (require household auth)
         .route("/v1/diagnostics", get(diagnostics::health_detailed))
         .route("/v1/diagnostics/history", get(diagnostics::diagnostics_history))
