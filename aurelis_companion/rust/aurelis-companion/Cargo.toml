@@ -38,6 +38,7 @@ prometheus-client = { workspace = true }
 async-trait = { workspace = true }
 hex = { workspace = true }
 uuid = { workspace = true }
+chrono = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true }

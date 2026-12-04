@@ -107,6 +107,8 @@ pub struct AppState {
     pub lineup_ws_manager: Arc<LineupWsManager>,
     /// Encrypted keysafe for API keys, secrets, and sensitive settings.
     pub keysafe: Arc<crate::keysafe::Keysafe>,
+    /// Diagnostics and health checks
+    pub diagnostics: Arc<crate::diagnostics::DiagnosticContext>,
     pub auth: Arc<Auth>,
     inner: Mutex<Inner>,
     /// Wall time in Unix milliseconds, for comparing with stamps televisions send. Injected so a
@@ -189,6 +191,7 @@ impl AppState {
                 auth.household(),
                 wall.clone(),
             )),
+            diagnostics: Arc::new(crate::diagnostics::DiagnosticContext::new()),
             stream_relay: crate::stream_relay::StreamRelayManager::new(
                 wall.clone(),
                 Some(config.data_dir.clone()),
@@ -533,6 +536,12 @@ impl AppState {
         inner.paired = view.paired;
         inner.household_fingerprint = view.fingerprint;
         inner.pairing_code = view.code;
+    }
+
+    /// Get pairing status for diagnostics
+    pub fn pairing_status(&self) -> (bool, Option<String>) {
+        let inner = self.lock();
+        (inner.paired, inner.household_fingerprint.clone())
     }
 }
 

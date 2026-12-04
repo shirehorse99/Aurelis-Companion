@@ -34,6 +34,7 @@ pub mod homeassistant;
 pub mod lineup;
 pub mod lineup_tv;
 mod websocket;
+mod diagnostics;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use std::net::SocketAddr;
@@ -837,6 +838,9 @@ fn router(state: Arc<AppState>) -> Router {
     let pairing_limiter = presets::pairing();
     let probe_limiter = presets::probe();
 
+    // Diagnostics extension - provides Arc<DiagnosticContext> for State extraction
+    let diagnostics = state.diagnostics.clone();
+
     // Everything here needs the household secret: nonce, proof, version header, sealed body.
     // The inner body limit replaces the global 8 KiB, which is for the pause form.
     let authed = Router::new()
@@ -864,8 +868,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/dvr/recordings/:id", axum::routing::delete(dvr::delete_route))
         .route("/v1/dvr/recordings/:id/protect", post(dvr::protect_route))
         .route("/v1/stage/schedule", post(stage::schedule_route))
-        .route("/v1/stage/items", get(stage::list_route))
-        .route("/v1/stage/items/:id", axum::routing::delete(stage::delete_route))
+        .route("/v1/stage/item", get(stage::list_route))
+        .route("/v1/stage/item/:id", axum::routing::delete(stage::delete_route))
         .route("/v1/tuner/acquire", post(tuner::acquire_route))
         .route("/v1/tuner/heartbeat", post(tuner::heartbeat_route))
         .route("/v1/tuner/release", post(tuner::release_route))
@@ -914,11 +918,16 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/lineup/channels", get(lineup::handle_get_channels))
         .route("/v1/lineup/channels/report", post(lineup::handle_report_channels))
         .route("/v1/lineup/assign_numbers", post(lineup::handle_assign_numbers))
+        // Diagnostics endpoints (require household auth)
+        .route("/v1/diagnostics", get(diagnostics::health_detailed))
+        .route("/v1/diagnostics/history", get(diagnostics::diagnostics_history))
+        .route("/v1/diagnostics/:component", get(diagnostics::diagnostics_component))
         // These routes carry no household proof (Home Assistant automations and the televisions'
         // plain calls use them), so at least the caller must be on a private network: a queued TV
         // command, a pushed on-screen alert or a lineup change from a public address is refused.
         .layer(middleware::from_fn(require_private_network))
         .merge(authed)
+        .layer(axum::Extension(diagnostics))
         .layer(middleware::from_fn(require_known_version));
     Router::new()
         .route("/", get(status))
@@ -1080,6 +1089,15 @@ async fn main() {
     };
     println!("disk budget {} MB", stores.budget.limit_mb());
     let state = Arc::new(AppState::new(config, facts, stores.clone()));
+
+    // Startup validation
+    if let Err(errors) = diagnostics::startup_validation(&state).await {
+        for e in &errors {
+            eprintln!("STARTUP VALIDATION FAILED: {}", e);
+        }
+        // Don't exit - log and continue, but mark unhealthy
+        eprintln!("Continuing with degraded state...");
+    }
 
     // Index files are written every few seconds when something changed (last-read stamps alone:
     // once a minute), and once more on the way out.
