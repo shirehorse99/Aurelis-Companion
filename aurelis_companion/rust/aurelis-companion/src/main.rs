@@ -36,6 +36,7 @@ pub mod lineup_tv;
 mod websocket;
 mod diagnostics;
 mod sports_extra_page;
+mod diagnostics_page;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use std::net::SocketAddr;
@@ -141,6 +142,15 @@ async fn sports_extra_view(State(state): State<Arc<AppState>>, peer: Option<Conn
         return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Sports Extra management is only available from Home Assistant or this machine").into_response();
     }
     let page = sports_extra_page::render(&state.page_view(), &state.lineup, true);
+    (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
+}
+
+/// Diagnostics page with health checks, history, and component details.
+async fn diagnostics_view(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Diagnostics is only available from Home Assistant or this machine").into_response();
+    }
+    let page = diagnostics_page::render(&state.page_view(), &state.diagnostics, true);
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
 }
 
@@ -946,6 +956,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/ws/lineup", get(websocket::lineup_ws_handler))
         .route("/lineup", get(lineup_view))
         .route("/sports-extra", get(sports_extra_view))
+        .route("/diagnostics", get(diagnostics_view))
         .route("/sources", get(sources_ui::get))
         .route("/ui/source", post(sources_ui::post).layer(DefaultBodyLimit::max(24 * 1024)))
         .route("/ui/pause", post(pause))
