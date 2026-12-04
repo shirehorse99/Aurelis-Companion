@@ -189,7 +189,13 @@ fn check_same_origin(headers: &HeaderMap) -> Result<(), Response> {
     // web views), which refused every edit and delete (25 Nov 2026), so for them a null origin is
     // not a reason to refuse.
     let origin = header_str(headers, "origin");
-    if headers.contains_key("x-ingress-path") && origin.is_none_or(|o| o.trim() == "null") {
+    // If the request comes through HA ingress (x-ingress-path header), trust it.
+    // The x-ingress-path header is added by HA's proxy and cannot be forged by external sites.
+    // The peer check (lineup_editor_request) already validates the source IP is HA ingress (172.30.32.2).
+    if headers.contains_key("x-ingress-path") {
+        return Ok(());
+    }
+    if origin.is_none_or(|o| o.trim() == "null") {
         return Ok(());
     }
     status_page::same_origin_checked(
