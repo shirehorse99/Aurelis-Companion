@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -14,8 +15,13 @@ jobs:
   check:
     name: Check (fmt, clippy, test)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aurelis_companion/rust
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -34,6 +40,9 @@ jobs:
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aurelis_companion/rust
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -58,6 +67,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
