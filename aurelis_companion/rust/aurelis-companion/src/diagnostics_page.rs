@@ -285,7 +285,7 @@ async function loadAll() {
 
 async function loadHealth() {
     try {
-        const res = await fetch('/v1/diagnostics');
+        const res = await fetch('/v1/diagnostics', { credentials: 'include' });
         const data = await res.json();
         renderHealth(data);
         renderOverallStatus(data.status);
@@ -296,7 +296,7 @@ async function loadHealth() {
 
 async function loadComponents() {
     try {
-        const res = await fetch('/v1/diagnostics');
+        const res = await fetch('/v1/diagnostics', { credentials: 'include' });
         const data = await res.json();
         renderComponents(data.checks || []);
     } catch (e) {
@@ -306,7 +306,7 @@ async function loadComponents() {
 
 async function loadHistory() {
     try {
-        const res = await fetch('/v1/diagnostics/history');
+        const res = await fetch('/v1/diagnostics/history', { credentials: 'include' });
         const data = await res.json();
         renderHistory(data.checks || []);
     } catch (e) {
@@ -435,8 +435,8 @@ function showComponent(name) {
 async function exportJson() {
     try {
         const [healthRes, historyRes] = await Promise.all([
-            fetch('/v1/diagnostics'),
-            fetch('/v1/diagnostics/history')
+            fetch('/v1/diagnostics', { credentials: 'include' }),
+            fetch('/v1/diagnostics/history', { credentials: 'include' })
         ]);
         const health = await healthRes.json();
         const history = await historyRes.json();
@@ -457,7 +457,7 @@ async function exportJson() {
 async function runStartupValidation() {
     showToast('Running startup validation...');
     try {
-        const res = await fetch('/v1/diagnostics', { method: 'GET' }); // Health check triggers validation logic
+        const res = await fetch('/v1/diagnostics', { method: 'GET', credentials: 'include' });
         const data = await res.json();
         showToast('Startup validation check complete: ' + data.status);
         loadAll();

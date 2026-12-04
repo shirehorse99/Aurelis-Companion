@@ -523,6 +523,7 @@ async function createFolder() {
     try {
         const res = await fetch('/v1/lineup/sports-extra/folder', {
             method: 'POST',
+            credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ folder: name })
         });
@@ -546,6 +547,7 @@ async function renameFolder(oldName, country) {
     try {
         const res = await fetch('/v1/lineup/sports-extra/folder', {
             method: 'POST',
+            credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ folder: oldName, new_name: newName })
         });
@@ -566,6 +568,7 @@ async function deleteFolder(name, country) {
     try {
         const res = await fetch('/v1/lineup/sports-extra/folder', {
             method: 'POST',
+            credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ folder: name, delete: true })
         });
@@ -587,6 +590,7 @@ async function moveChannel(channelId, fromFolder, country) {
     try {
         const res = await fetch('/v1/lineup/sports-extra/bulk-move', {
             method: 'POST',
+            credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ channel_ids: [channelId], folder: target })
         });
@@ -606,6 +610,7 @@ async function removeFromFolder(channelId, folderName) {
     try {
         const res = await fetch('/v1/lineup/sports-extra/bulk-move', {
             method: 'POST',
+            credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ channel_ids: [channelId], folder: '' })
         });
@@ -623,7 +628,9 @@ async function removeFromFolder(channelId, folderName) {
 
 async function refreshFolders() {
     try {
-        const res = await fetch('/v1/lineup/sports-extra/folders');
+        const res = await fetch('/v1/lineup/sports-extra/folders', {
+            credentials: 'include',
+        });
         const data = await res.json();
         if (data.folders) {
             BOOT_DATA.folders = data.folders;
