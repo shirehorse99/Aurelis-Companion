@@ -35,6 +35,7 @@ pub mod lineup;
 pub mod lineup_tv;
 mod websocket;
 mod diagnostics;
+mod sports_extra_page;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use std::net::SocketAddr;
@@ -132,6 +133,15 @@ async fn lineup_view(State(state): State<Arc<AppState>>, peer: Option<ConnectInf
     let query = lineup::parse_channel_query(raw_query);
     let flash = query.flash.as_deref().and_then(|tok| state.get_flash(tok));
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], status_page::render_lineup_with_flash(&state.page_view(), &state.lineup, editor, &query, flash.as_ref())).into_response()
+}
+
+/// Sports Extra dedicated page with drag-and-drop folder management.
+async fn sports_extra_view(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Sports Extra management is only available from Home Assistant or this machine").into_response();
+    }
+    let page = sports_extra_page::render(&state.page_view(), &state.lineup, true);
+    (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
 }
 
 /// The status page's Unpair button: same peer gate and same-origin check as the other form.
@@ -935,6 +945,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics_handler))
         .route("/ws/lineup", get(websocket::lineup_ws_handler))
         .route("/lineup", get(lineup_view))
+        .route("/sports-extra", get(sports_extra_view))
         .route("/sources", get(sources_ui::get))
         .route("/ui/source", post(sources_ui::post).layer(DefaultBodyLimit::max(24 * 1024)))
         .route("/ui/pause", post(pause))
