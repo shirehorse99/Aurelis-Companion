@@ -87,7 +87,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
     for c in ["GB", "US", "AU", "CA", "DE", "FR", "ES", "IT"] {
         h.push_str(&format!("<option value=\"{c}\">{c}</option>"));
     }
-    h.push_str("</select><div class=\"modal-buttons\"><button class=\"btn-primary\" onclick=\"createFolder()\">Create</button><button class=\"btn-secondary\" onclick=\"closeModal('new-folder-modal')\">Cancel</button></div></div></div>");
+    h.push_str("</select><div class=\"modal-buttons\"><button type=\"button\" class=\"btn-primary\" id=\"create-folder-btn\">Create</button><button type=\"button\" class=\"btn-secondary\" onclick=\"closeModal('new-folder-modal')\">Cancel</button></div></div></div>");
 
     h.push_str("<div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div></main>");
 
@@ -347,7 +347,7 @@ function setupEventListeners() {
     document.querySelectorAll('.modal .btn-secondary').forEach(btn => {
         btn.addEventListener('click', (e) => e.target.closest('.modal').style.display = 'none');
     });
-    document.getElementById('new-folder-modal')?.querySelector('.btn-primary')?.addEventListener('click', createFolder);
+    document.getElementById('create-folder-btn')?.addEventListener('click', createFolder);
     document.querySelectorAll('.modal').forEach(modal => {
         modal.addEventListener('click', (e) => { if (e.target === modal) modal.style.display = 'none'; });
     });
@@ -520,6 +520,7 @@ function closeModal(id) {
 async function createFolder() {
     const name = document.getElementById('new-folder-name')?.value?.trim();
     if (!name) return showToast('Folder name required');
+    console.log('Creating folder:', name);
     try {
         const res = await fetch('/ui/sports-extra/folder', {
             method: 'POST',
@@ -527,7 +528,9 @@ async function createFolder() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ folder: name })
         });
+        console.log('Response status:', res.status);
         const data = await res.json();
+        console.log('Response data:', data);
         if (data.ok) {
             showToast(`Created folder: ${name}`);
             closeModal('new-folder-modal');
@@ -537,6 +540,7 @@ async function createFolder() {
             showToast(data.reason || 'Failed to create folder');
         }
     } catch (e) {
+        console.error('Create folder error:', e);
         showToast('Error: ' + e.message);
     }
 }
