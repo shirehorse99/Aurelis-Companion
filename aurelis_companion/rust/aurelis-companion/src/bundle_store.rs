@@ -29,6 +29,7 @@ pub const MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = MAX_BUNDLE_BYTES + 1024;
 pub const PATH: &str = "/v1/household/bundle";
 pub const OWNERSHIP_PATH: &str = "/v1/household/settings";
+pub const VERSION_PATH: &str = "/v1/household/bundle/version";
 /// How far ahead of this Companion's own clock a capture stamp may be before it is refused. Two
 /// televisions' clocks drift by seconds; a stamp an hour ahead would out-rank every honest push.
 pub const MAX_CLOCK_LEAD_MS: u64 = 10 * 60_000;
@@ -347,6 +348,24 @@ pub async fn settings_route(State(state): State<Arc<AppState>>, Extension(sessio
         })),
         Ok(None) => session.sealed_reason(StatusCode::NOT_FOUND, "no household settings are held"),
         Err(_) => session.sealed_reason(StatusCode::INTERNAL_SERVER_ERROR, "the held household settings could not be read"),
+    }
+}
+
+/// Lightweight bundle version check - returns only metadata headers, no bundle body.
+/// TVs can poll this cheaply to detect when they need a full sync.
+pub async fn version_route(State(state): State<Arc<AppState>>, Extension(session): Extension<Session>) -> Response {
+    match state.bundle.get().await {
+        Ok(Some((_, meta))) => session.sealed_json(StatusCode::OK, &serde_json::json!({
+            "capturedAtMs": meta.captured_at_ms,
+            "storedAtMs": meta.stored_at_ms,
+            "owner": if meta.companion_owned { "companion" } else { "box" },
+            "bytes": meta.bytes,
+        })),
+        Ok(None) => session.sealed_reason(StatusCode::NOT_FOUND, "no household settings are held"),
+        Err(why) => {
+            eprintln!("household bundle version: {why}");
+            session.sealed_reason(StatusCode::INTERNAL_SERVER_ERROR, &why)
+        }
     }
 }
 

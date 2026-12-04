@@ -851,6 +851,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/ai/jobs/:id", get(ai_jobs::get_route).delete(ai_jobs::delete_route))
         .route(bundle_store::PATH, put(bundle_store::put_route).get(bundle_store::get_route))
         .route(bundle_store::OWNERSHIP_PATH, put(bundle_store::put_route).get(bundle_store::settings_route))
+        .route(bundle_store::VERSION_PATH, get(bundle_store::version_route))
         .route(betfair_relay::PATH, post(betfair_relay::relay_route))
         .route("/v1/dvr/schedule", post(dvr::schedule_route))
         .route("/v1/dvr/schedule-from-epg", post(dvr::schedule_from_epg_route))
