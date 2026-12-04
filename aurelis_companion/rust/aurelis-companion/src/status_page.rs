@@ -65,6 +65,8 @@ pub fn render(view: &PageView, operator: bool) -> String {
     h.push_str("<a href=\"./\" class=\"nav-tab active\">System Status</a>");
     h.push_str("<a href=\"lineup\" class=\"nav-tab\">Channels</a>");
     h.push_str("<a href=\"lineup?view=table\" class=\"nav-tab\">Spreadsheet view</a>");
+    h.push_str("<a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a>");
+    h.push_str("<a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a>");
     h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a>");
     h.push_str("</nav>");
 
@@ -449,6 +451,8 @@ pub fn render_lineup_with_flash(
     h.push_str("<a href=\"./\" class=\"nav-tab\">System Status</a>");
     h.push_str("<a href=\"lineup\" class=\"nav-tab\">Channels</a>");
     h.push_str("<a href=\"lineup?view=table\" class=\"nav-tab active\">Spreadsheet view</a>");
+    h.push_str("<a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a>");
+    h.push_str("<a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a>");
     h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a>");
     h.push_str("</nav>");
 
