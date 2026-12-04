@@ -462,7 +462,7 @@ function setupDragAndDrop(list, folder) {
 
 async function moveChannelAfter(draggedId, targetId, folderName) {
     try {
-        const res = await fetch('/v1/lineup/sports-extra/bulk-move', {
+        const res = await fetch('/ui/sports-extra/bulk-move', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ channel_ids: [draggedId], folder: folderName, after_id: targetId })
@@ -521,7 +521,7 @@ async function createFolder() {
     const name = document.getElementById('new-folder-name')?.value?.trim();
     if (!name) return showToast('Folder name required');
     try {
-        const res = await fetch('/v1/lineup/sports-extra/folder', {
+        const res = await fetch('/ui/sports-extra/folder', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -545,7 +545,7 @@ async function renameFolder(oldName, country) {
     const newName = prompt(`Rename "${oldName}" to:`, oldName);
     if (!newName || newName === oldName) return;
     try {
-        const res = await fetch('/v1/lineup/sports-extra/folder', {
+        const res = await fetch('/ui/sports-extra/folder', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -566,7 +566,7 @@ async function renameFolder(oldName, country) {
 async function deleteFolder(name, country) {
     if (!confirm(`Delete folder "${name}"? All channels will be moved to unassigned.`)) return;
     try {
-        const res = await fetch('/v1/lineup/sports-extra/folder', {
+        const res = await fetch('/ui/sports-extra/folder', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -588,7 +588,7 @@ async function moveChannel(channelId, fromFolder, country) {
     const target = prompt('Move channel to folder (e.g., "Premier League"):');
     if (!target) return;
     try {
-        const res = await fetch('/v1/lineup/sports-extra/bulk-move', {
+        const res = await fetch('/ui/sports-extra/bulk-move', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -608,7 +608,7 @@ async function moveChannel(channelId, fromFolder, country) {
 
 async function removeFromFolder(channelId, folderName) {
     try {
-        const res = await fetch('/v1/lineup/sports-extra/bulk-move', {
+        const res = await fetch('/ui/sports-extra/bulk-move', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -628,7 +628,7 @@ async function removeFromFolder(channelId, folderName) {
 
 async function refreshFolders() {
     try {
-        const res = await fetch('/v1/lineup/sports-extra/folders', {
+        const res = await fetch('/ui/sports-extra/folders', {
             credentials: 'include',
         });
         const data = await res.json();

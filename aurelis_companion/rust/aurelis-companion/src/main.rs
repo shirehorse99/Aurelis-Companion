@@ -38,7 +38,7 @@ mod diagnostics;
 mod sports_extra_page;
 mod diagnostics_page;
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
 use std::net::SocketAddr;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -801,6 +801,168 @@ async fn ui_import_overrides(
     }
 }
 
+async fn ui_sports_extra_folders(
+    State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "application/json")], json_response(StatusCode::FORBIDDEN, serde_json::json!({ "ok": false, "reason": "forbidden" }))).into_response();
+    }
+    let channels = state.lineup.get_channels();
+    let mut folders: Vec<String> = channels
+        .iter()
+        .filter_map(|ch| ch.sports_extra_group.as_deref())
+        .filter(|f| !f.trim().is_empty())
+        .map(|s| s.to_owned())
+        .collect();
+    folders.sort();
+    folders.dedup();
+    json_response(StatusCode::OK, serde_json::json!({ "folders": folders }))
+}
+
+async fn ui_sports_extra_folder(
+    State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "application/json")], json_response(StatusCode::FORBIDDEN, serde_json::json!({ "ok": false, "reason": "forbidden" }))).into_response();
+    }
+    let req: lineup::SportsExtraFolderRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => return json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": err.to_string() })),
+    };
+
+    let folder = req.folder.trim();
+    if folder.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": "folder name required" }));
+    }
+
+    if req.delete {
+        let channels = state.lineup.get_channels();
+        let mut changed = 0;
+        for ch in channels {
+            if ch.sports_extra_group.as_deref().map(|f| f.trim()) == Some(folder) {
+                let mut save = lineup::SaveOverrideRequest {
+                    channel_id: ch.id.clone(),
+                    sports_extra_group: Some(String::new()),
+                    ..Default::default()
+                };
+                if state.lineup.save_override(save).is_ok() {
+                    changed += 1;
+                }
+            }
+        }
+        return json_response(StatusCode::OK, serde_json::json!({ "ok": true, "deleted": true, "affected": changed }));
+    }
+
+    if let Some(new_name) = req.new_name {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": "new name cannot be empty" }));
+        }
+        let channels = state.lineup.get_channels();
+        let mut changed = 0;
+        for ch in channels {
+            if ch.sports_extra_group.as_deref().map(|f| f.trim()) == Some(folder) {
+                let mut save = lineup::SaveOverrideRequest {
+                    channel_id: ch.id.clone(),
+                    sports_extra_group: Some(new_name.to_owned()),
+                    ..Default::default()
+                };
+                if state.lineup.save_override(save).is_ok() {
+                    changed += 1;
+                }
+            }
+        }
+        return json_response(StatusCode::OK, serde_json::json!({ "ok": true, "renamed": true, "new_name": new_name, "affected": changed }));
+    }
+
+    json_response(StatusCode::OK, serde_json::json!({ "ok": true, "created": true, "folder": folder }))
+}
+
+async fn ui_sports_extra_bulk_move(
+    State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "application/json")], json_response(StatusCode::FORBIDDEN, serde_json::json!({ "ok": false, "reason": "forbidden" }))).into_response();
+    }
+    let req: lineup::SportsExtraBulkMoveRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => return json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": err.to_string() })),
+    };
+
+    let folder = req.folder.trim();
+    if folder.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": "folder name required" }));
+    }
+
+    let mut changed = 0;
+    let mut failed = Vec::new();
+    for channel_id in req.channel_ids {
+        let mut save = lineup::SaveOverrideRequest {
+            channel_id: channel_id.clone(),
+            sports_extra_group: Some(folder.to_owned()),
+            ..Default::default()
+        };
+        if state.lineup.save_override(save).is_err() {
+            failed.push(channel_id);
+        } else {
+            changed += 1;
+        }
+    }
+
+    if failed.is_empty() {
+        json_response(StatusCode::OK, serde_json::json!({ "ok": true, "moved": changed }))
+    } else {
+        json_response(StatusCode::PARTIAL_CONTENT, serde_json::json!({ "ok": true, "moved": changed, "failed": failed }))
+    }
+}
+
+async fn ui_sports_extra_preview(
+    State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Query(params): Query<lineup::SportsExtraPreviewRequest>,
+) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "application/json")], json_response(StatusCode::FORBIDDEN, serde_json::json!({ "ok": false, "reason": "forbidden" }))).into_response();
+    }
+    let folder = params.folder.as_deref().map(|f| f.trim()).filter(|f| !f.is_empty()).unwrap_or("Premier League");
+    let country_code = params.country_code.as_deref().map(|c| c.trim()).filter(|c| !c.is_empty()).unwrap_or("GB");
+    let start_number = params.start_number.unwrap_or(1101);
+
+    let channels = state.lineup.get_channels();
+    let target_channels: Vec<_> = channels
+        .iter()
+        .filter(|ch| ch.country_code.as_deref() == Some(country_code) && ch.sports_extra_group.as_deref() == Some(folder))
+        .collect();
+
+    let assignments: Vec<lineup::SportsExtraAssignment> = target_channels
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| lineup::SportsExtraAssignment {
+            channel_id: ch.id.clone(),
+            channel_name: ch.name.clone(),
+            proposed_number: start_number + i as i32,
+            current_number: ch.channel_number,
+        })
+        .collect();
+
+    json_response(StatusCode::OK, serde_json::to_value(lineup::SportsExtraPreviewResponse {
+        folder: folder.to_owned(),
+        country_code: country_code.to_owned(),
+        start_number,
+        total_channels: assignments.len(),
+        assignments,
+    }).unwrap())
+}
+
 #[derive(serde::Deserialize)]
 struct DeviceSeen {
     id: String,
@@ -995,6 +1157,11 @@ fn router(state: Arc<AppState>) -> Router {
             "/ui/import_overrides",
             post(ui_import_overrides).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
+        // Sports Extra UI endpoints (public router, lineup-editor auth via HA ingress)
+        .route("/ui/sports-extra/folder", post(ui_sports_extra_folder))
+        .route("/ui/sports-extra/bulk-move", post(ui_sports_extra_bulk_move))
+        .route("/ui/sports-extra/folders", get(ui_sports_extra_folders))
+        .route("/ui/sports-extra/preview", get(ui_sports_extra_preview))
         .merge(v1)
         .layer(DefaultBodyLimit::max(8 * 1024))
         .layer(axum::middleware::from_fn(tracing_middleware))
