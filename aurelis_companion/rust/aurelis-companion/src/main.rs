@@ -938,6 +938,11 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/lineup/channels", get(lineup::handle_get_channels))
         .route("/v1/lineup/channels/report", post(lineup::handle_report_channels))
         .route("/v1/lineup/assign_numbers", post(lineup::handle_assign_numbers))
+        // Sports Extra endpoints
+        .route("/v1/lineup/sports-extra/folders", get(lineup::handle_sports_extra_folders))
+        .route("/v1/lineup/sports-extra/folder", post(lineup::handle_sports_extra_folder))
+        .route("/v1/lineup/sports-extra/bulk-move", post(lineup::handle_sports_extra_bulk_move))
+        .route("/v1/lineup/sports-extra/preview", get(lineup::handle_sports_extra_preview))
         // Diagnostics endpoints (require household auth)
         .route("/v1/diagnostics", get(diagnostics::health_detailed))
         .route("/v1/diagnostics/history", get(diagnostics::diagnostics_history))

@@ -12,7 +12,7 @@ path = "src/main.rs"
 companion-protocol = { path = "../companion-protocol" }
 aurelis-heuristics = { path = "../aurelis-heuristics" }
 tokio = { workspace = true, features = ["io-util", "sync", "process"] }
-axum = { workspace = true, features = ["form", "ws"] }
+axum = { workspace = true, features = ["form", "ws", "query"] }
 sysinfo = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

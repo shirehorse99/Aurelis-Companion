@@ -7,8 +7,10 @@
 //! 3. Two-way synchronization between Home Assistant and Aurelis TV boxes.
 //! 4. Automatic & manual channel numbering per country group.
 
-use axum::Extension;
-use axum::extract::{Path as UrlPath, Request, State};
+use axum::{
+    Extension,
+    extract::{Path as UrlPath, Query, Request, State},
+};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -2308,6 +2310,214 @@ pub async fn handle_assign_numbers(
             serde_json::json!({ "ok": false, "reason": err }),
         ),
     }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SportsExtraFolderRequest {
+    pub folder: String,
+    #[serde(default)]
+    pub new_name: Option<String>,
+    #[serde(default)]
+    pub delete: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SportsExtraBulkMoveRequest {
+    pub channel_ids: Vec<String>,
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SportsExtraPreviewRequest {
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub start_number: Option<i32>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SportsExtraPreviewResponse {
+    pub folder: String,
+    pub country_code: String,
+    pub start_number: i32,
+    pub assignments: Vec<SportsExtraAssignment>,
+    pub total_channels: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SportsExtraAssignment {
+    pub channel_id: String,
+    pub channel_name: String,
+    pub proposed_number: i32,
+    pub current_number: Option<i32>,
+}
+
+pub async fn handle_sports_extra_folders(
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let channels = state.lineup.get_channels();
+    let mut folders: Vec<String> = channels
+        .iter()
+        .filter_map(|ch| ch.sports_extra_group.as_deref())
+        .filter(|f| !f.trim().is_empty())
+        .map(|s| s.to_owned())
+        .collect();
+    folders.sort();
+    folders.dedup();
+    json_resp(StatusCode::OK, serde_json::json!({ "folders": folders }))
+}
+
+pub async fn handle_sports_extra_folder(
+    State(state): State<Arc<AppState>>,
+    session: Option<Extension<Session>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let session = session.as_ref().map(|Extension(session)| session);
+    let req: SportsExtraFolderRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return lineup_reply(
+                session,
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "reason": err.to_string() }),
+            );
+        }
+    };
+
+    let folder = req.folder.trim();
+    if folder.is_empty() {
+        return lineup_reply(session, StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": "folder name required" }));
+    }
+
+    if req.delete {
+        // Clear the folder from all channels
+        let channels = state.lineup.get_channels();
+        let mut changed = 0;
+        for ch in channels {
+            if ch.sports_extra_group.as_deref().map(|f| f.trim()) == Some(folder) {
+                let mut save = SaveOverrideRequest {
+                    channel_id: ch.id.clone(),
+                    sports_extra_group: Some(String::new()),
+                    ..Default::default()
+                };
+                if state.lineup.save_override(save).is_ok() {
+                    changed += 1;
+                }
+            }
+        }
+        return lineup_reply(session, StatusCode::OK, serde_json::json!({ "ok": true, "deleted": true, "affected": changed }));
+    }
+
+    if let Some(new_name) = req.new_name {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return lineup_reply(session, StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": "new name cannot be empty" }));
+        }
+        // Rename folder
+        let channels = state.lineup.get_channels();
+        let mut changed = 0;
+        for ch in channels {
+            if ch.sports_extra_group.as_deref().map(|f| f.trim()) == Some(folder) {
+                let mut save = SaveOverrideRequest {
+                    channel_id: ch.id.clone(),
+                    sports_extra_group: Some(new_name.to_owned()),
+                    ..Default::default()
+                };
+                if state.lineup.save_override(save).is_ok() {
+                    changed += 1;
+                }
+            }
+        }
+        return lineup_reply(session, StatusCode::OK, serde_json::json!({ "ok": true, "renamed": true, "new_name": new_name, "affected": changed }));
+    }
+
+    // Create folder (just ensure it exists in the system - no-op if already exists)
+    lineup_reply(session, StatusCode::OK, serde_json::json!({ "ok": true, "created": true, "folder": folder }))
+}
+
+pub async fn handle_sports_extra_bulk_move(
+    State(state): State<Arc<AppState>>,
+    session: Option<Extension<Session>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let session = session.as_ref().map(|Extension(session)| session);
+    let req: SportsExtraBulkMoveRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return lineup_reply(
+                session,
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "reason": err.to_string() }),
+            );
+        }
+    };
+
+    let folder = req.folder.trim();
+    if folder.is_empty() {
+        return lineup_reply(session, StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": "folder name required" }));
+    }
+
+    let mut changed = 0;
+    let mut failed = Vec::new();
+    for channel_id in req.channel_ids {
+        let mut save = SaveOverrideRequest {
+            channel_id: channel_id.clone(),
+            sports_extra_group: Some(folder.to_owned()),
+            ..Default::default()
+        };
+        if state.lineup.save_override(save).is_err() {
+            failed.push(channel_id);
+        } else {
+            changed += 1;
+        }
+    }
+
+    if failed.is_empty() {
+        lineup_reply(session, StatusCode::OK, serde_json::json!({ "ok": true, "moved": changed }))
+    } else {
+        lineup_reply(session, StatusCode::PARTIAL_CONTENT, serde_json::json!({ "ok": true, "moved": changed, "failed": failed }))
+    }
+}
+
+pub async fn handle_sports_extra_preview(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SportsExtraPreviewRequest>,
+) -> Response {
+    let folder = params.folder.as_deref().map(|f| f.trim()).filter(|f| !f.is_empty()).unwrap_or("Premier League");
+    let country_code = params.country_code.as_deref().map(|c| c.trim()).filter(|c| !c.is_empty()).unwrap_or("GB");
+    let start_number = params.start_number.unwrap_or(1101);
+
+    let channels = state.lineup.get_channels();
+    let target_channels: Vec<_> = channels
+        .iter()
+        .filter(|ch| ch.country_code.as_deref() == Some(country_code) && ch.sports_extra_group.as_deref() == Some(folder))
+        .collect();
+
+    let assignments: Vec<SportsExtraAssignment> = target_channels
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| SportsExtraAssignment {
+            channel_id: ch.id.clone(),
+            channel_name: ch.name.clone(),
+            proposed_number: start_number + i as i32,
+            current_number: ch.channel_number,
+        })
+        .collect();
+
+    json_resp(StatusCode::OK, serde_json::to_value(SportsExtraPreviewResponse {
+        folder: folder.to_owned(),
+        country_code: country_code.to_owned(),
+        start_number,
+        total_channels: assignments.len(),
+        assignments,
+    }).unwrap())
 }
 
 #[cfg(test)]
