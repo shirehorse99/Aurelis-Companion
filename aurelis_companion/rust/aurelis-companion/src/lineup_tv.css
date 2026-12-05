@@ -111,3 +111,6 @@ body.saving .tv-list { opacity: .7; pointer-events: none; }
 .twisty { flex: none; width: 1.3rem; min-height: 1.6rem; padding: 0; border: 0; border-radius: .3rem; background: none; color: var(--muted); font: inherit; font-size: .8rem; cursor: pointer; }
 .twisty:hover, .twisty:focus-visible { color: CanvasText; background: color-mix(in srgb, CanvasText 6%, Canvas); }
 .twisty.spacer { display: inline-block; cursor: default; }
+
+.category-order-mobile { grid-template-columns: auto auto; justify-content: end; gap: .4rem; }
+.category-order-mobile:empty { display: none; }

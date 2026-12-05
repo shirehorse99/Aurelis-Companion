@@ -48,6 +48,8 @@ pub struct HouseholdGroups {
     pub folders: Vec<HouseholdFolder>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sports_folder_order: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub category_order: BTreeMap<String, Vec<String>>,
     /// The next key's number. Never reused, so a deleted category's key cannot come back
     /// meaning something else on a television that missed the deletion.
     #[serde(default = "first_key")]
@@ -163,6 +165,10 @@ impl HouseholdGroups {
         let index = self.categories.iter().position(|c| c.key == key)
             .ok_or_else(|| "That category no longer exists.".to_owned())?;
         self.folders.retain(|f| f.category != key);
+        self.category_order.retain(|_, categories| {
+            categories.retain(|category| category != key);
+            !categories.is_empty()
+        });
         Ok(self.categories.remove(index))
     }
 

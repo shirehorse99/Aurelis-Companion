@@ -117,6 +117,8 @@ pub struct GroupsRequest {
     name: Option<String>,
     #[serde(default)]
     index: Option<usize>,
+    #[serde(default)]
+    order: Vec<String>,
 }
 
 /// The household's own categories and folders: add, rename, move, delete. Built-in categories
@@ -143,6 +145,7 @@ pub async fn post_groups(
             format!("Added {}. Move channels into it from a channel's ⋯ menu; every television shows it once it has a channel.", c.name)
         }),
         "renameCategory" => store.rename_household_category(category, name).map(|c| format!("Renamed to {}.", c.name)),
+        "saveCategoryOrder" => store.save_category_order(&tab.country, req.order).map(|()| "Category order saved.".to_owned()),
         "moveCategory" => store.move_household_category(category, req.index.unwrap_or(0)).map(|()| "Category order saved.".to_owned()),
         "deleteCategory" => store.delete_household_category(category).map(|change| {
             if tab.group == category {
@@ -505,6 +508,7 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
     h.push_str("<aside class=\"tv-side\">");
     h.push_str("<label class=\"side-field\">Country <select id=\"country\"></select></label>");
     h.push_str("<label class=\"side-field group-select\">Group <select id=\"group-select\"></select></label>");
+    h.push_str("<div id=\"category-order-mobile\" class=\"group-select category-order-mobile\"></div>");
     h.push_str("<nav id=\"groups\" class=\"group-list\" aria-label=\"Groups\"></nav>");
     h.push_str("<details class=\"side-box\"><summary>Country order</summary><div id=\"country-order\" class=\"country-order\"></div></details>");
     h.push_str(&format!("<details class=\"side-box\"><summary>Televisions</summary><div class=\"sync-list\">{sync}</div></details>"));

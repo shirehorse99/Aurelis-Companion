@@ -1631,6 +1631,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn channel_category_order_persists_by_country() {
+        let state = Arc::new(test_state(test_config()));
+        state.lineup.report_channels(serde_json::from_value(serde_json::json!([
+            {"id":"gb1","name":"GB News","countryCode":"GB","aurelisCategory":"NEWS"},
+            {"id":"gb2","name":"GB Sport","countryCode":"GB","aurelisCategory":"SPORT"},
+            {"id":"us1","name":"US News","countryCode":"US","aurelisCategory":"NEWS"},
+            {"id":"us2","name":"US Sport","countryCode":"US","aurelisCategory":"SPORT"}
+        ])).unwrap()).unwrap();
+        let mut request = Request::post("/ui/groups")
+            .header("x-ingress-path", "/api/hassio_ingress/test")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"country":"GB","group":"NEWS","action":"saveCategoryOrder","order":["SPORT","NEWS"]}"#))
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo("172.30.32.2:50000".parse::<SocketAddr>().unwrap()));
+        let response = router(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["household"]["category_order"]["GB"], serde_json::json!(["SPORT", "NEWS"]));
+        assert!(body["household"]["category_order"].get("US").is_none());
+        let saved = crate::household_groups::HouseholdGroups::load(&state.config.data_dir);
+        assert_eq!(saved.category_order["GB"], ["SPORT", "NEWS"]);
+    }
+
+    #[tokio::test]
     async fn sports_extra_folder_order_is_saved_separately_for_each_country() {
         let state = Arc::new(test_state(test_config()));
         state.lineup.report_channels(serde_json::from_value(serde_json::json!([

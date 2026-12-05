@@ -103,7 +103,8 @@
   const household = () => data.household || { categories: [], folders: [] };
   const isHouseholdKey = (k) => /^HC_\d+$/.test(k || "");
   const householdFolders = (key, country) => household().folders
-    .filter((f) => f.category === key && (!f.country || f.country === country)).map((f) => f.path);
+    .filter((f) => f.category === key && (!f.country || f.country === country)
+      && (key !== "SPORT_EXTRA" || !/(adult|xxx|18\+)/i.test(f.path))).map((f) => f.path);
   const folderLabel = (path) => path.replace(/::/g, " / ");
   const leaf = (path) => path.split("::").pop();
   function categoryLabel(key) {
@@ -172,7 +173,21 @@
 
     const items = [];
     const options = [];
-    const tool = (label, title, fn) => el("button", { type: "button", class: "mv small tool", title, "aria-label": title, onclick: (e) => { e.stopPropagation(); fn(); } }, label);
+    const tool = (label, title, fn, disabled = false) => el("button", { type: "button", class: "mv small tool", title, "aria-label": title, disabled, onclick: (e) => { e.stopPropagation(); fn(); } }, label);
+    const savedOrder = household().category_order?.[country] || [];
+    const rank = new Map(savedOrder.map((category, index) => [category, index]));
+    keys.sort((a, b) => (rank.get(a) ?? Infinity) - (rank.get(b) ?? Infinity));
+    const reorderButtons = (key) => {
+      const index = keys.indexOf(key);
+      const button = (direction, symbol, label) => tool(symbol, "Move " + categoryLabel(key) + " " + label, () => {
+        const order = keys.slice();
+        const destination = index + direction;
+        [order[index], order[destination]] = [order[destination], order[index]];
+        groupsCall("saveCategoryOrder", { order });
+      }, index === -1 || index + direction < 0 || index + direction >= keys.length);
+      return [button(-1, "↑", "up"), button(1, "↓", "down")];
+    };
+    $("category-order-mobile").replaceChildren(...(editor && data.tab ? reorderButtons(data.tab.group) : []));
     for (const key of keys) {
       const tabs = here.filter((t) => t.group === key);
       const root = tabs.find((t) => !t.folder);
@@ -213,7 +228,7 @@
         el("button", { type: "button", class: "group-item" + (isActive(key, null) ? " active" : "") + (folders.length ? " parent" : ""), "aria-current": isActive(key, null) ? "true" : false, onclick: () => open(key, null),
           title: folders.length ? total + " in all; " + own + " in no folder" : null },
           el("span", { text: label }), el("span", { class: "count", text: folders.length && key !== "SPORT_EXTRA" ? own + " of " + total : String(total) })),
-        ...tools);
+        ...tools, ...(editor ? reorderButtons(key) : []));
       items.push(head);
       options.push(el("option", { value: JSON.stringify([key, ""]), selected: isActive(key, null), text: label + " (" + total + ")" }));
       // A folder is drawn under the nearest ancestor that is listed. With none listed (this country has

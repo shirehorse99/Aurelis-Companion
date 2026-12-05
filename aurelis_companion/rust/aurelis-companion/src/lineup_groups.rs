@@ -88,6 +88,30 @@ impl LineupStore {
         self.edit_groups(|g| g.move_category(key, index))
     }
 
+    /// Saves the order of the categories displayed for one country in Companion.
+    pub fn save_category_order(&self, country: &str, categories: Vec<String>) -> Result<(), String> {
+        let country = super::dial_country(Some(country));
+        let tabs = self.tabs();
+        self.edit_groups(|groups| {
+            let mut known: std::collections::HashSet<_> = tabs.iter()
+                .filter(|tab| tab.country == country)
+                .map(|tab| tab.group.as_str())
+                .collect();
+            known.extend(groups.categories.iter().map(|category| category.key.as_str()));
+            if groups.folders.iter().any(|folder| folder.category == "SPORT_EXTRA"
+                && folder.country.as_deref().is_none_or(|value| value == country) && !super::is_adult_group(&folder.path))
+            {
+                known.insert("SPORT_EXTRA");
+            }
+            let received: std::collections::HashSet<_> = categories.iter().map(String::as_str).collect();
+            if known != received || categories.is_empty() || received.len() != categories.len() {
+                return Err("The categories for this country have changed. Reload the page and try again.".into());
+            }
+            groups.category_order.insert(country, categories);
+            Ok(())
+        })
+    }
+
     /// Deletes a household category. Its channels go back to the groups Aurelis would put them
     /// in, without their dial numbers (which belonged to this category's list).
     pub fn delete_household_category(&self, key: &str) -> Result<GroupsChange, String> {
