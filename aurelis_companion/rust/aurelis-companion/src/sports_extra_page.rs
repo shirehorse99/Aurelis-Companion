@@ -1,6 +1,6 @@
 //! Sports Extra dedicated page with drag-and-drop folder management
 
-use crate::lineup::LineupStore;
+use crate::lineup::{dial_country, matches_category_filter, LineupStore};
 use crate::state::PageView;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -10,6 +10,7 @@ use std::collections::HashMap;
 struct FolderData {
     name: String,
     country_code: String,
+    assigned_country: Option<String>,
     channels: Vec<ChannelData>,
     next_number: i32,
 }
@@ -27,27 +28,29 @@ const PRODUCT_NAME: &str = "Aurelis Companion";
 
 pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
     let channels = store.get_channels();
+    let groups = store.household_groups();
 
     let mut folders: HashMap<(String, String), FolderData> = HashMap::new();
     let mut unassigned: Vec<ChannelData> = Vec::new();
 
-    for ch in channels {
+    for ch in channels.into_iter().filter(|ch| matches_category_filter(ch, "AURELIS::SPORT_EXTRA")) {
         let folder_name = ch.sports_extra_group.as_deref().map(|f| f.trim()).filter(|f| !f.is_empty());
-        let country_code = ch.country_code.as_deref().unwrap_or("GB");
+        let country_code = dial_country(ch.country_code.as_deref());
 
         let cd = ChannelData {
             id: ch.id.clone(),
             name: ch.name.clone(),
             channel_number: ch.channel_number,
             sports_extra_group: ch.sports_extra_group.clone(),
-            country_code: Some(country_code.to_string()),
+            country_code: Some(country_code.clone()),
         };
 
         if let Some(folder) = folder_name {
-            let key = (folder.to_string(), country_code.to_string());
+            let key = (folder.to_string(), country_code.clone());
             let entry = folders.entry(key).or_insert_with(|| FolderData {
                 name: folder.to_string(),
-                country_code: country_code.to_string(),
+                country_code: country_code.clone(),
+                assigned_country: groups.sports_folder_country(folder).map(str::to_owned),
                 channels: Vec::new(),
                 next_number: 1101,
             });
@@ -57,15 +60,18 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
         }
     }
 
-    for name in store.household_groups().folders_of("SPORT_EXTRA") {
-        if !folders.keys().any(|(existing, _)| existing == &name) {
-            folders.insert((name.clone(), "GB".into()), FolderData {
-                name,
-                country_code: "GB".into(),
-                channels: Vec::new(),
-                next_number: 1101,
-            });
+    for folder in groups.folders.iter().filter(|folder| folder.category == "SPORT_EXTRA") {
+        if folder.country.is_none() && folders.keys().any(|(name, _)| name == &folder.path) {
+            continue;
         }
+        let country = folder.country.clone().unwrap_or_default();
+        folders.entry((folder.path.clone(), country.clone())).or_insert_with(|| FolderData {
+            name: folder.path.clone(),
+            country_code: country,
+            assigned_country: folder.country.clone(),
+            channels: Vec::new(),
+            next_number: 1101,
+        });
     }
 
     for folder in folders.values_mut() {
@@ -90,11 +96,36 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
     h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab active\">Sports Extra</a><a href=\"sources\" class=\"nav-tab\">Sources</a></nav>");
     h.push_str("<div class=\"tv-layout\">");
     h.push_str("<aside class=\"tv-side\"><h3>Folders</h3><div id=\"folder-list\" class=\"folder-list\"></div><button id=\"new-folder-btn\" class=\"btn-primary\">+ New Folder</button></aside>");
-    h.push_str("<section class=\"tv-main\"><div class=\"tv-head\"><h2>Sports Extra Folders</h2></div><div id=\"folders-container\" class=\"folders-container\"></div></section></div>");
+    h.push_str("<section class=\"tv-main\"><div class=\"tv-head\"><h2>Sports Extra Folders</h2><p>Drag a channel onto another folder, or choose Edit to move it. The channel keeps its country.</p></div><div id=\"folders-container\" class=\"folders-container\"></div></section></div>");
 
-    h.push_str("<div id=\"unassigned-modal\" class=\"modal\" style=\"display:none;\"><div class=\"modal-content\"><h3>Unassigned Sports Channels</h3><div id=\"unassigned-list\" class=\"channel-list\"></div><button class=\"btn-primary\" onclick=\"closeModal('unassigned-modal')\">Close</button></div></div>");
+    h.push_str(r#"<dialog id="unassigned-modal" class="modal-content" aria-labelledby="unassigned-title">
+<form id="unassigned-form">
+<h3 id="unassigned-title">Add unassigned channels</h3>
+<label>Find a channel <input id="unassigned-search" type="search"></label>
+<div id="unassigned-list" class="channel-list"></div>
+<p id="unassigned-error" role="alert" hidden></p>
+<div class="modal-buttons"><button type="button" class="btn-secondary" onclick="closeModal('unassigned-modal')">Cancel</button><button type="submit" class="btn-primary" id="add-unassigned-btn" disabled>Add channels</button></div>
+</form></dialog>"#);
 
-    h.push_str("<div id=\"new-folder-modal\" class=\"modal\" style=\"display:none;\"><div class=\"modal-content\"><h3>New Sports Extra Folder</h3><input type=\"text\" id=\"new-folder-name\" placeholder=\"e.g. Premier League, F1, NFL\" /><div class=\"modal-buttons\"><button type=\"button\" class=\"btn-primary\" id=\"create-folder-btn\">Create</button><button type=\"button\" class=\"btn-secondary\" onclick=\"closeModal('new-folder-modal')\">Cancel</button></div></div></div>");
+    h.push_str(r#"<dialog id="new-folder-modal" class="modal-content" aria-labelledby="folder-editor-title">
+<form id="folder-editor-form">
+<h3 id="folder-editor-title">New Sports Extra Folder</h3>
+<label>Folder name <input id="new-folder-name" required maxlength="40"></label>
+<label>Country code <input id="new-folder-country" maxlength="2" pattern="[A-Za-z]{2}" placeholder="Any country" list="sports-countries"></label>
+<datalist id="sports-countries"><option value="GB"><option value="IE"><option value="US"><option value="CA"><option value="AU"><option value="NZ"><option value="DE"><option value="FR"><option value="ES"><option value="IT"></datalist>
+<p id="folder-editor-error" role="alert" hidden></p>
+<div class="modal-buttons"><button type="submit" class="btn-primary" id="create-folder-btn">Create</button><button type="button" class="btn-secondary" onclick="closeModal('new-folder-modal')">Cancel</button></div>
+</form></dialog>"#);
+
+    h.push_str(r#"<dialog id="channel-editor" class="modal-content" aria-labelledby="channel-editor-title">
+<form id="channel-editor-form">
+<h3 id="channel-editor-title">Edit channel</h3>
+<label>Channel name <input name="display_name" required></label>
+<label>Dial number <input name="number" type="number" min="1" step="1" placeholder="Automatic"></label>
+<label>Folder <select name="folder"></select></label>
+<p id="channel-editor-error" role="alert" hidden></p>
+<div class="modal-buttons"><button type="button" class="btn-secondary" id="cancel-channel-edit">Cancel</button><button type="submit" class="btn-primary">Save changes</button></div>
+</form></dialog>"#);
 
     h.push_str("<div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div></main>");
 
@@ -225,16 +256,14 @@ const SPORTS_EXTRA_CSS: &str = r#"
     border-radius: 4px;
 }
 
-.channel-actions {
-    display: flex;
-    gap: 4px;
-    opacity: 0;
-    transition: opacity 0.1s;
-}
+.channel-actions { flex: none; }
+.channel-grip { cursor: grab; }
+.folder-card.folder-drop-target { outline: 2px solid var(--accent, Highlight); outline-offset: 2px; }
 
-.channel-item:hover .channel-actions {
-    opacity: 1;
-}
+#new-folder-modal, #channel-editor, #unassigned-modal { width: min(28rem, calc(100% - 2rem)); }
+#new-folder-modal::backdrop, #channel-editor::backdrop, #unassigned-modal::backdrop { background: rgb(0 0 0 / .55); }
+#new-folder-modal label, #channel-editor label { display: grid; gap: .25rem; margin-bottom: .75rem; }
+#folder-editor-error, #channel-editor-error, #unassigned-error { color: var(--danger, #d24c4c); }
 
 .channel-actions button {
     padding: 4px 8px;
@@ -261,19 +290,6 @@ const SPORTS_EXTRA_CSS: &str = r#"
 .folder-list li.active {
     background: var(--accent);
     color: var(--accent-foreground);
-}
-
-.modal {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
 }
 
 .modal-content {
@@ -323,6 +339,11 @@ const SPORTS_EXTRA_CSS: &str = r#"
     border-bottom: none;
 }
 
+#unassigned-list {
+    max-height: min(44vh, 24rem);
+    overflow-y: auto;
+}
+
 .unassigned-channel {
     display: flex;
     align-items: center;
@@ -331,6 +352,8 @@ const SPORTS_EXTRA_CSS: &str = r#"
 }
 
 .unassigned-channel input[type="checkbox"] {
+    margin: 0;
+    flex: none;
     width: 18px;
     height: 18px;
     accent-color: var(--accent);
@@ -339,7 +362,8 @@ const SPORTS_EXTRA_CSS: &str = r#"
 
 const SPORTS_EXTRA_JS: &str = r#"
 let BOOT_DATA = null;
-let draggedItem = null;
+let draggedChannel = null;
+let channelMovePending = false;
 
 document.addEventListener('DOMContentLoaded', () => {
     BOOT_DATA = BOOT;
@@ -348,61 +372,52 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 function setupEventListeners() {
-    const modal = document.getElementById('new-folder-modal');
-    const nameInput = document.getElementById('new-folder-name');
-    document.getElementById('new-folder-btn').addEventListener('click', () => {
-        modal.style.display = 'flex';
-        nameInput.focus();
-    });
-    document.getElementById('create-folder-btn').addEventListener('click', createFolder);
-    nameInput.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') createFolder();
-    });
-    document.querySelectorAll('.modal').forEach(modal => {
-        modal.addEventListener('click', (e) => { if (e.target === modal) modal.style.display = 'none'; });
-    });
-    document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') document.querySelectorAll('.modal').forEach(m => m.style.display = 'none');
-    });
+    document.getElementById('new-folder-btn').addEventListener('click', () => editFolderCountry());
+    document.getElementById('folder-editor-form').addEventListener('submit', saveFolder);
+    const channelEditor = document.getElementById('channel-editor');
+    document.getElementById('cancel-channel-edit').addEventListener('click', () => channelEditor.close());
+    document.getElementById('channel-editor-form').addEventListener('submit', saveChannelEdit);
+    document.getElementById('unassigned-search').addEventListener('input', drawUnassigned);
+    document.getElementById('unassigned-form').addEventListener('submit', addUnassigned);
 }
 
 function renderFolders() {
     const container = document.getElementById('folders-container');
     if (!container || !BOOT_DATA) return;
     const { folders, unassigned } = BOOT_DATA;
-    container.innerHTML = folders.map(folder => folderCard(folder, unassigned)).join('');
-    folders.forEach(folder => {
-        const list = document.getElementById(`channel-list-${folder.name.replace(/[^a-zA-Z0-9]/g, '-')}`);
-        if (list) setupDragAndDrop(list, folder);
+    container.innerHTML = folders.map((folder, index) => folderCard(folder, unassigned, index)).join('');
+    folders.forEach((folder, index) => {
+        const list = document.getElementById(`channel-list-${index}`);
+        if (list) setupDragAndDrop(list.closest('.folder-card'), folder);
     });
     renderFolderList(folders);
 }
 
-function folderCard(folder, unassigned) {
-    const safeId = folder.name.replace(/[^a-zA-Z0-9]/g, '-');
-    const channelsHtml = folder.channels.map(ch => channelItem(ch, folder.name)).join('');
-    const unassignedCount = unassigned.filter(c => c.country_code === folder.country_code).length;
+function folderCard(folder, unassigned, index) {
+    const channelsHtml = folder.channels.map((ch, row) => channelItem(ch, folder.name, index, row)).join('');
+    const unassignedCount = unassigned.filter(c => !folder.country_code || c.country_code === folder.country_code).length;
     return `
         <div class="folder-card" data-folder="${escapeHtml(folder.name)}" data-country="${escapeHtml(folder.country_code)}">
             <div class="folder-header">
                 <div>
                     <div class="folder-title">${escapeHtml(folder.name)}</div>
                     <div class="folder-meta">
-                        <span>${escapeHtml(folder.country_code)}</span>
+                        <span>${escapeHtml(folder.country_code || 'Any country')}</span>
                         <span>${folder.channels.length} channels</span>
                         <span>Next: ${folder.next_number}</span>
                     </div>
                 </div>
                 <div class="folder-actions">
+                    <button type="button" class="btn-secondary btn-sm" onclick="editFolderCountry(${index})">Country</button>
                     <button class="btn-secondary btn-sm" onclick="renameFolder('${escapeHtml(escapeJs(folder.name))}', '${escapeHtml(escapeJs(folder.country_code))}')">Rename</button>
                     <button class="btn-secondary btn-sm" onclick="deleteFolder('${escapeHtml(escapeJs(folder.name))}', '${escapeHtml(escapeJs(folder.country_code))}')">Delete</button>
                 </div>
             </div>
-            <ol id="channel-list-${safeId}" class="channel-list" data-folder="${escapeHtml(folder.name)}" data-country="${escapeHtml(folder.country_code)}">
+            <ol id="channel-list-${index}" class="channel-list" data-folder="${escapeHtml(folder.name)}" data-country="${escapeHtml(folder.country_code)}">
                 ${channelsHtml}
             </ol>
             <div class="folder-footer">
-                <button class="btn-secondary btn-sm" onclick="showUnassigned('${escapeHtml(escapeJs(folder.country_code))}')">
+                <button class="btn-secondary btn-sm" type="button" onclick="showUnassigned(${index})">
                     + Add from unassigned (${unassignedCount})
                 </button>
             </div>
@@ -410,16 +425,16 @@ function folderCard(folder, unassigned) {
     `;
 }
 
-function channelItem(ch, folderName) {
+function channelItem(ch, folderName, folderIndex, row) {
     const num = ch.channel_number ? ch.channel_number : '\u2014';
     return `
         <li class="channel-item" draggable="true" data-channel-id="${escapeHtml(ch.id)}" data-folder="${escapeHtml(folderName)}">
+            <span class="channel-grip" aria-hidden="true" title="Drag to another folder">⠿</span>
             <span class="channel-number">${num}</span>
             <span class="channel-name">${escapeHtml(ch.name)}</span>
             <span class="channel-country">${ch.country_code || '\u2014'}</span>
             <div class="channel-actions">
-                <button class="btn-secondary btn-sm" onclick="moveChannel('${escapeHtml(escapeJs(ch.id))}', '${escapeHtml(escapeJs(folderName))}', '${escapeHtml(escapeJs(ch.country_code))}')">Move</button>
-                <button class="btn-secondary btn-sm" onclick="removeFromFolder('${escapeHtml(escapeJs(ch.id))}', '${escapeHtml(escapeJs(folderName))}')">Remove</button>
+                <button type="button" class="btn-secondary btn-sm" aria-label="Edit ${escapeHtml(ch.name)}" onclick="editChannel(${folderIndex}, ${row})">Edit</button>
             </div>
         </li>
     `;
@@ -428,65 +443,53 @@ function channelItem(ch, folderName) {
 function renderFolderList(folders) {
     const list = document.getElementById('folder-list');
     if (!list) return;
-    list.innerHTML = folders.map(f => `<li data-folder="${escapeHtml(f.name)}" data-country="${escapeHtml(f.country_code)}">${escapeHtml(f.name)} (${escapeHtml(f.country_code)})</li>`).join('');
+    list.innerHTML = folders.map(f => `<li data-folder="${escapeHtml(f.name)}" data-country="${escapeHtml(f.country_code)}">${escapeHtml(f.name)} (${escapeHtml(f.country_code || 'Any country')})</li>`).join('');
 }
 
-function setupDragAndDrop(list, folder) {
-    let dragged = null;
-    list.addEventListener('dragstart', (e) => {
-        const item = e.target.closest('.channel-item');
-        if (!item) return;
-        dragged = item;
-        item.classList.add('dragging');
-        e.dataTransfer.effectAllowed = 'move';
+function setupDragAndDrop(card, folder) {
+    card.addEventListener('dragstart', (event) => {
+        const row = event.target.closest('.channel-item');
+        if (!row || channelMovePending) return;
+        draggedChannel = {
+            folder,
+            channel: folder.channels.find(channel => channel.id === row.dataset.channelId),
+        };
+        event.dataTransfer.setData('text/plain', row.dataset.channelId);
+        event.dataTransfer.effectAllowed = 'move';
+        row.classList.add('dragging');
     });
-    list.addEventListener('dragend', () => {
-        if (dragged) dragged.classList.remove('dragging');
-        dragged = null;
-        list.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+    card.addEventListener('dragend', (event) => {
+        event.target.classList.remove('dragging');
+        draggedChannel = null;
+        document.querySelectorAll('.folder-drop-target').forEach(card => card.classList.remove('folder-drop-target'));
     });
-    list.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
-        const item = e.target.closest('.channel-item');
-        if (item && item !== dragged) {
-            list.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
-            item.classList.add('drag-over');
-        }
+    const canDrop = () => draggedChannel && !channelMovePending
+        && draggedChannel.folder.name !== folder.name
+        && (!folder.assigned_country || draggedChannel.folder.country_code === folder.assigned_country);
+    card.addEventListener('dragover', (event) => {
+        if (!canDrop()) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        card.classList.add('folder-drop-target');
     });
-    list.addEventListener('dragleave', (e) => {
-        if (!list.contains(e.relatedTarget)) {
-            list.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
-        }
+    card.addEventListener('dragleave', (event) => {
+        if (!card.contains(event.relatedTarget)) card.classList.remove('folder-drop-target');
     });
-    list.addEventListener('drop', (e) => {
-        e.preventDefault();
-        list.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
-        const target = e.target.closest('.channel-item');
-        if (!target || !dragged || target === dragged) return;
-        const draggedId = dragged.dataset.channelId;
-        const targetId = target.dataset.channelId;
-        moveChannelAfter(draggedId, targetId, folder.name);
-    });
-}
-
-async function moveChannelAfter(draggedId, targetId, folderName) {
-    try {
-        const res = await fetch('ui/sports-extra/bulk-move', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ channel_ids: [draggedId], folder: folderName, after_id: targetId })
-        });
-        const data = await res.json();
-        if (data.ok) {
-            showToast('Reordered');
+    card.addEventListener('drop', async (event) => {
+        if (!canDrop()) return;
+        event.preventDefault();
+        card.classList.remove('folder-drop-target');
+        const source = draggedChannel;
+        channelMovePending = true;
+        try {
+            await updateChannel(source, { moveToGroup: 'SPORT_EXTRA::' + folder.name });
             refreshFolders();
-        } else {
-            showToast(data.reason || 'Failed to reorder');
+        } catch (error) {
+            showToast(error.message, true);
+        } finally {
+            channelMovePending = false;
         }
-    } catch (e) {
-        showToast('Error: ' + e.message);
-    }
+    });
 }
 
 function escapeHtml(text) {
@@ -499,59 +502,124 @@ function escapeJs(text) {
     return text.replace(/\\/g, '\\\\').replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/'/g, "\\'").replace(/"/g, '\\"');
 }
 
-function showToast(message) {
+function showToast(message, bad = false) {
     const toast = document.getElementById('toast');
-    if (toast) {
-        toast.textContent = message;
-        toast.style.display = 'block';
-        setTimeout(() => toast.style.display = 'none', 3000);
+    toast.textContent = message;
+    toast.className = bad ? 'toast show bad' : 'toast show';
+    clearTimeout(showToast.timer);
+    showToast.timer = setTimeout(() => { toast.className = 'toast'; }, bad ? 8000 : 3000);
+}
+
+let unassignedFolder = null;
+const selectedUnassigned = new Set();
+
+function showUnassigned(index) {
+    unassignedFolder = BOOT_DATA.folders[index];
+    selectedUnassigned.clear();
+    const search = document.getElementById('unassigned-search');
+    search.value = '';
+    document.getElementById('unassigned-title').textContent = 'Add channels to ' + unassignedFolder.name;
+    document.getElementById('unassigned-error').hidden = true;
+    drawUnassigned();
+    document.getElementById('unassigned-modal').showModal();
+    search.focus();
+}
+
+function updateAddButton() {
+    const button = document.getElementById('add-unassigned-btn');
+    button.disabled = selectedUnassigned.size === 0;
+    button.textContent = selectedUnassigned.size ? 'Add selected (' + selectedUnassigned.size + ')' : 'Add channels';
+}
+
+function drawUnassigned() {
+    const search = document.getElementById('unassigned-search').value.trim().toLowerCase();
+    const channels = BOOT_DATA.unassigned.filter(channel =>
+        (!unassignedFolder.country_code || channel.country_code === unassignedFolder.country_code)
+        && channel.name.toLowerCase().includes(search));
+    const list = document.getElementById('unassigned-list');
+    const rows = channels.map(channel => {
+        const row = document.createElement('label');
+        row.className = 'unassigned-channel';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = selectedUnassigned.has(channel.id);
+        checkbox.addEventListener('change', () => {
+            if (checkbox.checked) selectedUnassigned.add(channel.id);
+            else selectedUnassigned.delete(channel.id);
+            updateAddButton();
+        });
+        row.append(checkbox, channel.name);
+        return row;
+    });
+    list.replaceChildren(...(rows.length ? rows : ['No unassigned channels match.']));
+    updateAddButton();
+}
+
+async function addUnassigned(event) {
+    event.preventDefault();
+    const button = document.getElementById('add-unassigned-btn');
+    const error = document.getElementById('unassigned-error');
+    if (button.disabled || !selectedUnassigned.size) return;
+    const dialog = document.getElementById('unassigned-modal');
+    dialog.inert = true;
+    error.hidden = true;
+    try {
+        const res = await fetch('ui/sports-extra/add-unassigned', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folder: unassignedFolder.name, channelIds: [...selectedUnassigned] }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.reason || 'Could not add the selected channels.');
+        refreshFolders();
+    } catch (cause) {
+        error.textContent = cause.message;
+        error.hidden = false;
+    } finally {
+        dialog.inert = false;
     }
 }
 
-function showUnassigned(countryCode) {
-    const modal = document.getElementById('unassigned-modal');
-    const list = document.getElementById('unassigned-list');
-    if (!modal || !list || !BOOT_DATA) return;
-    const channels = BOOT_DATA.unassigned.filter(c => c.country_code === countryCode);
-    list.innerHTML = channels.map(ch => `
-        <div class="unassigned-channel">
-            <input type="checkbox" value="${escapeHtml(ch.id)}" />
-            <span class="channel-name">${escapeHtml(ch.name)}</span>
-            <span class="channel-country">${escapeHtml(ch.country_code)}</span>
-        </div>
-    `).join('');
-    modal.style.display = 'flex';
-}
-
 function closeModal(id) {
-    const modal = document.getElementById(id);
-    if (modal) modal.style.display = 'none';
+    document.getElementById(id).close();
 }
 
-async function createFolder() {
-    const name = document.getElementById('new-folder-name')?.value?.trim();
-    if (!name) return showToast('Folder name required');
+function editFolderCountry(index) {
+    const folder = BOOT_DATA.folders[index];
+    const dialog = document.getElementById('new-folder-modal');
+    const name = document.getElementById('new-folder-name');
+    const country = document.getElementById('new-folder-country');
+    name.value = folder?.name ?? '';
+    name.readOnly = Boolean(folder);
+    country.value = folder?.assigned_country ?? (folder?.country_code === 'UNKNOWN' ? '' : folder?.country_code ?? '');
+    document.getElementById('folder-editor-title').textContent = folder ? 'Assign folder country' : 'New Sports Extra Folder';
+    document.getElementById('create-folder-btn').textContent = folder ? 'Save country' : 'Create';
+    document.getElementById('folder-editor-error').hidden = true;
+    dialog.showModal();
+    (folder ? country : name).focus();
+}
+
+async function saveFolder(event) {
+    event.preventDefault();
+    const name = document.getElementById('new-folder-name');
+    const country = document.getElementById('new-folder-country');
     const button = document.getElementById('create-folder-btn');
+    const error = document.getElementById('folder-editor-error');
     if (button.disabled) return;
     button.disabled = true;
+    error.hidden = true;
     try {
         const res = await fetch('ui/sports-extra/folder', {
             method: 'POST',
-            credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ folder: name })
+            body: JSON.stringify({ folder: name.value.trim(), country: country.value, assignCountry: name.readOnly }),
         });
         const data = await res.json();
-        if (data.ok) {
-            showToast(`Created folder: ${name}`);
-            closeModal('new-folder-modal');
-            document.getElementById('new-folder-name').value = '';
-            refreshFolders();
-        } else {
-            showToast(data.reason || 'Failed to create folder');
-        }
-    } catch (e) {
-        showToast('Error: ' + e.message);
+        if (!res.ok || !data.ok) throw new Error(data.reason || 'Could not save the folder.');
+        refreshFolders();
+    } catch (cause) {
+        error.textContent = cause.message;
+        error.hidden = false;
     } finally {
         button.disabled = false;
     }
@@ -600,46 +668,74 @@ async function deleteFolder(name, country) {
     }
 }
 
-async function moveChannel(channelId, fromFolder, country) {
-    const target = prompt('Move channel to folder (e.g., "Premier League"):');
-    if (!target) return;
+let editingChannel = null;
+
+function editChannel(folderIndex, row) {
+    const folder = BOOT_DATA.folders[folderIndex];
+    const channel = folder.channels[row];
+    editingChannel = { folder, channel };
+    const dialog = document.getElementById('channel-editor');
+    const form = document.getElementById('channel-editor-form');
+    const fields = form.elements;
+    fields.display_name.value = channel.name;
+    fields.number.value = channel.channel_number ?? '';
+    const destinations = [...new Set(BOOT_DATA.folders
+        .filter(candidate => !candidate.assigned_country || candidate.assigned_country === folder.country_code)
+        .map(candidate => candidate.name))];
+    destinations.sort((a, b) => a.localeCompare(b));
+    fields.folder.replaceChildren(
+        new Option('No folder', ''),
+        ...destinations.map(name => new Option(name.replaceAll('::', ' / '), name)),
+    );
+    fields.folder.value = folder.name;
+    document.getElementById('channel-editor-error').hidden = true;
+    dialog.showModal();
+    fields.display_name.focus();
+}
+
+async function saveChannelEdit(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = form.querySelector('button[type="submit"]');
+    const error = document.getElementById('channel-editor-error');
+    if (button.disabled || !editingChannel) return;
+    const { folder, channel } = editingChannel;
+    const { display_name, number, folder: destination } = form.elements;
+    const changes = {};
+    if (display_name.value.trim() !== channel.name) changes.displayName = display_name.value.trim();
+    if (number.value !== String(channel.channel_number ?? '')) changes.number = number.value;
+    if (destination.value !== folder.name) changes.moveToGroup = 'SPORT_EXTRA::' + destination.value;
+    if (!Object.keys(changes).length) {
+        document.getElementById('channel-editor').close();
+        return;
+    }
+    button.disabled = true;
+    error.hidden = true;
     try {
-        const res = await fetch('ui/sports-extra/bulk-move', {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ channel_ids: [channelId], folder: target })
-        });
-        const data = await res.json();
-        if (data.ok) {
-            showToast('Channel moved');
-            refreshFolders();
-        } else {
-            showToast(data.reason || 'Failed to move');
-        }
+        await updateChannel({ folder, channel }, changes);
+        refreshFolders();
     } catch (e) {
-        showToast('Error: ' + e.message);
+        error.textContent = e.message;
+        error.hidden = false;
+    } finally {
+        button.disabled = false;
     }
 }
 
-async function removeFromFolder(channelId, folderName) {
-    try {
-        const res = await fetch('ui/sports-extra/bulk-move', {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ channel_ids: [channelId], folder: '' })
-        });
-        const data = await res.json();
-        if (data.ok) {
-            showToast('Channel removed from folder');
-            refreshFolders();
-        } else {
-            showToast(data.reason || 'Failed to remove');
-        }
-    } catch (e) {
-        showToast('Error: ' + e.message);
-    }
+async function updateChannel({ folder, channel }, changes) {
+    const res = await fetch('ui/channel_edit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            country: folder.country_code,
+            group: 'SPORT_EXTRA',
+            folder: folder.name,
+            channelId: channel.id,
+            ...changes,
+        }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.reason || 'Could not save changes.');
 }
 
 async function refreshFolders() {

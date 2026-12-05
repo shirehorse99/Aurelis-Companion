@@ -102,7 +102,8 @@
 
   const household = () => data.household || { categories: [], folders: [] };
   const isHouseholdKey = (k) => /^HC_\d+$/.test(k || "");
-  const householdFolders = (key) => household().folders.filter((f) => f.category === key).map((f) => f.path);
+  const householdFolders = (key, country) => household().folders
+    .filter((f) => f.category === key && (!f.country || f.country === country)).map((f) => f.path);
   const folderLabel = (path) => path.replace(/::/g, " / ");
   const leaf = (path) => path.split("::").pop();
   function categoryLabel(key) {
@@ -120,9 +121,7 @@
     return v === null ? null : v.trim();
   }
 
-  // Folding in the side list. A category or folder that holds folders has an arrow; it starts folded
-  // unless the open tab is inside it, and what the owner folds or unfolds is remembered in this
-  // browser. The tab that is open is never hidden: its parents are always drawn unfolded.
+  // Remember which folders are folded. Always show the open tab and its parents.
   const FOLD_KEY = "aurelis-lineup-fold:";
   const foldSaved = (id) => { try { return localStorage.getItem(FOLD_KEY + id); } catch (e) { return null; } };
   const foldSave = (id, open) => { try { localStorage.setItem(FOLD_KEY + id, open ? "1" : "0"); } catch (e) { /* private window: folds for this visit only */ } };
@@ -132,7 +131,7 @@
     const activeFolder = (data.tab && data.tab.group === key) ? (data.tab.folder || "") : null;
     if (activeFolder !== null && (folder ? activeFolder.startsWith(folder + "::") : activeFolder !== "")) return true;
     const saved = id in foldMemory ? foldMemory[id] : foldSaved(id);
-    return saved === "1";
+    return saved === "1" || (saved === null && key === "SPORT_EXTRA");
   }
   function setUnfolded(key, folder, open) {
     const id = key + (folder ? "::" + folder : "");
@@ -165,6 +164,10 @@
     const isActive = (key, folder) => data.tab && data.tab.group === key && (data.tab.folder || "") === (folder || "");
     const open = (key, folder) => reload(folder ? { country, group: key, folder } : { country, group: key });
     const keys = [...new Set(here.map((t) => t.group))];
+    if (!keys.includes("SPORT_EXTRA") && householdFolders("SPORT_EXTRA", country).length) {
+      const sport = keys.indexOf("SPORT");
+      keys.splice(sport < 0 ? keys.length : sport + 1, 0, "SPORT_EXTRA");
+    }
     for (const c of household().categories) if (!keys.includes(c.key)) keys.push(c.key);
 
     const items = [];
@@ -175,13 +178,13 @@
       const root = tabs.find((t) => !t.folder);
       const label = categoryLabel(key);
       const mine = isHouseholdKey(key);
-      const listed = householdFolders(key);
+      const listed = householdFolders(key, country);
       const folders = [...new Set(tabs.filter((t) => t.folder).map((t) => t.folder).concat(listed))]
         .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
       const count = (t) => (t ? t.count - t.hidden : 0);
       const total = tabs.reduce((n, t) => n + count(t), 0);
       const tools = [];
-      if (editor) {
+      if (editor && key !== "SPORT_EXTRA") {
         if (mine) {
           tools.push(tool("✎", "Rename " + label, () => {
             const name = askName("New name for " + label + ":", label);
@@ -227,14 +230,14 @@
         drawnDepth[folder] = shownDepth;
         const shownName = anc ? folderLabel(folder.slice(anc.length + 2)) : folderLabel(folder);
         // The drop-down (narrow screens) always lists every folder; only the side list folds.
-        options.push(el("option", { value: JSON.stringify([key, folder]), selected: isActive(key, folder), text: label + " / " + folderLabel(folder) + " (" + count(t) + ")" }));
+        options.push(el("option", { value: JSON.stringify([key, folder]), selected: isActive(key, folder), text: label + " / " + folderLabel(folder) + (key === "SPORT_EXTRA" ? "" : " (" + count(t) + ")") }));
         let shown = categoryOpen;
         for (let a = anc; shown && a; a = a.includes("::") ? a.slice(0, a.lastIndexOf("::")) : null) {
           if (folders.includes(a) && !isUnfolded(key, a)) shown = false;
         }
         if (!shown) continue;
         const hasChildren = folders.some((f) => f.startsWith(folder + "::"));
-        const editable = editor && (key === "SPORT_EXTRA" || listed.includes(folder)) && key !== "OTHERS";
+        const editable = editor && key !== "SPORT_EXTRA" && key !== "OTHERS" && listed.includes(folder);
         const ftools = [];
         if (editable) {
           ftools.push(tool("✎", "Rename the folder " + leaf(folder), () => {
@@ -257,7 +260,7 @@
           twisty(key, folder, shownName, hasChildren),
           el("button", { type: "button", class: "group-item sub" + (isActive(key, folder) ? " active" : ""), "aria-current": isActive(key, folder) ? "true" : false, onclick: () => open(key, folder),
             title: shownName === folderLabel(folder) ? null : folderLabel(folder) },
-            el("span", { text: shownName }), el("span", { class: "count", text: String(count(t)) })),
+            el("span", { text: shownName }), key === "SPORT_EXTRA" ? null : el("span", { class: "count", text: String(count(t)) })),
           ...ftools));
       }
     }
@@ -283,8 +286,12 @@
     for (const key of keys) {
       const label = categoryLabel(key);
       if (key !== "SPORT_EXTRA") out.push(el("option", { value: key, text: label }));
-      let folders = householdFolders(key);
-      if (key === "SPORT_EXTRA") folders = [...new Set(BOOT.folders.concat(folders))];
+      const country = data.tab?.country;
+      let folders = householdFolders(key, country);
+      if (key === "SPORT_EXTRA") {
+        const reported = data.tabs.filter((t) => t.group === key && t.country === country && t.folder).map((t) => t.folder);
+        folders = [...new Set(reported.concat(folders))];
+      }
       for (const f of folders.sort()) {
         out.push(el("option", { value: key + "::" + f, text: label + " / " + folderLabel(f) }));
       }
@@ -297,7 +304,7 @@
     if (!data.tab) { s.textContent = "No channels have been reported by a television yet."; return; }
     const shown = data.tab.count - data.tab.hidden;
     const hasFolders = data.tabs.some((t) => t.country === data.tab.country && t.group === data.tab.group && t.folder)
-      || householdFolders(data.tab.group).length > 0;
+      || householdFolders(data.tab.group, data.tab.country).length > 0;
     const title = categoryLabel(data.tab.group) + (data.tab.folder ? " / " + folderLabel(data.tab.folder) : (hasFolders ? " (in no folder)" : ""))
       + " · " + (data.tab.country === "UNKNOWN" ? "No country" : data.tab.country);
     s.replaceChildren(

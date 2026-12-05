@@ -36,6 +36,8 @@ pub struct HouseholdFolder {
     pub category: String,
     /// "Premier League" or "Football::Premier League".
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,10 +199,10 @@ impl HouseholdGroups {
         // show the new folder under it.
         if let Some(parent) = parent {
             if !self.folder_exists(category, parent) {
-                self.folders.push(HouseholdFolder { category: category.into(), path: parent.into() });
+                self.folders.push(HouseholdFolder { category: category.into(), path: parent.into(), country: None });
             }
         }
-        self.folders.push(HouseholdFolder { category: category.into(), path: path.clone() });
+        self.folders.push(HouseholdFolder { category: category.into(), path: path.clone(), country: None });
         Ok(path)
     }
 
@@ -224,7 +226,7 @@ impl HouseholdGroups {
             }
         }
         if !found {
-            self.folders.push(HouseholdFolder { category: category.into(), path: renamed.clone() });
+            self.folders.push(HouseholdFolder { category: category.into(), path: renamed.clone(), country: None });
         }
         Ok(renamed)
     }
@@ -232,6 +234,26 @@ impl HouseholdGroups {
     /// Removes the folder at `path` and every folder inside it. The caller moves channels.
     pub fn delete_folder(&mut self, category: &str, path: &str) {
         self.folders.retain(|f| !(f.category == category && folder_contains(path, &f.path)));
+    }
+
+    pub fn sports_folder_country(&self, path: &str) -> Option<&str> {
+        self.folders.iter()
+            .find(|folder| folder.category == "SPORT_EXTRA" && folder.path.eq_ignore_ascii_case(path))
+            .and_then(|folder| folder.country.as_deref())
+    }
+
+    pub fn set_sports_folder_country(&mut self, path: &str, country: Option<&str>) {
+        if let Some(folder) = self.folders.iter_mut()
+            .find(|folder| folder.category == "SPORT_EXTRA" && folder.path.eq_ignore_ascii_case(path))
+        {
+            folder.country = country.map(str::to_owned);
+        } else if let Some(country) = country {
+            self.folders.push(HouseholdFolder {
+                category: "SPORT_EXTRA".into(),
+                path: path.into(),
+                country: Some(country.into()),
+            });
+        }
     }
 
     /// Folders of one category, in the order they were made, parents before children.

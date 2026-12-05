@@ -131,6 +131,85 @@ impl LineupStore {
         self.edit_groups(|g| g.add_folder(category, parent, name))
     }
 
+    /// Creates a Sports Extra folder or changes the country on an existing one.
+    pub fn save_sports_folder_country(&self, name: &str, country: &str, create: bool) -> Result<String, String> {
+        let country = country.trim();
+        if !country.is_empty() && !(country.len() == 2 && country.bytes().all(|c| c.is_ascii_alphabetic())) {
+            return Err("Enter a two-letter country code, such as GB or US.".into());
+        }
+        let country = (!country.is_empty()).then(|| crate::lineup::dial_country(Some(country)));
+        let channels = self.channels.lock().unwrap();
+        let overrides = self.overrides.lock().unwrap();
+        self.edit_groups(|groups| {
+            let path = if create {
+                groups.add_folder("SPORT_EXTRA", None, name)?
+            } else {
+                name.to_owned()
+            };
+            let mut has_channels = false;
+            for id in channels.keys().chain(overrides.keys().filter(|id| !channels.contains_key(*id))) {
+                let (group, _) = channel_dial(channels.get(id), overrides.get(id));
+                if group.category != "Sports Extra" || group.folder.as_deref() != Some(path.as_str()) {
+                    continue;
+                }
+                has_channels = true;
+                if country.as_ref().is_some_and(|country| country != &group.country) {
+                    return Err(format!("This folder contains channels from {}. Move them out before assigning a different country.", group.country));
+                }
+            }
+            if !has_channels && !groups.folders_of("SPORT_EXTRA").contains(&path) {
+                return Err("That folder no longer exists. Reload the page.".into());
+            }
+            groups.set_sports_folder_country(&path, country.as_deref());
+            Ok(path)
+        })
+    }
+
+    /// Adds unassigned Sports Extra channels to a folder in one write.
+    pub fn add_unassigned_sports_channels(&self, path: &str, ids: &[String]) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Err("Select at least one channel.".into());
+        }
+        let channels = self.channels.lock().unwrap();
+        let mut overrides = self.overrides.lock().unwrap();
+        let groups = self.household_groups();
+        let country = groups.sports_folder_country(path);
+        let listed = groups.folders_of("SPORT_EXTRA").iter().any(|folder| folder == path);
+        let known = listed || channels.values().any(|channel| {
+            let (group, _) = channel_dial(Some(channel), overrides.get(&channel.id));
+            group.category == "Sports Extra" && group.folder.as_deref() == Some(path)
+        });
+        if !known {
+            return Err("That folder no longer exists. Reload the page.".into());
+        }
+
+        let now = (self.wall)();
+        let mut updated = overrides.clone();
+        let mut added = 0;
+        for id in ids {
+            let channel = channels.get(id).ok_or("A selected channel is no longer available.")?;
+            let (group, _) = channel_dial(Some(channel), updated.get(id));
+            if group.category == "Sports Extra" && group.folder.as_deref() == Some(path) {
+                continue;
+            }
+            if group.category != "Sports Extra" || group.folder.is_some() {
+                return Err("A selected channel is no longer unassigned. Reload the page.".into());
+            }
+            if let Some(country) = country.filter(|country| *country != group.country) {
+                return Err(format!("This folder is assigned to {country}."));
+            }
+            let row = updated.entry(id.clone()).or_insert_with(|| ChannelOverride::new(id.clone(), now));
+            row.sports_extra_group = Some(path.to_owned());
+            row.updated_at_ms = now;
+            added += 1;
+        }
+        if added > 0 {
+            self.persist_overrides(&updated)?;
+            *overrides = updated;
+        }
+        Ok(added)
+    }
+
     /// Renames a folder: the list, and every channel filed in it or in a folder inside it.
     pub fn rename_household_folder(&self, category: &str, path: &str, name: &str) -> Result<GroupsChange, String> {
         if category == "OTHERS" && !self.household_groups().folders_of(category).iter().any(|f| f == path) {

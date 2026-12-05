@@ -857,8 +857,8 @@ async fn ui_sports_extra_folder(
         state.lineup.rename_household_folder("SPORT_EXTRA", folder, &new_name)
             .map(|change| serde_json::json!({ "ok": true, "renamed": true, "affected": change.moved }))
     } else {
-        state.lineup.add_household_folder("SPORT_EXTRA", None, folder)
-            .map(|path| serde_json::json!({ "ok": true, "created": true, "folder": path }))
+        state.lineup.save_sports_folder_country(folder, &req.country, !req.assign_country)
+            .map(|path| serde_json::json!({ "ok": true, "folder": path }))
     };
     match result {
         Ok(data) => json_response(StatusCode::OK, data),
@@ -904,6 +904,24 @@ async fn ui_sports_extra_bulk_move(
         json_response(StatusCode::OK, serde_json::json!({ "ok": true, "moved": changed }))
     } else {
         json_response(StatusCode::PARTIAL_CONTENT, serde_json::json!({ "ok": true, "moved": changed, "failed": failed }))
+    }
+}
+
+async fn ui_sports_extra_add_unassigned(
+    State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<lineup::SportsExtraBulkMoveRequest>,
+) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return json_response(StatusCode::FORBIDDEN, serde_json::json!({ "ok": false, "reason": "forbidden" }));
+    }
+    if let Err(response) = check_same_origin(&headers) {
+        return response;
+    }
+    match state.lineup.add_unassigned_sports_channels(req.folder.trim(), &req.channel_ids) {
+        Ok(added) => json_response(StatusCode::OK, serde_json::json!({ "ok": true, "added": added })),
+        Err(reason) => json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": reason })),
     }
 }
 
@@ -1143,6 +1161,7 @@ fn router(state: Arc<AppState>) -> Router {
         // Sports Extra UI endpoints (public router, lineup-editor auth via HA ingress)
         .route("/ui/sports-extra/folder", post(ui_sports_extra_folder))
         .route("/ui/sports-extra/bulk-move", post(ui_sports_extra_bulk_move))
+        .route("/ui/sports-extra/add-unassigned", post(ui_sports_extra_add_unassigned))
         .route("/ui/sports-extra/folders", get(ui_sports_extra_folders))
         .route("/ui/sports-extra/preview", get(ui_sports_extra_preview))
         .merge(v1)
@@ -1506,13 +1525,36 @@ mod tests {
         let mut create = Request::post("/ui/sports-extra/folder")
             .header("x-ingress-path", "/api/hassio_ingress/test")
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"folder":"Test Cup"}"#))
+            .body(Body::from(r#"{"folder":"Test Cup","country":"us"}"#))
             .unwrap();
         let ingress = ConnectInfo("172.30.32.2:50000".parse::<SocketAddr>().unwrap());
         create.extensions_mut().insert(ingress);
         let response = app.clone().oneshot(create).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(state.lineup.household_groups().folders_of("SPORT_EXTRA"), vec!["Test Cup"]);
+        assert_eq!(state.lineup.household_groups().sports_folder_country("Test Cup"), Some("US"));
+        assert_eq!(
+            crate::household_groups::HouseholdGroups::load(&state.config.data_dir)
+                .sports_folder_country("Test Cup"),
+            Some("US"),
+        );
+
+        state.lineup.report_channels(serde_json::from_value(serde_json::json!([{
+            "id": "foreign-cup", "name": "Foreign Cup", "countryCode": "GB",
+            "aurelisCategory": "SPORT_EXTRA", "sportsExtraGroup": "Test Cup"
+        }])).unwrap()).unwrap();
+        let tabs = state.lineup.tabs();
+        assert!(tabs.iter().any(|tab| {
+            tab.country == "US" && tab.folder.as_deref() == Some("Test Cup") && tab.count == 0
+        }));
+        assert!(!tabs.iter().any(|tab| tab.country != "US" && tab.folder.as_deref() == Some("Test Cup")));
+
+        let channels_page = app.clone().oneshot(get_req(
+            "/lineup?country=US&group=SPORT_EXTRA&folder=Test+Cup", None,
+        )).await.unwrap();
+        assert_eq!(channels_page.status(), StatusCode::OK);
+        let html = to_bytes(channels_page.into_body(), 1 << 20).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains(r#""tab":{"count":0,"country":"US","folder":"Test Cup""#));
 
         let mut page = get_req("/sports-extra", None);
         page.headers_mut().insert("x-ingress-path", "/api/hassio_ingress/test".parse().unwrap());
@@ -1522,6 +1564,74 @@ mod tests {
         let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
         let body = std::str::from_utf8(&body).unwrap();
         assert!(body.contains(r#""name":"Test Cup""#));
+        assert!(body.contains(r#""assigned_country":"US""#));
+    }
+
+    #[tokio::test]
+    async fn sports_extra_channel_edit_moves_between_folders() {
+        let state = Arc::new(test_state(test_config()));
+        state.lineup.report_channels(serde_json::from_value(serde_json::json!([{
+            "id": "test-sport", "name": "Test Sport", "countryCode": "GB",
+            "aurelisCategory": "SPORT_EXTRA", "sportsExtraGroup": "Darts"
+        }])).unwrap()).unwrap();
+        state.lineup.save_sports_folder_country("Snooker", "GB", true).unwrap();
+        state.lineup.save_sports_folder_country("Baseball", "US", true).unwrap();
+        assert!(state.lineup.save_sports_folder_country("Darts", "US", false).is_err());
+        let mismatched_move = state.lineup.save_override(lineup::SaveOverrideRequest {
+            channel_id: "test-sport".into(),
+            category: Some("SPORT_EXTRA".into()),
+            sports_extra_group: Some("Baseball".into()),
+            ..Default::default()
+        });
+        assert!(mismatched_move.unwrap_err().contains("assigned to US"));
+
+        let app = router(state.clone());
+        let ingress = ConnectInfo("172.30.32.2:50000".parse::<SocketAddr>().unwrap());
+        let mut request = Request::post("/ui/channel_edit")
+            .header("x-ingress-path", "/api/hassio_ingress/test")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{
+                "country":"GB","group":"SPORT_EXTRA","folder":"Darts","channelId":"test-sport",
+                "displayName":"Test Sport HD","moveToGroup":"SPORT_EXTRA::Snooker"
+            }"#))
+            .unwrap();
+        request.extensions_mut().insert(ingress);
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let channels = state.lineup.get_channels();
+        assert_eq!(channels[0].name, "Test Sport HD");
+        assert_eq!(channels[0].sports_extra_group.as_deref(), Some("Snooker"));
+    }
+
+    #[tokio::test]
+    async fn sports_extra_adds_unassigned_uk_channels_to_a_gb_folder() {
+        let state = Arc::new(test_state(test_config()));
+        state.lineup.report_channels(serde_json::from_value(serde_json::json!([
+            {"id":"uk1","name":"UK One","countryCode":"UK","aurelisCategory":"SPORT_EXTRA"},
+            {"id":"gb2","name":"GB Two","countryCode":"GB","aurelisCategory":"SPORT_EXTRA"},
+            {"id":"us3","name":"US Three","countryCode":"US","aurelisCategory":"SPORT_EXTRA"}
+        ])).unwrap()).unwrap();
+        state.lineup.save_sports_folder_country("Test Sports", "GB", true).unwrap();
+        let mut rejected = Request::post("/ui/sports-extra/add-unassigned")
+            .header("x-ingress-path", "/api/hassio_ingress/test")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"folder":"Test Sports","channelIds":["uk1","us3"]}"#))
+            .unwrap();
+        let ingress = ConnectInfo("172.30.32.2:50000".parse::<SocketAddr>().unwrap());
+        rejected.extensions_mut().insert(ingress);
+        let app = router(state.clone());
+        assert_eq!(app.clone().oneshot(rejected).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert!(state.lineup.get_channels().iter().all(|channel| channel.sports_extra_group.is_none()));
+
+        let mut add = Request::post("/ui/sports-extra/add-unassigned")
+            .header("x-ingress-path", "/api/hassio_ingress/test")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"folder":"Test Sports","channelIds":["uk1","gb2"]}"#))
+            .unwrap();
+        add.extensions_mut().insert(ingress);
+        assert_eq!(app.oneshot(add).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(state.lineup.get_channels().iter()
+            .filter(|channel| channel.sports_extra_group.as_deref() == Some("Test Sports")).count(), 2);
     }
 
     fn pause_req_from(peer: Option<&str>, origin: Option<&str>, body: &'static str) -> Request<Body> {

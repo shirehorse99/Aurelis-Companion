@@ -2,6 +2,12 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.15] - 2026-12-05
+
+- Assign Sports Extra folders to countries and browse their names from Channels.
+- Edit channel details or drag channels between folders on the Sports Extra page.
+- Search for unassigned channels and add a selection to a folder together.
+
 ## [0.2.14] - 2026-12-05
 
 ### Fixed

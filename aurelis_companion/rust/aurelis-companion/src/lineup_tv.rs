@@ -344,6 +344,7 @@ pub async fn post_edit(
             save.sports_extra_group = Some(String::new());
             message = format!("{name} is back in its automatic group.");
         } else if let Some(folder) = group.strip_prefix("SPORT_EXTRA::") {
+            save.category = Some("SPORT_EXTRA".into());
             save.sports_extra_group = Some(folder.to_owned());
             message = format!("Moved {name} to Sports Extra / {}.", folder.replace("::", " / "));
         } else {
@@ -474,10 +475,7 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
     let groups: Vec<Value> = lineup::AURELIS_GROUPS.iter()
         .filter(|(key, _)| *key != "SPORT_EXTRA")
         .map(|(key, label)| json!({ "key": key, "label": label })).collect();
-    let mut folders: Vec<String> = tabs.iter().filter_map(|t| t.folder.clone()).collect();
-    folders.sort();
-    folders.dedup();
-    let boot = json!({ "editor": editor, "data": initial, "groups": groups, "folders": folders });
+    let boot = json!({ "editor": editor, "data": initial, "groups": groups });
 
     let mut sync = String::new();
     let mut devices: Vec<_> = view.devices.iter().collect();
@@ -501,7 +499,7 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
     h.push_str(include_str!("lineup_tv.css"));
     h.push_str("</style></head><body><main class=\"tv-page\">");
     h.push_str(&format!("<h1>{PRODUCT_NAME}</h1>"));
-    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab active\">Channels</a><a href=\"lineup?view=table\" class=\"nav-tab\">Spreadsheet view</a><a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a><a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a><a href=\"sources\" class=\"nav-tab\">Sources</a></nav>");
+    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab active\">Channels</a><a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a><a href=\"lineup?view=table\" class=\"nav-tab\">Spreadsheet view</a><a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a><a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a><a href=\"sources\" class=\"nav-tab\">Sources</a></nav>");
     h.push_str("<div class=\"tv-layout\">");
     // Left: where you are (country and group), and the household settings that rarely change.
     h.push_str("<aside class=\"tv-side\">");

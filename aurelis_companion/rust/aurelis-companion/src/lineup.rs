@@ -1006,10 +1006,9 @@ impl LineupStore {
         }
 
         let now = (self.wall)();
-        // Taken before the maps' locks: the groups' own lock is never held while waiting on them.
-        let household = self.household_groups();
         let channels = self.channels.lock().unwrap();
         let mut lock = self.overrides.lock().unwrap();
+        let household = self.household_groups();
 
         let norm_country = req.country_code.as_deref().and_then(|cc| {
             let t = cc.trim().to_uppercase();
@@ -1123,6 +1122,16 @@ impl LineupStore {
                 }
             } else if existing.hidden == Some(false) {
                 existing.hidden = None;
+            }
+        }
+        if req.sports_extra_group.is_some() || req.country_code.is_some() || req.category.is_some() {
+            let (target, _) = channel_dial(base, Some(&existing));
+            if target.category == "Sports Extra" {
+                if let Some(country) = target.folder.as_deref().and_then(|path| household.sports_folder_country(path)) {
+                    if target.country != country {
+                        return Err(format!("That folder is assigned to {country}. Choose a folder for {}.", target.country));
+                    }
+                }
             }
         }
         existing.updated_at_ms = req.updated_at_ms.unwrap_or(now);
@@ -1460,17 +1469,23 @@ impl LineupStore {
         }
     }
 
-    /// Every tab a television draws (country, group, Sports Extra folder), with its size and
-    /// whether the household has taken over its order. Sorted the way the editor lists them.
+    /// Lineup editor tabs, including empty Sports Extra folders assigned to a country.
     pub fn tabs(&self) -> Vec<TabSummary> {
         let channels = self.channels.lock().unwrap();
         let overrides = self.overrides.lock().unwrap();
+        let groups = self.groups.lock().unwrap().clone();
         let mut tabs: HashMap<DialGroup, TabSummary> = HashMap::new();
         let mut names: HashSet<(DialGroup, String)> = HashSet::new();
         for channel in channels.values() {
             let row = overrides.get(&channel.id);
             let effective = effective_channel(channel, row);
             let group = dial_group(&effective);
+            if group.category == "Sports Extra"
+                && group.folder.as_deref().and_then(|path| groups.sports_folder_country(path))
+                    .is_some_and(|country| country != group.country)
+            {
+                continue;
+            }
             let entry = tabs.entry(group.clone()).or_insert_with(|| TabSummary::new(&group));
             // Twins are one row on the page, so one in the count.
             if names.insert((group.clone(), twin_name_key(&effective.name))) {
@@ -1484,7 +1499,16 @@ impl LineupStore {
             }
         }
         // Built-ins first in their own order, then the household's in the order it set.
-        let groups = self.groups.lock().unwrap().clone();
+        for folder in groups.folders.iter().filter(|folder| folder.category == "SPORT_EXTRA") {
+            if let Some(country) = &folder.country {
+                let group = DialGroup {
+                    country: country.clone(),
+                    category: "Sports Extra".into(),
+                    folder: Some(folder.path.clone()),
+                };
+                tabs.entry(group.clone()).or_insert_with(|| TabSummary::new(&group));
+            }
+        }
         let order = |label: &str| AURELIS_GROUPS.iter().position(|&(_, l)| l == label)
             .or_else(|| groups.categories.iter().position(|c| c.key == label).map(|i| AURELIS_GROUPS.len() + i))
             .unwrap_or(usize::MAX);
@@ -2320,6 +2344,10 @@ pub struct SportsExtraFolderRequest {
     pub new_name: Option<String>,
     #[serde(default)]
     pub delete: bool,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub assign_country: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
