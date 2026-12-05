@@ -501,10 +501,14 @@ pub fn render_lineup_with_flash(
     let mut channels = lineup.get_channels();
     let total_count = channels.len();
     let overrides_count = lineup.overrides_count();
+    let country_val = query.country.as_deref().map(str::trim).filter(|value| !value.is_empty())
+        .map(|value| crate::lineup::dial_country(Some(value))).unwrap_or_default();
+    let groups = lineup.household_groups();
 
     let mut countries = std::collections::BTreeSet::new();
     let mut categories = std::collections::BTreeSet::new();
     let mut sports_folders = std::collections::BTreeSet::new();
+    let mut filter_sports_folders = std::collections::BTreeSet::new();
     let mut group_counts = std::collections::HashMap::<crate::lineup::DialGroup, usize>::new();
     let mut group_positions = std::collections::HashMap::new();
     for ch in &channels {
@@ -517,16 +521,31 @@ pub fn render_lineup_with_flash(
         if let Some(g) = ch.original_genre.as_deref().or(ch.genre.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
             categories.insert(g.to_string());
         }
-        if let Some(folder) = ch.sports_extra_group.as_deref() {
-            sports_folders.insert(folder.to_owned());
-            if let Some((parent, _)) = folder.split_once("::") {
-                sports_folders.insert(parent.to_owned());
+        if crate::lineup::resolve_aurelis_category(ch) == "Sports Extra" {
+            if let Some(folder) = ch.sports_extra_group.as_deref().filter(|folder| !folder.is_empty()) {
+                let matches_country = country_val.is_empty()
+                    || country_val == crate::lineup::dial_country(ch.country_code.as_deref());
+                for path in std::iter::once(folder).chain(folder.split_once("::").map(|(parent, _)| parent)) {
+                    sports_folders.insert(path.to_owned());
+                    if matches_country {
+                        filter_sports_folders.insert(path.to_owned());
+                    }
+                }
             }
         }
         let group = crate::lineup::dial_group(ch);
         let count = group_counts.entry(group).or_default();
         *count += 1;
         group_positions.insert(ch.id.clone(), *count);
+    }
+
+    for folder in &groups.folders {
+        if folder.category == "SPORT_EXTRA" && !crate::lineup::is_adult_group(&folder.path) {
+            sports_folders.insert(folder.path.clone());
+            if country_val.is_empty() || folder.country.as_deref() == Some(country_val.as_str()) {
+                filter_sports_folders.insert(folder.path.clone());
+            }
+        }
     }
 
     if let Some(c) = query.country.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -548,7 +567,11 @@ pub fn render_lineup_with_flash(
     if query.unnumbered_only {
         channels.retain(|ch| ch.channel_number.is_none());
     }
-    lineup.sort_channels(&mut channels, query.sort.as_deref());
+    if query.sort.as_deref().is_none_or(str::is_empty) {
+        lineup.sort_spreadsheet_lineup(&mut channels);
+    } else {
+        lineup.sort_channels(&mut channels, query.sort.as_deref());
+    }
     // The same channel under several ids (another box keyed it differently) is one row; its
     // saves, resets and bulk changes reach every id.
     let mut twin_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -711,9 +734,6 @@ pub fn render_lineup_with_flash(
 
     // Filter bar
     let search_val = query.search.as_deref().unwrap_or("");
-    let country_val = query.country.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .map(|s| crate::lineup::dial_country(Some(s)))
-        .unwrap_or_default();
     let cat_val = query.category.as_deref().unwrap_or("").trim();
 
     h.push_str("<form method=\"get\" action=\"lineup\" class=\"filter-bar\"><input type=\"hidden\" name=\"view\" value=\"table\">");
@@ -721,6 +741,8 @@ pub fn render_lineup_with_flash(
 
     h.push_str("<label>Country: <select name=\"country\">");
     h.push_str("<option value=\"\">All Countries</option>");
+    let no_country_selected = if country_val == "UNKNOWN" { " selected" } else { "" };
+    h.push_str(&format!("<option value=\"UNKNOWN\"{no_country_selected}>No country</option>"));
     for c in &countries {
         let sel = if *c == country_val { " selected" } else { "" };
         h.push_str(&format!("<option value=\"{}\"{sel}>{}</option>", escape(c), escape(c)));
@@ -736,9 +758,11 @@ pub fn render_lineup_with_flash(
         h.push_str(&format!("<option value=\"{value}\"{selected}>{}</option>", escape(label)));
     }
     h.push_str("</optgroup>");
-    if !sports_folders.is_empty() {
+    if !filter_sports_folders.is_empty() {
         h.push_str("<optgroup label=\"Sports Extra folders\">");
-        for folder in &sports_folders {
+        let mut folders: Vec<_> = filter_sports_folders.into_iter().collect();
+        folders.sort_by_key(|folder| groups.sports_folder_rank(&country_val, folder));
+        for folder in &folders {
             let value = format!("SPORT_EXTRA::{folder}");
             let selected = if value == cat_val { " selected" } else { "" };
             h.push_str(&format!("<option value=\"{}\"{selected}>{}</option>", escape(&value), escape(&sports_folder_label(folder))));
@@ -1035,6 +1059,20 @@ document.addEventListener('focusin', event => {
         if (option.value !== current) select.add(new Option(option.value.replaceAll('::', ' / '), option.value));
     }
     select.dataset.populated = 'true';
+});
+</script>"#);
+    }
+
+    if total_count > 0 {
+        h.push_str(r#"<script>
+let unsavedEdits = false;
+document.addEventListener('input', () => { unsavedEdits = true; });
+document.addEventListener('change', () => { unsavedEdits = true; });
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !unsavedEdits) window.location.reload();
+});
+window.addEventListener('pageshow', event => {
+    if (event.persisted && !unsavedEdits) window.location.reload();
 });
 </script>"#);
     }

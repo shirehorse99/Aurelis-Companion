@@ -2,6 +2,11 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.24] - 2026-12-05
+
+- Keep Spreadsheet view in sync with Sports Extra country, folder membership, and saved folder and channel order.
+- Link straight from a Sports Extra folder to its spreadsheet and refresh returning spreadsheet tabs with no pending edits.
+
 ## [0.2.23] - 2026-12-05
 
 - Move categories up and down in the Channels sidebar and save the order per country.

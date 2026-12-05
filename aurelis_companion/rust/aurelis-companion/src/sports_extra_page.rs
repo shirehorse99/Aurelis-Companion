@@ -447,6 +447,8 @@ function selectFolder(index) {
 function folderCard(folder, unassigned, index) {
     const channelsHtml = folder.channels.map((ch, row) => channelItem(ch, folder.name, index, row)).join('');
     const unassignedCount = unassigned.length;
+    const spreadsheet = new URLSearchParams({ view: 'table', category: 'SPORT_EXTRA::' + folder.name });
+    if (folder.country_code) spreadsheet.set('country', folder.country_code);
     const canMove = (offset) => folder.country_code &&
         BOOT_DATA.folders[index + offset]?.country_code === folder.country_code;
     return `
@@ -472,6 +474,7 @@ function folderCard(folder, unassigned, index) {
                 ${channelsHtml}
             </ol>
             <div class="folder-footer">
+                <a class="btn-secondary btn-sm" href="lineup?${escapeHtml(spreadsheet.toString())}">Open in Spreadsheet</a>
                 <button class="btn-secondary btn-sm" type="button" onclick="showUnassigned(${index})">
                     + Add from unassigned (${unassignedCount})
                 </button>

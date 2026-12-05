@@ -1631,6 +1631,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spreadsheet_tracks_sports_extra_order_country_and_membership() {
+        let state = Arc::new(test_state(test_config()));
+        state.lineup.report_channels(serde_json::from_value(serde_json::json!([
+            {"id":"alpha-one","name":"Alpha One","countryCode":"GB","aurelisCategory":"SPORT_EXTRA","sportsExtraGroup":"Alpha"},
+            {"id":"zulu-one","name":"Zulu One","countryCode":"US","aurelisCategory":"SPORT_EXTRA","sportsExtraGroup":"Zulu"},
+            {"id":"zulu-two","name":"Zulu Two","countryCode":"US","aurelisCategory":"SPORT_EXTRA","sportsExtraGroup":"Zulu"},
+            {"id":"canada-only","name":"Canadian Match","countryCode":"CA","aurelisCategory":"SPORT_EXTRA","sportsExtraGroup":"Canada only"}
+        ])).unwrap()).unwrap();
+        state.lineup.save_sports_folder_country("Zulu", "GB", false).unwrap();
+        state.lineup.save_sports_folder_country("Empty Cup", "GB", true).unwrap();
+        state.lineup.save_sports_folder_order("GB", vec!["Zulu".into(), "Alpha".into(), "Empty Cup".into()]).unwrap();
+        let zulu = lineup::TabRef { country:"GB".into(), group:"SPORT_EXTRA".into(), folder:Some("Zulu".into()) };
+        state.lineup.set_tab_order(&zulu, &["zulu-two".into(), "zulu-one".into()]).unwrap();
+
+        let app = router(state.clone());
+        let page = |path| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(get_req(path, None)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+        let html = page("/lineup?view=table&country=GB&category=AURELIS%3A%3ASPORT_EXTRA").await;
+        let row = |name: &str| html.find(&format!("<code>{name}</code>")).unwrap();
+        assert!(row("zulu-two") < row("zulu-one") && row("zulu-one") < row("alpha-one"));
+        assert!(html.contains("SPORT_EXTRA::Empty Cup"));
+        assert!(!html.contains("SPORT_EXTRA::Canada only"));
+        state.lineup.save_override(lineup::SaveOverrideRequest {
+            channel_id:"zulu-one".into(),
+            category:Some("SPORT_EXTRA".into()),
+            sports_extra_group:Some("Alpha".into()),
+            ..Default::default()
+        }).unwrap();
+        let html = page("/lineup?view=table&country=GB&category=SPORT_EXTRA%3A%3AZulu").await;
+        assert!(html.contains("<code>zulu-two</code>"));
+        assert!(!html.contains("<code>zulu-one</code>"));
+        let html = page("/lineup?view=table&country=GB&category=SPORT_EXTRA%3A%3AAlpha").await;
+        assert!(html.contains("<code>zulu-one</code>"));
+    }
+
+    #[tokio::test]
     async fn channel_category_order_persists_by_country() {
         let state = Arc::new(test_state(test_config()));
         state.lineup.report_channels(serde_json::from_value(serde_json::json!([

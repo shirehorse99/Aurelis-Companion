@@ -1186,8 +1186,16 @@ impl LineupStore {
         }
         if req.sports_extra_group.is_some() || req.country_code.is_some() || req.category.is_some() {
             let (target, _) = channel_dial(base, Some(&existing));
-            let (source, _) = projected_channel_dial(base, lock.get(&channel_id), &household);
-            let target_country = if req.country_code.is_some() { &target.country } else { &source.country };
+            let (source, _) = channel_dial(base, lock.get(&channel_id));
+            let (current, _) = projected_channel_dial(base, lock.get(&channel_id), &household);
+            // A move out of a country-assigned folder keeps the current country unless
+            // the user also chose a different country.
+            if req.country_code.is_none() && source.country != current.country
+                && (source.folder != target.folder || source.category != target.category)
+            {
+                existing.country_code = Some(current.country.clone());
+            }
+            let target_country = if req.country_code.is_some() { &target.country } else { &current.country };
             if target.category == "Sports Extra" {
                 if let Some(country) = target.folder.as_deref().and_then(|path| household.sports_folder_country(path)) {
                     if source.folder != target.folder && target_country != "UNKNOWN" && target_country != country {
@@ -1534,6 +1542,23 @@ impl LineupStore {
             }
             _ => {}
         }
+    }
+
+    /// Uses the saved Sports Extra folder sequence without disturbing channel order within each folder.
+    pub fn sort_spreadsheet_lineup(&self, channels: &mut [ChannelSummary]) {
+        let groups = self.household_groups();
+        if groups.sports_folder_order.is_empty() {
+            return;
+        }
+        channels.sort_by_cached_key(|channel| {
+            let group = dial_group(channel);
+            let rank = if group.category == "Sports Extra" {
+                group.folder.as_deref().map(|folder| groups.sports_folder_rank(&group.country, folder))
+            } else {
+                None
+            };
+            (group.country, group.category, rank, group.folder)
+        });
     }
 
     /// Lineup editor tabs, including empty Sports Extra folders assigned to a country.
