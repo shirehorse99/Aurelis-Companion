@@ -348,17 +348,36 @@ function setupEventListeners() {
     console.log('new-folder-btn:', newFolderBtn);
     newFolderBtn?.addEventListener('click', () => {
         console.log('New folder button clicked');
-        document.getElementById('new-folder-modal').style.display = 'flex';
+        const modal = document.getElementById('new-folder-modal');
+        console.log('Modal element:', modal);
+        if (modal) {
+            modal.style.display = 'flex';
+            console.log('Modal displayed');
+            // Re-attach create button listener when modal opens
+            const createBtn = document.getElementById('create-folder-btn');
+            console.log('create-folder-btn after modal open:', createBtn);
+            if (createBtn && !createBtn.dataset.listenerAttached) {
+                createBtn.addEventListener('click', (e) => {
+                    console.log('Create folder button clicked!');
+                    createFolder();
+                });
+                createBtn.dataset.listenerAttached = 'true';
+            }
+        }
     });
     document.querySelectorAll('.modal .btn-secondary').forEach(btn => {
         btn.addEventListener('click', (e) => e.target.closest('.modal').style.display = 'none');
     });
+    // Also attach directly in case modal is already open
     const createBtn = document.getElementById('create-folder-btn');
-    console.log('create-folder-btn:', createBtn);
-    createBtn?.addEventListener('click', (e) => {
-        console.log('Create folder button clicked!');
-        createFolder();
-    });
+    console.log('create-folder-btn on load:', createBtn);
+    if (createBtn && !createBtn.dataset.listenerAttached) {
+        createBtn.addEventListener('click', (e) => {
+            console.log('Create folder button clicked!');
+            createFolder();
+        });
+        createBtn.dataset.listenerAttached = 'true';
+    }
     document.querySelectorAll('.modal').forEach(modal => {
         modal.addEventListener('click', (e) => { if (e.target === modal) modal.style.display = 'none'; });
     });
