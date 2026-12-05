@@ -384,6 +384,37 @@ fn windowed_pages(current: usize, total: usize) -> Vec<Option<usize>> {
     pages
 }
 
+fn render_country_dropdown(
+    out: &mut String,
+    attributes: &str,
+    countries: &std::collections::BTreeSet<String>,
+    selected: &str,
+    empty_label: &str,
+) {
+    out.push_str(&format!("<select aria-label=\"Country\" {attributes}><option value=\"\">{empty_label}</option>"));
+    if !selected.is_empty() && !countries.contains(selected) {
+        let selected = escape(selected);
+        out.push_str(&format!("<option value=\"{selected}\" selected>{selected}</option>"));
+    }
+    for country in countries {
+        let selected = if country == selected { " selected" } else { "" };
+        let country = escape(country);
+        out.push_str(&format!("<option value=\"{country}\"{selected}>{country}</option>"));
+    }
+    out.push_str("</select>");
+}
+
+fn render_sports_folder_dropdown(out: &mut String, index: usize, selected: &str, automatic_label: &str) {
+    out.push_str(&format!(
+        "<select aria-label=\"Sports Extra folder\" form=\"rows_form\" class=\"sports-folder-input\" name=\"sports_extra_group__{index}\"><option value=\"\">{}</option>",
+        escape(automatic_label),
+    ));
+    if !selected.is_empty() {
+        out.push_str(&format!("<option value=\"{}\" selected>{}</option>", escape(selected), escape(&sports_folder_label(selected))));
+    }
+    out.push_str("</select>");
+}
+
 fn render_group_dropdown(
     out: &mut String,
     form: &str,
@@ -610,11 +641,6 @@ pub fn render_lineup_with_flash(
     }
 
     if operator {
-        h.push_str("<datalist id=\"country-list\">");
-        for c in &countries {
-            h.push_str(&format!("<option value=\"{}\">", escape(c)));
-        }
-        h.push_str("</datalist>");
         h.push_str("<datalist id=\"sports-folder-list\">");
         for folder in &sports_folders {
             h.push_str(&format!("<option value=\"{}\">", escape(folder)));
@@ -625,7 +651,9 @@ pub fn render_lineup_with_flash(
         h.push_str(&format!("<input type=\"hidden\" name=\"redirect_to\" value=\"{}\">", escape(&current_redirect)));
         h.push_str("<fieldset><legend>Group Numbering Plan</legend>");
         let country = query.country.as_deref().unwrap_or_default();
-        h.push_str(&format!("<label>Country <input type=\"text\" name=\"country_code\" list=\"country-list\" value=\"{}\" placeholder=\"All countries\"></label>", escape(country)));
+        h.push_str("<label>Country ");
+        render_country_dropdown(&mut h, "name=\"country_code\"", &countries, country, "All countries");
+        h.push_str("</label>");
         let filter = query.category.as_deref().unwrap_or_default();
         let dial_folder = filter.strip_prefix("SPORT_EXTRA::").filter(|folder| sports_folders.contains(*folder));
         let dial_group = if dial_folder.is_some() {
@@ -653,7 +681,9 @@ pub fn render_lineup_with_flash(
         h.push_str("<fieldset><legend>Manual Placement Override</legend>");
         h.push_str("<label>Channel ID: <input type=\"text\" name=\"channel_id\" required placeholder=\"channel id\"></label> ");
         h.push_str("<label>Name: <input type=\"text\" name=\"display_name\" placeholder=\"Display Name\"></label> ");
-        h.push_str("<label>Country: <input type=\"text\" name=\"country_code\" list=\"country-list\" placeholder=\"GB\" size=\"5\"></label> ");
+        h.push_str("<label>Country ");
+        render_country_dropdown(&mut h, "name=\"country_code\"", &countries, "", "Automatic");
+        h.push_str("</label> ");
         h.push_str("<label>Aurelis group ");
         render_group_dropdown(&mut h, "", "", None, None, "Automatic", &sports_folders, true);
         h.push_str("</label>");
@@ -795,7 +825,9 @@ pub fn render_lineup_with_flash(
             h.push_str("<option value=\"clear_number\">Clear dial numbers</option>");
             h.push_str("<option value=\"reset\">Reset overrides</option>");
             h.push_str("</select></label>");
-            h.push_str("<label>Country <input type=\"text\" name=\"country_code\" list=\"country-list\" placeholder=\"e.g. GB\" size=\"5\"></label>");
+            h.push_str("<label>Country ");
+            render_country_dropdown(&mut h, "name=\"country_code\"", &countries, "", "Automatic");
+            h.push_str("</label>");
             h.push_str("<label>Group ");
             render_group_dropdown(&mut h, "", "", None, None, "Automatic", &sports_folders, true);
             h.push_str("</label>");
@@ -914,15 +946,18 @@ pub fn render_lineup_with_flash(
                     escape(logo_override),
                 ));
                 if !show_folder_inline && !sports_folders.is_empty() {
-                    h.push_str(&format!(
-                        "<input aria-label=\"Sports Extra folder\" form=\"rows_form\" class=\"sports-folder-input\" type=\"text\" name=\"sports_extra_group__{idx}\" list=\"sports-folder-list\" value=\"\" placeholder=\"Move to Sports Extra folder\"><small>Optional: moves this channel into a Sports Extra folder.</small>"
-                    ));
+                    render_sports_folder_dropdown(&mut h, idx, "", "Keep current folder");
                 }
                 h.push_str("</details></td>");
-                h.push_str(&format!(
-                    "<td data-label=\"Country\"><input aria-label=\"Country\" form=\"rows_form\" class=\"input-country\" type=\"text\" name=\"country_code__{idx}\" list=\"country-list\" value=\"{}\" size=\"4\"></td>",
-                    escape(ch.country_code.as_deref().unwrap_or_default())
-                ));
+                h.push_str("<td data-label=\"Country\">");
+                render_country_dropdown(
+                    &mut h,
+                    &format!("form=\"rows_form\" class=\"input-country\" name=\"country_code__{idx}\""),
+                    &countries,
+                    ch.country_code.as_deref().unwrap_or_default(),
+                    "Automatic",
+                );
+                h.push_str("</td>");
                 let automatic = match ch.sports_extra_group.as_deref() {
                     Some(folder) if automatic_group == "Sports Extra" && channel_override.as_ref().is_none_or(|row| row.sports_extra_group.is_none()) =>
                         format!("Automatic · {automatic_group} / {}", sports_folder_label(folder)),
@@ -945,10 +980,7 @@ pub fn render_lineup_with_flash(
                             escape(folder_override)
                         ));
                     }
-                    h.push_str(&format!(
-                        "<input aria-label=\"Sports Extra folder\" form=\"rows_form\" class=\"sports-folder-input\" type=\"text\" name=\"sports_extra_group__{idx}\" list=\"sports-folder-list\" value=\"{}\" placeholder=\"{}\">",
-                        escape(folder_override), escape(placeholder)
-                    ));
+                    render_sports_folder_dropdown(&mut h, idx, folder_override, placeholder);
                 }
                 if let Some(provider) = ch.original_genre.as_deref().or(ch.genre.as_deref()).filter(|s| !s.is_empty()) {
                     h.push_str(&format!("<div class=\"channel-id-pill\">Provider: {}</div>", escape(provider)));
@@ -992,6 +1024,20 @@ pub fn render_lineup_with_flash(
         render_pager(&mut h);
     }
     h.push_str("</section>");
+
+    if operator && !sports_folders.is_empty() {
+        h.push_str(r#"<script>
+document.addEventListener('focusin', event => {
+    const select = event.target;
+    if (!select.matches('select.sports-folder-input') || select.dataset.populated) return;
+    const current = select.value;
+    for (const option of document.getElementById('sports-folder-list').options) {
+        if (option.value !== current) select.add(new Option(option.value.replaceAll('::', ' / '), option.value));
+    }
+    select.dataset.populated = 'true';
+});
+</script>"#);
+    }
 
     h.push_str("</main></body></html>");
     h

@@ -1602,6 +1602,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sports_extra_folder_country_applies_to_channels_without_a_country() {
+        let state = test_state(test_config());
+        state.lineup.report_channels(serde_json::from_value(serde_json::json!([{
+            "id": "sports-without-country", "name": "Events 01",
+            "aurelisCategory": "SPORT_EXTRA", "sportsExtraGroup": "Events"
+        }])).unwrap()).unwrap();
+
+        state.lineup.save_sports_folder_country("Events", "UK", false).unwrap();
+        let tab = lineup::TabRef { country: "GB".into(), group: "SPORT_EXTRA".into(), folder: Some("Events".into()) };
+        assert_eq!(state.lineup.tab_channels(&tab).unwrap().channels[0].country_code.as_deref(), Some("GB"));
+        assert_eq!(state.lineup.served_lineup().overrides[0].country_code.as_deref(), Some("GB"));
+        assert!(state.lineup.get_override("sports-without-country").is_none());
+
+        state.lineup.save_sports_folder_country("Events", "", false).unwrap();
+        assert!(state.lineup.served_lineup().overrides.is_empty());
+    }
+
+    #[tokio::test]
     async fn sports_extra_channel_edit_moves_between_folders() {
         let state = Arc::new(test_state(test_config()));
         state.lineup.report_channels(serde_json::from_value(serde_json::json!([{

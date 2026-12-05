@@ -527,6 +527,7 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
     // Inside <script>, a "</" in data would end the element early.
     h.push_str(&script_json(&boot));
     h.push_str(";</script><script>");
+    h.push_str(include_str!("country_select.js"));
     h.push_str(include_str!("lineup_tv.js"));
     h.push_str("</script></body></html>");
     h

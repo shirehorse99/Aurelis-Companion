@@ -589,6 +589,18 @@ fn effective_channel(ch: &ChannelSummary, row: Option<&ChannelOverride>) -> Chan
     effective
 }
 
+/// A country assigned to a Sports Extra folder supplies a country only for unclassified channels.
+fn apply_sports_folder_country(channel: &mut ChannelSummary, household: &crate::household_groups::HouseholdGroups) -> bool {
+    if dial_country(channel.country_code.as_deref()) != "UNKNOWN" || resolve_aurelis_category(channel) != "Sports Extra" {
+        return false;
+    }
+    let Some(country) = channel.sports_extra_group.as_deref().and_then(|path| household.sports_folder_country(path)) else {
+        return false;
+    };
+    channel.country_code = Some(country.to_owned());
+    true
+}
+
 fn channel_dial(channel: Option<&ChannelSummary>, row: Option<&ChannelOverride>) -> (DialGroup, Option<i32>) {
     if let Some(channel) = channel {
         let effective = effective_channel(channel, row);
@@ -769,7 +781,12 @@ fn compute_served(
     let mut managed: HashSet<DialGroup> = HashSet::new();
     for channel in channels.values() {
         let row = overrides.get(&channel.id);
-        let effective = effective_channel(channel, row);
+        let mut effective = effective_channel(channel, row);
+        if apply_sports_folder_country(&mut effective, household) {
+            rows.entry(channel.id.clone())
+                .or_insert_with(|| ChannelOverride::new(channel.id.clone(), 0))
+                .country_code = effective.country_code.clone();
+        }
         let group = dial_group(&effective);
         if row.is_some_and(|row| row.channel_number.is_some() || row.position.is_some()) {
             managed.insert(group.clone());
@@ -1128,7 +1145,7 @@ impl LineupStore {
             let (target, _) = channel_dial(base, Some(&existing));
             if target.category == "Sports Extra" {
                 if let Some(country) = target.folder.as_deref().and_then(|path| household.sports_folder_country(path)) {
-                    if target.country != country {
+                    if target.country != "UNKNOWN" && target.country != country {
                         return Err(format!("That folder is assigned to {country}. Choose a folder for {}.", target.country));
                     }
                 }
@@ -1314,9 +1331,12 @@ impl LineupStore {
         let channels_lock = self.channels.lock().unwrap();
         let overrides_lock = self.overrides.lock().unwrap();
 
+        let household = self.household_groups();
         let mut out = Vec::with_capacity(channels_lock.len());
         for ch in channels_lock.values() {
-            out.push(effective_channel(ch, overrides_lock.get(&ch.id)));
+            let mut channel = effective_channel(ch, overrides_lock.get(&ch.id));
+            apply_sports_folder_country(&mut channel, &household);
+            out.push(channel);
         }
         out.sort_by_cached_key(|channel| (
             dial_group(channel), channel.channel_number.is_none(),
@@ -1478,7 +1498,8 @@ impl LineupStore {
         let mut names: HashSet<(DialGroup, String)> = HashSet::new();
         for channel in channels.values() {
             let row = overrides.get(&channel.id);
-            let effective = effective_channel(channel, row);
+            let mut effective = effective_channel(channel, row);
+            apply_sports_folder_country(&mut effective, &groups);
             let group = dial_group(&effective);
             if group.category == "Sports Extra"
                 && group.folder.as_deref().and_then(|path| groups.sports_folder_country(path))
@@ -1537,10 +1558,12 @@ impl LineupStore {
         let group = tab.dial_group()?;
         let channels = self.channels.lock().unwrap();
         let overrides = self.overrides.lock().unwrap();
+        let household = self.household_groups();
         let mut managed = false;
         let mut members: Vec<ChannelSummary> = channels.values().filter_map(|channel| {
             let row = overrides.get(&channel.id);
-            let effective = effective_channel(channel, row);
+            let mut effective = effective_channel(channel, row);
+            apply_sports_folder_country(&mut effective, &household);
             (dial_group(&effective) == group).then(|| {
                 managed |= row.is_some_and(|row| row.channel_number.is_some() || row.position.is_some());
                 effective

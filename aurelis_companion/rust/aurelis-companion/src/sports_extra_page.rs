@@ -111,8 +111,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
 <form id="folder-editor-form">
 <h3 id="folder-editor-title">New Sports Extra Folder</h3>
 <label>Folder name <input id="new-folder-name" required maxlength="40"></label>
-<label>Country code <input id="new-folder-country" maxlength="2" pattern="[A-Za-z]{2}" placeholder="Any country" list="sports-countries"></label>
-<datalist id="sports-countries"><option value="GB"><option value="IE"><option value="US"><option value="CA"><option value="AU"><option value="NZ"><option value="DE"><option value="FR"><option value="ES"><option value="IT"></datalist>
+<label>Country <select id="new-folder-country"></select></label>
 <p id="folder-editor-error" role="alert" hidden></p>
 <div class="modal-buttons"><button type="submit" class="btn-primary" id="create-folder-btn">Create</button><button type="button" class="btn-secondary" onclick="closeModal('new-folder-modal')">Cancel</button></div>
 </form></dialog>"#);
@@ -122,6 +121,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
 <h3 id="channel-editor-title">Edit channel</h3>
 <label>Channel name <input name="display_name" required></label>
 <label>Dial number <input name="number" type="number" min="1" step="1" placeholder="Automatic"></label>
+<label>Country <select name="country"></select></label>
 <label>Folder <select name="folder"></select></label>
 <p id="channel-editor-error" role="alert" hidden></p>
 <div class="modal-buttons"><button type="button" class="btn-secondary" id="cancel-channel-edit">Cancel</button><button type="submit" class="btn-primary">Save changes</button></div>
@@ -133,6 +133,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
     h.push_str("<script>const BOOT=");
     h.push_str(&script_json(&data));
     h.push_str(";</script><script>");
+    h.push_str(include_str!("country_select.js"));
     h.push_str(SPORTS_EXTRA_JS);
     h.push_str("</script></body></html>");
 
@@ -293,13 +294,14 @@ const SPORTS_EXTRA_CSS: &str = r#"
 }
 
 .modal-content {
-    background: var(--card);
+    background: Canvas;
+    color: CanvasText;
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 24px;
+    padding: clamp(.9rem, 4vw, 1.5rem);
     max-width: 400px;
     width: 90%;
-    max-height: 80vh;
+    max-height: min(85dvh, calc(100% - 2rem));
     overflow-y: auto;
 }
 
@@ -313,11 +315,17 @@ const SPORTS_EXTRA_CSS: &str = r#"
     width: 100%;
     padding: 8px 12px;
     margin-bottom: 12px;
-    border: 1px solid var(--border);
+    border: 1px solid color-mix(in srgb, FieldText 55%, Field);
     border-radius: 4px;
-    background: var(--background);
-    color: var(--foreground);
-    font-size: 1rem;
+    background: Field;
+    color: FieldText;
+    font: inherit;
+    min-height: 2.5rem;
+}
+
+.modal-content :is(input, select):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
 }
 
 .modal-buttons {
@@ -352,6 +360,7 @@ const SPORTS_EXTRA_CSS: &str = r#"
 }
 
 .unassigned-channel input[type="checkbox"] {
+    min-height: 0;
     margin: 0;
     flex: none;
     width: 18px;
@@ -375,8 +384,10 @@ function setupEventListeners() {
     document.getElementById('new-folder-btn').addEventListener('click', () => editFolderCountry());
     document.getElementById('folder-editor-form').addEventListener('submit', saveFolder);
     const channelEditor = document.getElementById('channel-editor');
+    const channelForm = document.getElementById('channel-editor-form');
+    channelForm.elements.country.addEventListener('change', updateChannelFolderOptions);
     document.getElementById('cancel-channel-edit').addEventListener('click', () => channelEditor.close());
-    document.getElementById('channel-editor-form').addEventListener('submit', saveChannelEdit);
+    channelForm.addEventListener('submit', saveChannelEdit);
     document.getElementById('unassigned-search').addEventListener('input', drawUnassigned);
     document.getElementById('unassigned-form').addEventListener('submit', addUnassigned);
 }
@@ -402,7 +413,7 @@ function folderCard(folder, unassigned, index) {
                 <div>
                     <div class="folder-title">${escapeHtml(folder.name)}</div>
                     <div class="folder-meta">
-                        <span>${escapeHtml(folder.country_code || 'Any country')}</span>
+                        <span>${escapeHtml(folder.country_code === 'UNKNOWN' ? 'Country unassigned' : folder.country_code || 'Any country')}</span>
                         <span>${folder.channels.length} channels</span>
                         <span>Next: ${folder.next_number}</span>
                     </div>
@@ -443,7 +454,7 @@ function channelItem(ch, folderName, folderIndex, row) {
 function renderFolderList(folders) {
     const list = document.getElementById('folder-list');
     if (!list) return;
-    list.innerHTML = folders.map(f => `<li data-folder="${escapeHtml(f.name)}" data-country="${escapeHtml(f.country_code)}">${escapeHtml(f.name)} (${escapeHtml(f.country_code || 'Any country')})</li>`).join('');
+    list.innerHTML = folders.map(f => `<li data-folder="${escapeHtml(f.name)}" data-country="${escapeHtml(f.country_code)}">${escapeHtml(f.name)} (${escapeHtml(f.country_code === 'UNKNOWN' ? 'Country unassigned' : f.country_code || 'Any country')})</li>`).join('');
 }
 
 function setupDragAndDrop(card, folder) {
@@ -591,7 +602,7 @@ function editFolderCountry(index) {
     const country = document.getElementById('new-folder-country');
     name.value = folder?.name ?? '';
     name.readOnly = Boolean(folder);
-    country.value = folder?.assigned_country ?? (folder?.country_code === 'UNKNOWN' ? '' : folder?.country_code ?? '');
+    populateCountrySelect(country, 'Any country', folder?.assigned_country ?? folder?.country_code ?? '');
     document.getElementById('folder-editor-title').textContent = folder ? 'Assign folder country' : 'New Sports Extra Folder';
     document.getElementById('create-folder-btn').textContent = folder ? 'Save country' : 'Create';
     document.getElementById('folder-editor-error').hidden = true;
@@ -679,18 +690,25 @@ function editChannel(folderIndex, row) {
     const fields = form.elements;
     fields.display_name.value = channel.name;
     fields.number.value = channel.channel_number ?? '';
-    const destinations = [...new Set(BOOT_DATA.folders
-        .filter(candidate => !candidate.assigned_country || candidate.assigned_country === folder.country_code)
-        .map(candidate => candidate.name))];
-    destinations.sort((a, b) => a.localeCompare(b));
-    fields.folder.replaceChildren(
-        new Option('No folder', ''),
-        ...destinations.map(name => new Option(name.replaceAll('::', ' / '), name)),
-    );
-    fields.folder.value = folder.name;
+    populateCountrySelect(fields.country, 'Automatic', folder.country_code);
+    updateChannelFolderOptions(folder.name);
     document.getElementById('channel-editor-error').hidden = true;
     dialog.showModal();
     fields.display_name.focus();
+}
+
+function updateChannelFolderOptions(initialFolder) {
+    const { country, folder } = document.getElementById('channel-editor-form').elements;
+    const selected = typeof initialFolder === 'string' ? initialFolder : folder.value;
+    const destinations = [...new Set(BOOT_DATA.folders
+        .filter(candidate => !candidate.assigned_country || candidate.assigned_country === country.value)
+        .map(candidate => candidate.name))];
+    destinations.sort((a, b) => a.localeCompare(b));
+    folder.replaceChildren(
+        new Option('No folder', ''),
+        ...destinations.map(name => new Option(name.replaceAll('::', ' / '), name)),
+    );
+    folder.value = destinations.includes(selected) ? selected : '';
 }
 
 async function saveChannelEdit(event) {
@@ -700,10 +718,11 @@ async function saveChannelEdit(event) {
     const error = document.getElementById('channel-editor-error');
     if (button.disabled || !editingChannel) return;
     const { folder, channel } = editingChannel;
-    const { display_name, number, folder: destination } = form.elements;
+    const { display_name, number, country, folder: destination } = form.elements;
     const changes = {};
     if (display_name.value.trim() !== channel.name) changes.displayName = display_name.value.trim();
     if (number.value !== String(channel.channel_number ?? '')) changes.number = number.value;
+    if (country.value !== (folder.country_code === 'UNKNOWN' ? '' : folder.country_code)) changes.countryCode = country.value;
     if (destination.value !== folder.name) changes.moveToGroup = 'SPORT_EXTRA::' + destination.value;
     if (!Object.keys(changes).length) {
         document.getElementById('channel-editor').close();

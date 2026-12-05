@@ -153,7 +153,7 @@ impl LineupStore {
                     continue;
                 }
                 has_channels = true;
-                if country.as_ref().is_some_and(|country| country != &group.country) {
+                if group.country != "UNKNOWN" && country.as_ref().is_some_and(|country| country != &group.country) {
                     return Err(format!("This folder contains channels from {}. Move them out before assigning a different country.", group.country));
                 }
             }

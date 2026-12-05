@@ -403,8 +403,9 @@
     onEnterOrBlur(nameIn, (v) => send({ displayName: v }));
     const numIn = el("input", { type: "number", min: "1", value: c.number != null ? c.number : "", "aria-label": "Dial number", class: "num" });
     onEnterOrBlur(numIn, (v) => send({ number: v }));
-    const countryIn = el("input", { type: "text", value: c.country || "", maxlength: "2", "aria-label": "Country", class: "cc" });
-    onEnterOrBlur(countryIn, (v) => send({ countryCode: v.toUpperCase() }));
+    const countryIn = el("select", { "aria-label": "Country" });
+    populateCountrySelect(countryIn, "Automatic", c.country || "");
+    countryIn.addEventListener("change", () => send({ countryCode: countryIn.value }));
     const logoIn = el("input", { type: "url", value: "", placeholder: "https://… (blank: provider logo)", "aria-label": "Logo URL" });
     onEnterOrBlur(logoIn, (v) => send({ logoUrl: v }));
     const groupSel = el("select", { "aria-label": "Move to group" },
