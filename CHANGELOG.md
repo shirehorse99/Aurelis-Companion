@@ -2,6 +2,10 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.16] - 2026-12-05
+
+- Remove the duplicate Sports Extra link from Channels navigation.
+
 ## [0.2.15] - 2026-12-05
 
 - Assign Sports Extra folders to countries and browse their names from Channels.
