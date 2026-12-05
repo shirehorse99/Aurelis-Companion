@@ -13,7 +13,7 @@
 //! This module is the list alone. Moving channels when a folder is renamed or a category
 //! deleted is [`crate::lineup::LineupStore`]'s job, because it owns the overrides.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,8 @@ pub struct HouseholdGroups {
     pub sports_folder_order: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub category_order: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pin_protected_categories: BTreeSet<String>,
     /// The next key's number. Never reused, so a deleted category's key cannot come back
     /// meaning something else on a television that missed the deletion.
     #[serde(default = "first_key")]
@@ -165,6 +167,7 @@ impl HouseholdGroups {
         let index = self.categories.iter().position(|c| c.key == key)
             .ok_or_else(|| "That category no longer exists.".to_owned())?;
         self.folders.retain(|f| f.category != key);
+        self.pin_protected_categories.remove(key);
         self.category_order.retain(|_, categories| {
             categories.retain(|category| category != key);
             !categories.is_empty()

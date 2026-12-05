@@ -2,6 +2,10 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.25] - 2026-12-05
+
+- Add a TV parental PIN option for custom categories and Adult. A compatible Aurelis TV build enforces these settings using its existing parental PIN.
+
 ## [0.2.24] - 2026-12-05
 
 - Keep Spreadsheet view in sync with Sports Extra country, folder membership, and saved folder and channel order.

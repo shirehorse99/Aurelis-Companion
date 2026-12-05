@@ -863,7 +863,7 @@ fn compute_served(
         let digest = hasher.finalize();
         etag = format!("v1-{}", digest[..8].iter().map(|b| format!("{b:02x}")).collect::<String>());
     }
-    if !household.categories.is_empty() || !household.folders.is_empty() || !household.sports_folder_order.is_empty() || !household.category_order.is_empty() {
+    if !household.categories.is_empty() || !household.folders.is_empty() || !household.sports_folder_order.is_empty() || !household.category_order.is_empty() || !household.pin_protected_categories.is_empty() {
         // A category made, renamed or deleted is a new lineup to the televisions.
         let mut hasher = Sha256::new();
         hasher.update(etag.as_bytes());
@@ -2238,6 +2238,7 @@ pub async fn handle_get_overrides(
             "countryOrder": served.country_order,
             "categories": served.groups.categories,
             "folders": served.groups.folders,
+            "pinProtectedCategories": served.groups.pin_protected_categories,
             "updatedAtMs": updated_at_ms,
             "etag": etag,
         }),

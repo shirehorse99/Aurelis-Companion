@@ -1631,6 +1631,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tv_pin_settings_persist_and_only_allow_adult_and_custom_categories() {
+        let state = Arc::new(test_state(test_config()));
+        let app = router(state.clone());
+        let request = |data: &'static str| {
+            Request::post("/ui/groups")
+                .extension(ConnectInfo("172.30.32.2:50000".parse::<SocketAddr>().unwrap()))
+                .header("x-ingress-path", "/api/hassio_ingress/test")
+                .header("content-type", "application/json")
+                .body(Body::from(data)).unwrap()
+        };
+        let add = request(r#"{"country":"GB","group":"NEWS","action":"addCategory","name":"Private","pinProtected":true}"#);
+        assert_eq!(app.clone().oneshot(add).await.unwrap().status(), StatusCode::OK);
+        let adult = request(r#"{"country":"GB","group":"ADULT","action":"setCategoryPinProtection","category":"ADULT","pinProtected":true}"#);
+        assert_eq!(app.clone().oneshot(adult).await.unwrap().status(), StatusCode::OK);
+        let other = request(r#"{"country":"GB","group":"NEWS","action":"setCategoryPinProtection","category":"NEWS","pinProtected":true}"#);
+        assert_eq!(app.oneshot(other).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        let served = state.lineup.served_lineup();
+        assert_eq!(served.groups.pin_protected_categories.iter().map(String::as_str).collect::<Vec<_>>(), ["ADULT", "HC_1"]);
+        assert_eq!(crate::household_groups::HouseholdGroups::load(&state.config.data_dir).pin_protected_categories,
+            served.groups.pin_protected_categories);
+        state.lineup.set_category_pin_protection("ADULT", false).unwrap();
+        assert_ne!(state.lineup.served_lineup().etag, served.etag);
+        state.lineup.delete_household_category("HC_1").unwrap();
+        assert!(state.lineup.household_groups().pin_protected_categories.is_empty());
+    }
+
+    #[tokio::test]
     async fn spreadsheet_tracks_sports_extra_order_country_and_membership() {
         let state = Arc::new(test_state(test_config()));
         state.lineup.report_channels(serde_json::from_value(serde_json::json!([

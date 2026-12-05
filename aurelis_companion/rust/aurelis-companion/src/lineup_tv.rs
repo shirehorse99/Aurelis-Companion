@@ -119,6 +119,8 @@ pub struct GroupsRequest {
     index: Option<usize>,
     #[serde(default)]
     order: Vec<String>,
+    #[serde(default)]
+    pin_protected: Option<bool>,
 }
 
 /// The household's own categories and folders: add, rename, move, delete. Built-in categories
@@ -140,10 +142,18 @@ pub async fn post_groups(
     let path = req.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
     let mut tab = req.tab.clone();
     let result: Result<String, String> = match req.action.as_str() {
-        "addCategory" => store.add_household_category(name).map(|c| {
+        "addCategory" => match req.pin_protected {
+            Some(true) => store.add_household_category_with_pin(name, true),
+            _ => store.add_household_category(name),
+        }.map(|c| {
             tab = TabRef { country: tab.country.clone(), group: c.key.clone(), folder: None };
             format!("Added {}. Move channels into it from a channel's ⋯ menu; every television shows it once it has a channel.", c.name)
         }),
+        "setCategoryPinProtection" => match req.pin_protected {
+            Some(protected) => store.set_category_pin_protection(category, protected)
+                .map(|()| "TV PIN setting saved.".to_owned()),
+            None => Err("Choose whether to require the TV PIN.".into()),
+        },
         "renameCategory" => store.rename_household_category(category, name).map(|c| format!("Renamed to {}.", c.name)),
         "saveCategoryOrder" => store.save_category_order(&tab.country, req.order).map(|()| "Category order saved.".to_owned()),
         "moveCategory" => store.move_household_category(category, req.index.unwrap_or(0)).map(|()| "Category order saved.".to_owned()),

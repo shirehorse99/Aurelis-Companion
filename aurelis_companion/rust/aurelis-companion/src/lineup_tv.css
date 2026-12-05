@@ -114,3 +114,8 @@ body.saving .tv-list { opacity: .7; pointer-events: none; }
 
 .category-order-mobile { grid-template-columns: auto auto; justify-content: end; gap: .4rem; }
 .category-order-mobile:empty { display: none; }
+
+.category-settings { background: Canvas; color: CanvasText; border: 1px solid var(--border); border-radius: .75rem; padding: 1.2rem; }
+.category-settings form { display: grid; gap: .75rem; }
+.category-settings h2 { margin: 0; }
+.category-settings-actions { display: flex; justify-content: end; gap: .5rem; }

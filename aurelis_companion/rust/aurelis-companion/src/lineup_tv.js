@@ -122,6 +122,35 @@
     return v === null ? null : v.trim();
   }
 
+  function openCategorySettings(category) {
+    const isNew = !category;
+    const protectedOnTv = (household().pin_protected_categories || []).includes(category);
+    const title = el("h2", { text: isNew ? "New category" : categoryLabel(category) + " TV PIN" });
+    const name = isNew ? el("input", { type: "text", required: true, maxlength: 40 }) : null;
+    const pin = el("input", { type: "checkbox", checked: protectedOnTv });
+    const dialog = el("dialog", { class: "category-settings", "aria-label": title.textContent });
+    const form = el("form", { onsubmit: (event) => {
+      event.preventDefault();
+      if (isNew && !name.value.trim()) { name.focus(); return; }
+      dialog.close();
+      if (isNew) groupsCall("addCategory", { name: name.value.trim(), pinProtected: pin.checked });
+      else groupsCall("setCategoryPinProtection", { category, pinProtected: pin.checked });
+    }},
+      title,
+      name ? el("label", { class: "side-field" }, "Name", name) : null,
+      el("label", {}, pin, " Require the parental PIN on TVs"),
+      el("small", { text: "Requires a TV version that supports category PIN locks." }),
+      el("div", { class: "category-settings-actions" },
+        el("button", { type: "button", class: "quiet", onclick: () => dialog.close() }, "Cancel"),
+        el("button", { type: "submit", class: "btn-save" }, isNew ? "Create" : "Save")),
+    );
+    dialog.append(form);
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+    (name || pin).focus();
+  }
+
   // Remember which folders are folded. Always show the open tab and its parents.
   const FOLD_KEY = "aurelis-lineup-fold:";
   const foldSaved = (id) => { try { return localStorage.getItem(FOLD_KEY + id); } catch (e) { return null; } };
@@ -199,6 +228,10 @@
       const count = (t) => (t ? t.count - t.hidden : 0);
       const total = tabs.reduce((n, t) => n + count(t), 0);
       const tools = [];
+      if (editor && (mine || key === "ADULT")) {
+        const locked = (household().pin_protected_categories || []).includes(key);
+        tools.push(tool(locked ? "🔒" : "🔑", "TV PIN settings for " + label, () => openCategorySettings(key)));
+      }
       if (editor && key !== "SPORT_EXTRA") {
         if (mine) {
           tools.push(tool("✎", "Rename " + label, () => {
@@ -281,8 +314,7 @@
     }
     if (editor) {
       items.push(el("button", { type: "button", class: "group-add", onclick: () => {
-        const name = askName("Name of the new category (a guide tab on every television):");
-        if (name) groupsCall("addCategory", { name });
+        openCategorySettings(null);
       } }, "+ New category"));
     }
     $("groups").replaceChildren(...items);

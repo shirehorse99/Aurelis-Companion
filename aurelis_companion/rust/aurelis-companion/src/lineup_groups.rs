@@ -77,7 +77,31 @@ impl LineupStore {
     }
 
     pub fn add_household_category(&self, name: &str) -> Result<HouseholdCategory, String> {
-        self.edit_groups(|g| g.add_category(name))
+        self.add_household_category_with_pin(name, false)
+    }
+
+    pub fn add_household_category_with_pin(&self, name: &str, protected: bool) -> Result<HouseholdCategory, String> {
+        self.edit_groups(|groups| {
+            let category = groups.add_category(name)?;
+            if protected {
+                groups.pin_protected_categories.insert(category.key.clone());
+            }
+            Ok(category)
+        })
+    }
+
+    pub fn set_category_pin_protection(&self, key: &str, protected: bool) -> Result<(), String> {
+        self.edit_groups(|groups| {
+            if key != "ADULT" && groups.category(key).is_none() {
+                return Err("Choose Adult or a custom category.".into());
+            }
+            if protected {
+                groups.pin_protected_categories.insert(key.to_owned());
+            } else {
+                groups.pin_protected_categories.remove(key);
+            }
+            Ok(())
+        })
     }
 
     pub fn rename_household_category(&self, key: &str, name: &str) -> Result<HouseholdCategory, String> {
