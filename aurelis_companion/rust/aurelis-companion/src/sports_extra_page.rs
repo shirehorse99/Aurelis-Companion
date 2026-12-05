@@ -57,6 +57,17 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
         }
     }
 
+    for name in store.household_groups().folders_of("SPORT_EXTRA") {
+        if !folders.keys().any(|(existing, _)| existing == &name) {
+            folders.insert((name.clone(), "GB".into()), FolderData {
+                name,
+                country_code: "GB".into(),
+                channels: Vec::new(),
+                next_number: 1101,
+            });
+        }
+    }
+
     for folder in folders.values_mut() {
         folder.channels.sort_by_key(|c| c.channel_number.unwrap_or(99999));
         if let Some(max) = folder.channels.iter().filter_map(|c| c.channel_number).max() {
@@ -83,11 +94,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
 
     h.push_str("<div id=\"unassigned-modal\" class=\"modal\" style=\"display:none;\"><div class=\"modal-content\"><h3>Unassigned Sports Channels</h3><div id=\"unassigned-list\" class=\"channel-list\"></div><button class=\"btn-primary\" onclick=\"closeModal('unassigned-modal')\">Close</button></div></div>");
 
-    h.push_str("<div id=\"new-folder-modal\" class=\"modal\" style=\"display:none;\"><div class=\"modal-content\"><h3>New Sports Extra Folder</h3><input type=\"text\" id=\"new-folder-name\" placeholder=\"e.g. Premier League, F1, NFL\" /><select id=\"new-folder-country\">");
-    for c in ["GB", "US", "AU", "CA", "DE", "FR", "ES", "IT"] {
-        h.push_str(&format!("<option value=\"{c}\">{c}</option>"));
-    }
-    h.push_str("</select><div class=\"modal-buttons\"><button type=\"button\" class=\"btn-primary\" id=\"create-folder-btn\">Create</button><button type=\"button\" class=\"btn-secondary\" onclick=\"closeModal('new-folder-modal')\">Cancel</button></div></div></div>");
+    h.push_str("<div id=\"new-folder-modal\" class=\"modal\" style=\"display:none;\"><div class=\"modal-content\"><h3>New Sports Extra Folder</h3><input type=\"text\" id=\"new-folder-name\" placeholder=\"e.g. Premier League, F1, NFL\" /><div class=\"modal-buttons\"><button type=\"button\" class=\"btn-primary\" id=\"create-folder-btn\">Create</button><button type=\"button\" class=\"btn-secondary\" onclick=\"closeModal('new-folder-modal')\">Cancel</button></div></div></div>");
 
     h.push_str("<div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div></main>");
 
@@ -335,56 +342,28 @@ let BOOT_DATA = null;
 let draggedItem = null;
 
 document.addEventListener('DOMContentLoaded', () => {
-    console.log('Sports Extra page loaded, BOOT:', BOOT);
     BOOT_DATA = BOOT;
     renderFolders();
     setupEventListeners();
-    console.log('Event listeners attached');
 });
 
 function setupEventListeners() {
-    console.log('Setting up event listeners...');
-    const newFolderBtn = document.getElementById('new-folder-btn');
-    console.log('new-folder-btn:', newFolderBtn);
-    newFolderBtn?.addEventListener('click', () => {
-        console.log('New folder button clicked');
-        const modal = document.getElementById('new-folder-modal');
-        console.log('Modal element:', modal);
-        if (modal) {
-            modal.style.display = 'flex';
-            console.log('Modal displayed');
-            // Re-attach create button listener when modal opens
-            const createBtn = document.getElementById('create-folder-btn');
-            console.log('create-folder-btn after modal open:', createBtn);
-            if (createBtn && !createBtn.dataset.listenerAttached) {
-                createBtn.addEventListener('click', (e) => {
-                    console.log('Create folder button clicked!');
-                    createFolder();
-                });
-                createBtn.dataset.listenerAttached = 'true';
-            }
-        }
+    const modal = document.getElementById('new-folder-modal');
+    const nameInput = document.getElementById('new-folder-name');
+    document.getElementById('new-folder-btn').addEventListener('click', () => {
+        modal.style.display = 'flex';
+        nameInput.focus();
     });
-    document.querySelectorAll('.modal .btn-secondary').forEach(btn => {
-        btn.addEventListener('click', (e) => e.target.closest('.modal').style.display = 'none');
+    document.getElementById('create-folder-btn').addEventListener('click', createFolder);
+    nameInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') createFolder();
     });
-    // Also attach directly in case modal is already open
-    const createBtn = document.getElementById('create-folder-btn');
-    console.log('create-folder-btn on load:', createBtn);
-    if (createBtn && !createBtn.dataset.listenerAttached) {
-        createBtn.addEventListener('click', (e) => {
-            console.log('Create folder button clicked!');
-            createFolder();
-        });
-        createBtn.dataset.listenerAttached = 'true';
-    }
     document.querySelectorAll('.modal').forEach(modal => {
         modal.addEventListener('click', (e) => { if (e.target === modal) modal.style.display = 'none'; });
     });
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') document.querySelectorAll('.modal').forEach(m => m.style.display = 'none');
     });
-    console.log('Event listeners attached');
 }
 
 function renderFolders() {
@@ -404,26 +383,26 @@ function folderCard(folder, unassigned) {
     const channelsHtml = folder.channels.map(ch => channelItem(ch, folder.name)).join('');
     const unassignedCount = unassigned.filter(c => c.country_code === folder.country_code).length;
     return `
-        <div class="folder-card" data-folder="${folder.name}" data-country="${folder.country_code}">
+        <div class="folder-card" data-folder="${escapeHtml(folder.name)}" data-country="${escapeHtml(folder.country_code)}">
             <div class="folder-header">
                 <div>
                     <div class="folder-title">${escapeHtml(folder.name)}</div>
                     <div class="folder-meta">
-                        <span>${folder.country_code}</span>
+                        <span>${escapeHtml(folder.country_code)}</span>
                         <span>${folder.channels.length} channels</span>
                         <span>Next: ${folder.next_number}</span>
                     </div>
                 </div>
                 <div class="folder-actions">
-                    <button class="btn-secondary btn-sm" onclick="renameFolder('${escapeJs(folder.name)}', '${folder.country_code}')">Rename</button>
-                    <button class="btn-secondary btn-sm" onclick="deleteFolder('${escapeJs(folder.name)}', '${folder.country_code}')">Delete</button>
+                    <button class="btn-secondary btn-sm" onclick="renameFolder('${escapeHtml(escapeJs(folder.name))}', '${escapeHtml(escapeJs(folder.country_code))}')">Rename</button>
+                    <button class="btn-secondary btn-sm" onclick="deleteFolder('${escapeHtml(escapeJs(folder.name))}', '${escapeHtml(escapeJs(folder.country_code))}')">Delete</button>
                 </div>
             </div>
-            <ol id="channel-list-${safeId}" class="channel-list" data-folder="${escapeJs(folder.name)}" data-country="${folder.country_code}">
+            <ol id="channel-list-${safeId}" class="channel-list" data-folder="${escapeHtml(folder.name)}" data-country="${escapeHtml(folder.country_code)}">
                 ${channelsHtml}
             </ol>
             <div class="folder-footer">
-                <button class="btn-secondary btn-sm" onclick="showUnassigned('${folder.country_code}')">
+                <button class="btn-secondary btn-sm" onclick="showUnassigned('${escapeHtml(escapeJs(folder.country_code))}')">
                     + Add from unassigned (${unassignedCount})
                 </button>
             </div>
@@ -434,13 +413,13 @@ function folderCard(folder, unassigned) {
 function channelItem(ch, folderName) {
     const num = ch.channel_number ? ch.channel_number : '\u2014';
     return `
-        <li class="channel-item" draggable="true" data-channel-id="${ch.id}" data-folder="${escapeJs(folderName)}">
+        <li class="channel-item" draggable="true" data-channel-id="${escapeHtml(ch.id)}" data-folder="${escapeHtml(folderName)}">
             <span class="channel-number">${num}</span>
             <span class="channel-name">${escapeHtml(ch.name)}</span>
             <span class="channel-country">${ch.country_code || '\u2014'}</span>
             <div class="channel-actions">
-                <button class="btn-secondary btn-sm" onclick="moveChannel('${ch.id}', '${escapeJs(folderName)}', '${ch.country_code}')">Move</button>
-                <button class="btn-secondary btn-sm" onclick="removeFromFolder('${ch.id}', '${escapeJs(folderName)}')">Remove</button>
+                <button class="btn-secondary btn-sm" onclick="moveChannel('${escapeHtml(escapeJs(ch.id))}', '${escapeHtml(escapeJs(folderName))}', '${escapeHtml(escapeJs(ch.country_code))}')">Move</button>
+                <button class="btn-secondary btn-sm" onclick="removeFromFolder('${escapeHtml(escapeJs(ch.id))}', '${escapeHtml(escapeJs(folderName))}')">Remove</button>
             </div>
         </li>
     `;
@@ -449,7 +428,7 @@ function channelItem(ch, folderName) {
 function renderFolderList(folders) {
     const list = document.getElementById('folder-list');
     if (!list) return;
-    list.innerHTML = folders.map(f => `<li data-folder="${escapeJs(f.name)}" data-country="${f.country_code}">${escapeHtml(f.name)} (${f.country_code})</li>`).join('');
+    list.innerHTML = folders.map(f => `<li data-folder="${escapeHtml(f.name)}" data-country="${escapeHtml(f.country_code)}">${escapeHtml(f.name)} (${escapeHtml(f.country_code)})</li>`).join('');
 }
 
 function setupDragAndDrop(list, folder) {
@@ -493,7 +472,7 @@ function setupDragAndDrop(list, folder) {
 
 async function moveChannelAfter(draggedId, targetId, folderName) {
     try {
-        const res = await fetch('/ui/sports-extra/bulk-move', {
+        const res = await fetch('ui/sports-extra/bulk-move', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ channel_ids: [draggedId], folder: folderName, after_id: targetId })
@@ -513,11 +492,11 @@ async function moveChannelAfter(draggedId, targetId, folderName) {
 function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
-    return div.innerHTML;
+    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function escapeJs(text) {
-    return text.replace(/'/g, "\\'").replace(/"/g, '\\"');
+    return text.replace(/\\/g, '\\\\').replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/'/g, "\\'").replace(/"/g, '\\"');
 }
 
 function showToast(message) {
@@ -536,32 +515,33 @@ function showUnassigned(countryCode) {
     const channels = BOOT_DATA.unassigned.filter(c => c.country_code === countryCode);
     list.innerHTML = channels.map(ch => `
         <div class="unassigned-channel">
-            <input type="checkbox" value="${ch.id}" />
+            <input type="checkbox" value="${escapeHtml(ch.id)}" />
             <span class="channel-name">${escapeHtml(ch.name)}</span>
-            <span class="channel-country">${ch.country_code}</span>
+            <span class="channel-country">${escapeHtml(ch.country_code)}</span>
         </div>
     `).join('');
     modal.style.display = 'flex';
 }
 
 function closeModal(id) {
-    document.getElementById(id)?.style.display = 'none';
+    const modal = document.getElementById(id);
+    if (modal) modal.style.display = 'none';
 }
 
 async function createFolder() {
     const name = document.getElementById('new-folder-name')?.value?.trim();
     if (!name) return showToast('Folder name required');
-    console.log('Creating folder:', name);
+    const button = document.getElementById('create-folder-btn');
+    if (button.disabled) return;
+    button.disabled = true;
     try {
-        const res = await fetch('/ui/sports-extra/folder', {
+        const res = await fetch('ui/sports-extra/folder', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ folder: name })
         });
-        console.log('Response status:', res.status);
         const data = await res.json();
-        console.log('Response data:', data);
         if (data.ok) {
             showToast(`Created folder: ${name}`);
             closeModal('new-folder-modal');
@@ -571,8 +551,9 @@ async function createFolder() {
             showToast(data.reason || 'Failed to create folder');
         }
     } catch (e) {
-        console.error('Create folder error:', e);
         showToast('Error: ' + e.message);
+    } finally {
+        button.disabled = false;
     }
 }
 
@@ -580,7 +561,7 @@ async function renameFolder(oldName, country) {
     const newName = prompt(`Rename "${oldName}" to:`, oldName);
     if (!newName || newName === oldName) return;
     try {
-        const res = await fetch('/ui/sports-extra/folder', {
+        const res = await fetch('ui/sports-extra/folder', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -601,7 +582,7 @@ async function renameFolder(oldName, country) {
 async function deleteFolder(name, country) {
     if (!confirm(`Delete folder "${name}"? All channels will be moved to unassigned.`)) return;
     try {
-        const res = await fetch('/ui/sports-extra/folder', {
+        const res = await fetch('ui/sports-extra/folder', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -623,7 +604,7 @@ async function moveChannel(channelId, fromFolder, country) {
     const target = prompt('Move channel to folder (e.g., "Premier League"):');
     if (!target) return;
     try {
-        const res = await fetch('/ui/sports-extra/bulk-move', {
+        const res = await fetch('ui/sports-extra/bulk-move', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -643,7 +624,7 @@ async function moveChannel(channelId, fromFolder, country) {
 
 async function removeFromFolder(channelId, folderName) {
     try {
-        const res = await fetch('/ui/sports-extra/bulk-move', {
+        const res = await fetch('ui/sports-extra/bulk-move', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -662,17 +643,6 @@ async function removeFromFolder(channelId, folderName) {
 }
 
 async function refreshFolders() {
-    try {
-        const res = await fetch('/ui/sports-extra/folders', {
-            credentials: 'include',
-        });
-        const data = await res.json();
-        if (data.folders) {
-            BOOT_DATA.folders = data.folders;
-            renderFolders();
-        }
-    } catch (e) {
-        showToast('Failed to refresh: ' + e.message);
-    }
+    window.location.reload();
 }
 "#;

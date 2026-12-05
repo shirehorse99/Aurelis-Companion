@@ -2,6 +2,13 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.14] - 2026-12-05
+
+### Fixed
+
+- Sports Extra opens the New Folder dialog and saves folders through Home Assistant.
+- Empty Sports Extra folders stay visible after reloading.
+
 ## [0.1.38] - 2026-12-03
 ### Added
 - Structured JSON logging via `tracing` + `tracing-subscriber` (configurable via `RUST_LOG`)

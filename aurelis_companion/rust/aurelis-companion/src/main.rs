@@ -846,47 +846,24 @@ async fn ui_sports_extra_folder(
         return json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": "folder name required" }));
     }
 
-    if req.delete {
-        let channels = state.lineup.get_channels();
-        let mut changed = 0;
-        for ch in channels {
-            if ch.sports_extra_group.as_deref().map(|f| f.trim()) == Some(folder) {
-                let mut save = lineup::SaveOverrideRequest {
-                    channel_id: ch.id.clone(),
-                    sports_extra_group: Some(String::new()),
-                    ..Default::default()
-                };
-                if state.lineup.save_override(save).is_ok() {
-                    changed += 1;
-                }
-            }
-        }
-        return json_response(StatusCode::OK, serde_json::json!({ "ok": true, "deleted": true, "affected": changed }));
+    if let Err(response) = check_same_origin(&headers) {
+        return response;
     }
 
-    if let Some(new_name) = req.new_name {
-        let new_name = new_name.trim();
-        if new_name.is_empty() {
-            return json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": "new name cannot be empty" }));
-        }
-        let channels = state.lineup.get_channels();
-        let mut changed = 0;
-        for ch in channels {
-            if ch.sports_extra_group.as_deref().map(|f| f.trim()) == Some(folder) {
-                let mut save = lineup::SaveOverrideRequest {
-                    channel_id: ch.id.clone(),
-                    sports_extra_group: Some(new_name.to_owned()),
-                    ..Default::default()
-                };
-                if state.lineup.save_override(save).is_ok() {
-                    changed += 1;
-                }
-            }
-        }
-        return json_response(StatusCode::OK, serde_json::json!({ "ok": true, "renamed": true, "new_name": new_name, "affected": changed }));
+    let result = if req.delete {
+        state.lineup.delete_household_folder("SPORT_EXTRA", folder)
+            .map(|change| serde_json::json!({ "ok": true, "deleted": true, "affected": change.moved }))
+    } else if let Some(new_name) = req.new_name {
+        state.lineup.rename_household_folder("SPORT_EXTRA", folder, &new_name)
+            .map(|change| serde_json::json!({ "ok": true, "renamed": true, "affected": change.moved }))
+    } else {
+        state.lineup.add_household_folder("SPORT_EXTRA", None, folder)
+            .map(|path| serde_json::json!({ "ok": true, "created": true, "folder": path }))
+    };
+    match result {
+        Ok(data) => json_response(StatusCode::OK, data),
+        Err(reason) => json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": reason })),
     }
-
-    json_response(StatusCode::OK, serde_json::json!({ "ok": true, "created": true, "folder": folder }))
 }
 
 async fn ui_sports_extra_bulk_move(
@@ -1520,6 +1497,31 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(headers[header::CONTENT_TYPE].to_str().unwrap_or("").starts_with("text/html"));
         assert!(body.contains("<title>Aurelis Companion</title>"));
+    }
+
+    #[tokio::test]
+    async fn sports_extra_creates_an_empty_folder_through_ingress() {
+        let state = Arc::new(test_state(test_config()));
+        let app = router(state.clone());
+        let mut create = Request::post("/ui/sports-extra/folder")
+            .header("x-ingress-path", "/api/hassio_ingress/test")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"folder":"Test Cup"}"#))
+            .unwrap();
+        let ingress = ConnectInfo("172.30.32.2:50000".parse::<SocketAddr>().unwrap());
+        create.extensions_mut().insert(ingress);
+        let response = app.clone().oneshot(create).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.lineup.household_groups().folders_of("SPORT_EXTRA"), vec!["Test Cup"]);
+
+        let mut page = get_req("/sports-extra", None);
+        page.headers_mut().insert("x-ingress-path", "/api/hassio_ingress/test".parse().unwrap());
+        page.extensions_mut().insert(ingress);
+        let response = app.oneshot(page).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains(r#""name":"Test Cup""#));
     }
 
     fn pause_req_from(peer: Option<&str>, origin: Option<&str>, body: &'static str) -> Request<Body> {
