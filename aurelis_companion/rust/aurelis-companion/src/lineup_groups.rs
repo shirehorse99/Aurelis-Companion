@@ -163,6 +163,25 @@ impl LineupStore {
         })
     }
 
+    pub fn save_sports_folder_order(&self, country: &str, order: Vec<String>) -> Result<(), String> {
+        let country = super::dial_country(Some(country));
+        if country != "UNKNOWN" && !(country.len() == 2 && country.bytes().all(|c| c.is_ascii_alphabetic())) {
+            return Err("Choose a country.".into());
+        }
+        let known: std::collections::HashSet<_> = self.tabs().into_iter()
+            .filter(|tab| tab.country == country && tab.group == "SPORT_EXTRA")
+            .filter_map(|tab| tab.folder)
+            .collect();
+        let received: std::collections::HashSet<_> = order.iter().cloned().collect();
+        if known != received || order.is_empty() || received.len() != order.len() {
+            return Err("The folders for this country have changed. Reload the page and try again.".into());
+        }
+        self.edit_groups(|groups| {
+            groups.sports_folder_order.insert(country, order);
+            Ok(())
+        })
+    }
+
     /// Adds unassigned Sports Extra channels to a folder in one write.
     pub fn add_unassigned_sports_channels(&self, path: &str, country: Option<&str>, ids: &[String]) -> Result<usize, String> {
         if ids.is_empty() {

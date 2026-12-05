@@ -863,7 +863,7 @@ fn compute_served(
         let digest = hasher.finalize();
         etag = format!("v1-{}", digest[..8].iter().map(|b| format!("{b:02x}")).collect::<String>());
     }
-    if !household.categories.is_empty() || !household.folders.is_empty() {
+    if !household.categories.is_empty() || !household.folders.is_empty() || !household.sports_folder_order.is_empty() {
         // A category made, renamed or deleted is a new lineup to the televisions.
         let mut hasher = Sha256::new();
         hasher.update(etag.as_bytes());
@@ -1586,6 +1586,16 @@ impl LineupStore {
             .then_with(|| a.country.cmp(&b.country))
             .then_with(|| order(if crate::household_groups::is_household_key(&a.group) { &a.group } else { &a.label })
                 .cmp(&order(if crate::household_groups::is_household_key(&b.group) { &b.group } else { &b.label })))
+            .then_with(|| {
+                if a.group != "SPORT_EXTRA" || b.group != "SPORT_EXTRA" {
+                    return std::cmp::Ordering::Equal;
+                }
+                match (&a.folder, &b.folder) {
+                    (Some(a_path), Some(b_path)) => groups.sports_folder_rank(&a.country, a_path)
+                        .cmp(&groups.sports_folder_rank(&b.country, b_path)),
+                    _ => a.folder.cmp(&b.folder),
+                }
+            })
             .then_with(|| a.folder.cmp(&b.folder)));
         list
     }

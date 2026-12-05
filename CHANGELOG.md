@@ -2,6 +2,10 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.22] - 2026-12-05
+
+- Reorder Sports Extra folders independently within each country.
+
 ## [0.2.21] - 2026-12-05
 
 - Apply a Sports Extra folder country to every channel in the folder.

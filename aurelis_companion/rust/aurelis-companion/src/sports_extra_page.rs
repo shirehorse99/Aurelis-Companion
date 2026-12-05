@@ -82,7 +82,10 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
     }
 
     let mut folders_vec: Vec<FolderData> = folders.into_values().collect();
-    folders_vec.sort_by(|a, b| a.name.cmp(&b.name));
+    folders_vec.sort_by(|a, b| a.country_code.cmp(&b.country_code)
+        .then_with(|| groups.sports_folder_rank(&a.country_code, &a.name)
+            .cmp(&groups.sports_folder_rank(&b.country_code, &b.name)))
+        .then_with(|| a.name.cmp(&b.name)));
 
     let mut h = String::new();
     h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
@@ -275,6 +278,11 @@ const SPORTS_EXTRA_CSS: &str = r#"
     margin: 0;
 }
 
+.folder-country {
+    margin: .65rem 0 .2rem;
+    padding: 0 .75rem;
+}
+
 .folder-list button {
     width: 100%;
     padding: 8px 12px;
@@ -379,6 +387,7 @@ const SPORTS_EXTRA_JS: &str = r#"
 let BOOT_DATA = null;
 let draggedChannel = null;
 let channelMovePending = false;
+let folderOrderPending = false;
 
 document.addEventListener('DOMContentLoaded', () => {
     BOOT_DATA = BOOT;
@@ -402,6 +411,8 @@ function renderFolders() {
     const list = document.getElementById('folder-list');
     const { folders } = BOOT_DATA;
     list.innerHTML = folders.map((folder, index) =>
+        (folders[index - 1]?.country_code !== folder.country_code
+            ? `<h4 class="folder-country">${escapeHtml(folder.country_code === 'UNKNOWN' ? 'Country unassigned' : folder.country_code || 'Any country')}</h4>` : '') +
         `<button type="button" data-index="${index}" aria-pressed="false">${escapeHtml(folder.name)}
         (${escapeHtml(folder.country_code === 'UNKNOWN' ? 'Country unassigned' : folder.country_code || 'Any country')})</button>`
     ).join('');
@@ -436,6 +447,8 @@ function selectFolder(index) {
 function folderCard(folder, unassigned, index) {
     const channelsHtml = folder.channels.map((ch, row) => channelItem(ch, folder.name, index, row)).join('');
     const unassignedCount = unassigned.length;
+    const canMove = (offset) => folder.country_code &&
+        BOOT_DATA.folders[index + offset]?.country_code === folder.country_code;
     return `
         <div class="folder-card" data-folder="${escapeHtml(folder.name)}" data-country="${escapeHtml(folder.country_code)}">
             <div class="folder-header">
@@ -448,6 +461,8 @@ function folderCard(folder, unassigned, index) {
                     </div>
                 </div>
                 <div class="folder-actions">
+                    <button type="button" class="btn-secondary btn-sm" aria-label="Move folder up" onclick="moveSportsFolder(${index}, -1)" ${canMove(-1) ? '' : 'disabled'}>↑</button>
+                    <button type="button" class="btn-secondary btn-sm" aria-label="Move folder down" onclick="moveSportsFolder(${index}, 1)" ${canMove(1) ? '' : 'disabled'}>↓</button>
                     <button type="button" class="btn-secondary btn-sm" onclick="editFolderCountry(${index})">Country</button>
                     <button class="btn-secondary btn-sm" onclick="renameFolder('${escapeHtml(escapeJs(folder.name))}', '${escapeHtml(escapeJs(folder.country_code))}')">Rename</button>
                     <button class="btn-secondary btn-sm" onclick="deleteFolder('${escapeHtml(escapeJs(folder.name))}', '${escapeHtml(escapeJs(folder.country_code))}')">Delete</button>
@@ -463,6 +478,31 @@ function folderCard(folder, unassigned, index) {
             </div>
         </div>
     `;
+}
+
+async function moveSportsFolder(index, direction) {
+    if (folderOrderPending) return;
+    const folder = BOOT_DATA.folders[index];
+    const folders = BOOT_DATA.folders.filter(item => item.country_code === folder.country_code).map(item => item.name);
+    const position = folders.indexOf(folder.name);
+    const destination = position + direction;
+    if (destination < 0 || destination >= folders.length) return;
+    [folders[position], folders[destination]] = [folders[destination], folders[position]];
+    folderOrderPending = true;
+    try {
+        const response = await fetch('ui/sports-extra/folder-order', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ country: folder.country_code, folders }),
+        });
+        const data = await response.json();
+        if (!response.ok || !data.ok) throw new Error(data.reason || 'Could not move the folder.');
+        refreshFolders();
+    } catch (cause) {
+        showToast(cause.message, true);
+    } finally {
+        folderOrderPending = false;
+    }
 }
 
 function channelItem(ch, folderName, folderIndex, row) {

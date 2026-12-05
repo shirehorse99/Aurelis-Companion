@@ -13,7 +13,7 @@
 //! This module is the list alone. Moving channels when a folder is renamed or a category
 //! deleted is [`crate::lineup::LineupStore`]'s job, because it owns the overrides.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,8 @@ pub struct HouseholdGroups {
     pub categories: Vec<HouseholdCategory>,
     #[serde(default)]
     pub folders: Vec<HouseholdFolder>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sports_folder_order: BTreeMap<String, Vec<String>>,
     /// The next key's number. Never reused, so a deleted category's key cannot come back
     /// meaning something else on a television that missed the deletion.
     #[serde(default = "first_key")]
@@ -228,12 +230,31 @@ impl HouseholdGroups {
         if !found {
             self.folders.push(HouseholdFolder { category: category.into(), path: renamed.clone(), country: None });
         }
+        if category == "SPORT_EXTRA" {
+            for ordered in self.sports_folder_order.values_mut() {
+                for folder in ordered.iter_mut().filter(|folder| folder_contains(path, folder)) {
+                    *folder = format!("{renamed}{}", &folder[path.len()..]);
+                }
+            }
+        }
         Ok(renamed)
     }
 
     /// Removes the folder at `path` and every folder inside it. The caller moves channels.
     pub fn delete_folder(&mut self, category: &str, path: &str) {
         self.folders.retain(|f| !(f.category == category && folder_contains(path, &f.path)));
+        if category == "SPORT_EXTRA" {
+            self.sports_folder_order.retain(|_, folders| {
+                folders.retain(|folder| !folder_contains(path, folder));
+                !folders.is_empty()
+            });
+        }
+    }
+
+    pub fn sports_folder_rank(&self, country: &str, path: &str) -> usize {
+        self.sports_folder_order.get(country)
+            .and_then(|folders| folders.iter().position(|folder| folder == path))
+            .unwrap_or(usize::MAX)
     }
 
     pub fn sports_folder_country(&self, path: &str) -> Option<&str> {

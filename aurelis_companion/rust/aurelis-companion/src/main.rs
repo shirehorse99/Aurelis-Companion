@@ -938,6 +938,30 @@ async fn ui_sports_extra_bulk_move(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct SportsFolderOrder {
+    country: String,
+    folders: Vec<String>,
+}
+
+async fn ui_sports_extra_folder_order(
+    State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<SportsFolderOrder>,
+) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return json_response(StatusCode::FORBIDDEN, serde_json::json!({ "ok": false, "reason": "forbidden" }));
+    }
+    if let Err(response) = check_same_origin(&headers) {
+        return response;
+    }
+    match state.lineup.save_sports_folder_order(&req.country, req.folders) {
+        Ok(()) => json_response(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Err(reason) => json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": reason })),
+    }
+}
+
 async fn ui_sports_extra_add_unassigned(
     State(state): State<Arc<AppState>>,
     peer: Option<ConnectInfo<SocketAddr>>,
@@ -1191,6 +1215,7 @@ fn router(state: Arc<AppState>) -> Router {
         )
         // Sports Extra UI endpoints (public router, lineup-editor auth via HA ingress)
         .route("/ui/sports-extra/folder", post(ui_sports_extra_folder))
+        .route("/ui/sports-extra/folder-order", post(ui_sports_extra_folder_order))
         .route("/ui/sports-extra/bulk-move", post(ui_sports_extra_bulk_move))
         .route("/ui/sports-extra/add-unassigned", post(ui_sports_extra_add_unassigned))
         .route("/ui/sports-extra/folders", get(ui_sports_extra_folders))
@@ -1603,6 +1628,35 @@ mod tests {
         let body = std::str::from_utf8(&body).unwrap();
         assert!(body.contains(r#""name":"Test Cup""#));
         assert!(body.contains(r#""assigned_country":"US""#));
+    }
+
+    #[tokio::test]
+    async fn sports_extra_folder_order_is_saved_separately_for_each_country() {
+        let state = Arc::new(test_state(test_config()));
+        state.lineup.report_channels(serde_json::from_value(serde_json::json!([
+            {"id":"gb1","name":"GB One","countryCode":"GB","aurelisCategory":"SPORT_EXTRA","sportsExtraGroup":"Alpha"},
+            {"id":"gb2","name":"GB Two","countryCode":"GB","aurelisCategory":"SPORT_EXTRA","sportsExtraGroup":"Zulu"},
+            {"id":"us1","name":"US One","countryCode":"US","aurelisCategory":"SPORT_EXTRA","sportsExtraGroup":"Alpha"},
+            {"id":"us2","name":"US Two","countryCode":"US","aurelisCategory":"SPORT_EXTRA","sportsExtraGroup":"Zulu"}
+        ])).unwrap()).unwrap();
+        let mut request = Request::post("/ui/sports-extra/folder-order")
+            .header("x-ingress-path", "/api/hassio_ingress/test")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"country":"UK","folders":["Zulu","Alpha"]}"#))
+            .unwrap();
+        let ingress = ConnectInfo("172.30.32.2:50000".parse::<SocketAddr>().unwrap());
+        request.extensions_mut().insert(ingress);
+        assert_eq!(router(state.clone()).oneshot(request).await.unwrap().status(), StatusCode::OK);
+
+        let folders = |country: &str| state.lineup.tabs().into_iter()
+            .filter(|tab| tab.country == country && tab.group == "SPORT_EXTRA")
+            .filter_map(|tab| tab.folder)
+            .collect::<Vec<_>>();
+        assert_eq!(folders("GB"), ["Zulu", "Alpha"]);
+        assert_eq!(folders("US"), ["Alpha", "Zulu"]);
+        assert_eq!(crate::household_groups::HouseholdGroups::load(&state.config.data_dir)
+            .sports_folder_rank("GB", "Zulu"), 0);
+        assert!(state.lineup.save_sports_folder_order("GB", vec!["Alpha".into()]).is_err());
     }
 
     #[tokio::test]

@@ -179,8 +179,8 @@
       const label = categoryLabel(key);
       const mine = isHouseholdKey(key);
       const listed = householdFolders(key, country);
-      const folders = [...new Set(tabs.filter((t) => t.folder).map((t) => t.folder).concat(listed))]
-        .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+      const folders = [...new Set(tabs.filter((t) => t.folder).map((t) => t.folder).concat(listed))];
+      if (key !== "SPORT_EXTRA") folders.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
       const count = (t) => (t ? t.count - t.hidden : 0);
       const total = tabs.reduce((n, t) => n + count(t), 0);
       const tools = [];
@@ -225,7 +225,7 @@
         const t = tabs.find((x) => x.folder === folder);
         const depth = folder.split("::").length;
         let anc = folder.includes("::") ? folder.slice(0, folder.lastIndexOf("::")) : null;
-        while (anc && !folders.includes(anc)) anc = anc.includes("::") ? anc.slice(0, anc.lastIndexOf("::")) : null;
+        while (anc && !Object.hasOwn(drawnDepth, anc)) anc = anc.includes("::") ? anc.slice(0, anc.lastIndexOf("::")) : null;
         const shownDepth = anc ? drawnDepth[anc] + 1 : 1;
         drawnDepth[folder] = shownDepth;
         const shownName = anc ? folderLabel(folder.slice(anc.length + 2)) : folderLabel(folder);
