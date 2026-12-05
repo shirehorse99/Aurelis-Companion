@@ -2,6 +2,12 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.19] - 2026-12-05
+
+- Use country dropdowns in Sports Extra, Channels, and Spreadsheet view.
+- Make Sports Extra edit fields readable in light and dark mode.
+- Let a Sports Extra folder supply a country for its unclassified channels.
+
 ## [0.2.17] - 2026-12-05
 
 - Show the total channel count beside Sports Extra in the Channels view.
