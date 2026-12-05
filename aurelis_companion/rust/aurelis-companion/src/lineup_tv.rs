@@ -405,7 +405,7 @@ pub async fn post_edit(
         // A number given in a tab still on automatic order would sort it by numbers it does not
         // have yet; fix the order on screen first so only this channel moves.
         if let Some(view) = state.lineup.tab_channels(&req.tab) {
-            if !view.tab.managed {
+            if !view.tab.managed && view.tab.country != "UNKNOWN" {
                 let ids: Vec<String> = view.channels.iter().map(|ch| ch.id.clone()).collect();
                 if let Err(e) = state.lineup.set_tab_order(&req.tab, &ids) {
                     return refuse(e);

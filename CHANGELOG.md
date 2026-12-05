@@ -2,6 +2,11 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.26] - 2026-12-05
+
+- Keep Norway distinct from No country when channel names contain No Event or No Guarantee.
+- Display and assign dial numbers only after a channel has a country.
+
 ## [0.2.25] - 2026-12-05
 
 - Add a TV parental PIN option for custom categories and Adult. A compatible Aurelis TV build enforces these settings using its existing parental PIN.

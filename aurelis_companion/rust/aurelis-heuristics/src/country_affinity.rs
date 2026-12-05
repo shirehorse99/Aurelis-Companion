@@ -408,7 +408,7 @@ fn display_name_prefix(text: &str) -> Option<CountryInfo> {
 pub fn country_for_text(text: &str) -> Option<CountryInfo> {
     if text.trim().is_empty() { return None; }
     if let Some(c) = country_from_playlist_prefix(text) { return Some(c); }
-    let n = format!(" {} ", without_sci_fi(text).to_lowercase().trim());
+    let n = format!(" {} ", UNAVAILABLE_EVENT_REGEX.replace_all(&without_sci_fi(text), " ").to_lowercase().trim());
     let mut best: Option<CountryInfo> = None;
     let mut best_score = 0;
     for info in countries() {
@@ -424,9 +424,17 @@ pub fn country_for_text(text: &str) -> Option<CountryInfo> {
 
 pub fn country_for_name(text: &str) -> Option<CountryInfo> { country_for_text(text) }
 
+static UNAVAILABLE_EVENT_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bno[\s-]+(?:event|guarantee)\b").unwrap());
+
+pub fn has_unavailable_event_marker(name: &str) -> bool {
+    UNAVAILABLE_EVENT_REGEX.is_match(name)
+}
+
 pub fn country_from_name_hint(channel_name: &str) -> Option<CountryInfo> {
     if channel_name.trim().is_empty() { return None; }
     let cleaned = without_sci_fi(channel_name);
+    let cleaned = UNAVAILABLE_EVENT_REGEX.replace_all(&cleaned, " ");
     let channel_name: &str = &cleaned;
     for caps in NAME_FEED_TAG_REGEX.captures_iter(channel_name) {
         // Leading `UK: …` / `CA| …` is a playlist prefix, not a feed tag — see Kotlin twin.
@@ -592,6 +600,14 @@ mod tests {
         assert_eq!(detect_for_channel("TSN 1 CA", "UK Sports").unwrap().code, "CA");
         assert_eq!(detect_for_channel("SuperSport ZA", "UK | Sports").unwrap().code, "ZA");
         assert_eq!(detect_for_channel("Sky Sports Main Event", "UK | Sports").unwrap().code, "GB");
+    }
+
+    #[test]
+    fn event_placeholders_do_not_indicate_norway() {
+        assert!(country_from_name_hint("Fubo Sports Network 02: No Event").is_none());
+        assert!(country_from_name_hint("Fox Sports 501 ++No Guarantee++").is_none());
+        assert_eq!(country_from_name_hint("Discovery NO").unwrap().code, "NO");
+        assert_eq!(detect_for_channel("TV 2 Sport: No Event", "NO | Sport").unwrap().code, "NO");
     }
 
     #[test]

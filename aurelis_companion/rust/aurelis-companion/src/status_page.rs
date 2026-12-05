@@ -745,7 +745,8 @@ pub fn render_lineup_with_flash(
     h.push_str(&format!("<option value=\"UNKNOWN\"{no_country_selected}>No country</option>"));
     for c in &countries {
         let sel = if *c == country_val { " selected" } else { "" };
-        h.push_str(&format!("<option value=\"{}\"{sel}>{}</option>", escape(c), escape(c)));
+        let label = if c == "NO" { "Norway (NO)" } else { c };
+        h.push_str(&format!("<option value=\"{}\"{sel}>{}</option>", escape(c), escape(label)));
     }
     h.push_str("</select></label>");
 

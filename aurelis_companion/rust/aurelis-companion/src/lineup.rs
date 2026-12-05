@@ -458,7 +458,7 @@ impl ChannelOverride {
 
 pub fn dial_country(country: Option<&str>) -> String {
     match country.unwrap_or_default().trim().to_ascii_uppercase().as_str() {
-        "" => "UNKNOWN".into(),
+        "" | "NO COUNTRY" | "UNKNOWN" => "UNKNOWN".into(),
         "UK" => "GB".into(),
         country => country.into(),
     }
@@ -580,6 +580,13 @@ pub fn dial_group(channel: &ChannelSummary) -> DialGroup {
 
 fn effective_channel(ch: &ChannelSummary, row: Option<&ChannelOverride>) -> ChannelSummary {
     let mut effective = ch.clone();
+    if ch.country_code.as_deref().is_some_and(|code| code.eq_ignore_ascii_case("NO"))
+        && aurelis_heuristics::country_affinity::has_unavailable_event_marker(&ch.name)
+    {
+        effective.country_code = aurelis_heuristics::country_affinity::detect_for_channel(
+            &ch.name, ch.original_genre.as_deref().or(ch.genre.as_deref()).unwrap_or(""),
+        ).map(|country| country.code.to_owned());
+    }
     if let Some(ov) = row {
         if let Some(name) = &ov.display_name {
             effective.original_name = Some(ch.name.clone());
@@ -658,6 +665,7 @@ fn projected_channel_dial(
             group.country = country.to_owned();
         }
     }
+    let number = (group.country != "UNKNOWN").then_some(number).flatten();
     (group, number)
 }
 
@@ -825,12 +833,20 @@ fn compute_served(
     for channel in channels.values() {
         let row = overrides.get(&channel.id);
         let mut effective = effective_channel(channel, row);
-        if apply_sports_folder_country(&mut effective, household) {
+        let original_country = row.and_then(|row| row.country_code.as_ref()).or(channel.country_code.as_ref());
+        apply_sports_folder_country(&mut effective, household);
+        if effective.country_code.as_ref() != original_country {
             rows.entry(channel.id.clone())
                 .or_insert_with(|| ChannelOverride::new(channel.id.clone(), 0))
-                .country_code = effective.country_code.clone();
+                .country_code = Some(dial_country(effective.country_code.as_deref()));
         }
         let group = dial_group(&effective);
+        if group.country == "UNKNOWN" {
+            if let Some(row) = rows.get_mut(&channel.id) {
+                row.channel_number = None;
+            }
+            continue;
+        }
         if row.is_some_and(|row| row.channel_number.is_some() || row.position.is_some()) {
             managed.insert(group.clone());
         }
@@ -1206,6 +1222,12 @@ impl LineupStore {
         }
         existing.updated_at_ms = req.updated_at_ms.unwrap_or(now);
 
+        if req.channel_number.is_some() || req.move_to_position.is_some() {
+            let (group, _) = projected_channel_dial(base, Some(&existing), &household);
+            if group.country == "UNKNOWN" {
+                return Err("Assign a country before setting a dial number or channel position.".into());
+            }
+        }
         if let Some(position) = req.move_to_position {
             let mut updated = lock.clone();
             updated.insert(channel_id.clone(), existing);
@@ -1390,6 +1412,9 @@ impl LineupStore {
         for ch in channels_lock.values() {
             let mut channel = effective_channel(ch, overrides_lock.get(&ch.id));
             apply_sports_folder_country(&mut channel, &household);
+            if dial_country(channel.country_code.as_deref()) == "UNKNOWN" {
+                channel.channel_number = None;
+            }
             out.push(channel);
         }
         out.sort_by_cached_key(|channel| (
@@ -1415,6 +1440,9 @@ impl LineupStore {
         }
         let target_country = req.country_code.as_deref().filter(|country| !country.trim().is_empty())
             .map(|country| dial_country(Some(country)));
+        if target_country.as_deref() == Some("UNKNOWN") {
+            return Err("Assign a country before numbering channels.".into());
+        }
         let overwrite = req.overwrite_existing.unwrap_or(false);
         let order = match req.order.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
             None => "current",
@@ -1431,6 +1459,9 @@ impl LineupStore {
 
         for channel in channels.values() {
             let (country, number) = projected_channel_dial(Some(channel), overrides.get(&channel.id), &household);
+            if country.country == "UNKNOWN" {
+                continue;
+            }
             if target_country.as_ref().is_some_and(|target| target != &country.country) || req.group.as_deref().is_some_and(|group| {
                 if let Some(folder) = group.strip_prefix("SPORT_EXTRA::") {
                     country.category != "Sports Extra" || !country.folder.as_deref().is_some_and(|bank| matches_sports_folder(bank, folder))
@@ -1581,7 +1612,7 @@ impl LineupStore {
                     entry.hidden += 1;
                 }
             }
-            if row.is_some_and(|row| row.channel_number.is_some() || row.position.is_some()) {
+            if group.country != "UNKNOWN" && row.is_some_and(|row| row.channel_number.is_some() || row.position.is_some()) {
                 entry.managed = true;
             }
         }
@@ -1641,7 +1672,11 @@ impl LineupStore {
             let mut effective = effective_channel(channel, row);
             apply_sports_folder_country(&mut effective, &household);
             (dial_group(&effective) == group).then(|| {
-                managed |= row.is_some_and(|row| row.channel_number.is_some() || row.position.is_some());
+                if group.country == "UNKNOWN" {
+                    effective.channel_number = None;
+                } else {
+                    managed |= row.is_some_and(|row| row.channel_number.is_some() || row.position.is_some());
+                }
                 effective
             })
         }).collect();
@@ -1694,6 +1729,9 @@ impl LineupStore {
     pub fn set_tab_order(&self, tab: &TabRef, ids: &[String]) -> Result<usize, String> {
         let current = self.tab_channels(tab).ok_or("Unknown group.")?;
         let group = tab.dial_group().ok_or("Unknown group.")?;
+        if group.country == "UNKNOWN" {
+            return Err("Assign a country before ordering channels by dial number.".into());
+        }
         let in_tab: HashSet<&str> = current.channels.iter().map(|ch| ch.id.as_str()).collect();
         let mut seen = HashSet::new();
         let mut order: Vec<String> = Vec::with_capacity(current.channels.len());
@@ -3233,6 +3271,31 @@ mod tests {
         drop(store);
         let again = LineupStore::new(dir.0.clone(), test_clock(3000));
         assert_eq!(number(&again, "snooker"), Some(2050), "runs once, never undoing a later edit");
+    }
+
+    #[test]
+    fn norway_placeholders_and_channels_without_a_country_have_no_dial() {
+        let dir = temp_test_dir();
+        let store = LineupStore::new(dir.0.clone(), test_clock(1000));
+        store.report_channels(serde_json::from_value(serde_json::json!([
+            {"id":"placeholder","name":"Fubo Sports Network 02: No Event","countryCode":"NO","aurelisCategory":"SPORT_EXTRA","sportsExtraGroup":"Fubo","channelNumber":1101},
+            {"id":"norway","name":"NO: TV 2 Sport: No Event","countryCode":"NO","aurelisCategory":"SPORT","channelNumber":112},
+            {"id":"untagged","name":"Generic feed","aurelisCategory":"SPORT","channelNumber":123}
+        ])).unwrap()).unwrap();
+        let channel = |id: &str| store.get_channels().into_iter().find(|ch| ch.id == id).unwrap();
+        assert_eq!(channel("placeholder").country_code, None);
+        assert_eq!(channel("placeholder").channel_number, None);
+        assert_eq!(channel("untagged").channel_number, None);
+        assert_eq!(channel("norway").country_code.as_deref(), Some("NO"));
+        assert_eq!(channel("norway").channel_number, Some(112));
+        let requested = |country| SaveOverrideRequest {
+            channel_id: "placeholder".into(), country_code: country, channel_number: Some(1108),
+            ..Default::default()
+        };
+        assert!(store.save_override(requested(None)).is_err());
+        store.save_override(requested(Some("GB".into()))).unwrap();
+        assert_eq!(channel("placeholder").channel_number, Some(1108));
+        assert_eq!(channel("placeholder").country_code.as_deref(), Some("GB"));
     }
 
     #[test]

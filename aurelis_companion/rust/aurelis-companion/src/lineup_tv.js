@@ -184,7 +184,7 @@
     const countries = [...new Set(data.tabs.map((t) => t.country))];
     drawCountryOrder(countries.filter((c) => c !== "UNKNOWN"));
     const sel = $("country");
-    sel.replaceChildren(...countries.map((c) => el("option", { value: c, text: c === "UNKNOWN" ? "No country" : c, selected: data.tab && c === data.tab.country })));
+    sel.replaceChildren(...countries.map((c) => el("option", { value: c, text: c === "UNKNOWN" ? "No country" : c === "NO" ? "Norway (NO)" : c, selected: data.tab && c === data.tab.country })));
     sel.onchange = () => {
       const first = data.tabs.find((t) => t.country === sel.value && t.group === (data.tab && data.tab.group)) || data.tabs.find((t) => t.country === sel.value);
       if (first) reload(first);
@@ -353,7 +353,7 @@
     const hasFolders = data.tabs.some((t) => t.country === data.tab.country && t.group === data.tab.group && t.folder)
       || householdFolders(data.tab.group, data.tab.country).length > 0;
     const title = categoryLabel(data.tab.group) + (data.tab.folder ? " / " + folderLabel(data.tab.folder) : (hasFolders ? " (in no folder)" : ""))
-      + " · " + (data.tab.country === "UNKNOWN" ? "No country" : data.tab.country);
+      + " · " + (data.tab.country === "UNKNOWN" ? "No country" : data.tab.country === "NO" ? "Norway (NO)" : data.tab.country);
     s.replaceChildren(
       el("h2", { text: title }),
       el("div", { class: "tab-facts" },

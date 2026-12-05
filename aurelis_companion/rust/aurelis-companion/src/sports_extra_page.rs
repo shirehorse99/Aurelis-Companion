@@ -407,14 +407,20 @@ function setupEventListeners() {
     document.getElementById('unassigned-form').addEventListener('submit', addUnassigned);
 }
 
+function folderCountryLabel(code) {
+    if (code === 'UNKNOWN') return 'No country';
+    if (code === 'NO') return 'Norway (NO)';
+    return code || 'Any country';
+}
+
 function renderFolders() {
     const list = document.getElementById('folder-list');
     const { folders } = BOOT_DATA;
     list.innerHTML = folders.map((folder, index) =>
         (folders[index - 1]?.country_code !== folder.country_code
-            ? `<h4 class="folder-country">${escapeHtml(folder.country_code === 'UNKNOWN' ? 'Country unassigned' : folder.country_code || 'Any country')}</h4>` : '') +
+            ? `<h4 class="folder-country">${escapeHtml(folderCountryLabel(folder.country_code))}</h4>` : '') +
         `<button type="button" data-index="${index}" aria-pressed="false">${escapeHtml(folder.name)}
-        (${escapeHtml(folder.country_code === 'UNKNOWN' ? 'Country unassigned' : folder.country_code || 'Any country')})</button>`
+        (${escapeHtml(folderCountryLabel(folder.country_code))})</button>`
     ).join('');
     list.querySelectorAll('button').forEach((button, index) => {
         button.addEventListener('click', () => selectFolder(index));
@@ -457,7 +463,7 @@ function folderCard(folder, unassigned, index) {
                 <div>
                     <div class="folder-title">${escapeHtml(folder.name)}</div>
                     <div class="folder-meta">
-                        <span>${escapeHtml(folder.country_code === 'UNKNOWN' ? 'Country unassigned' : folder.country_code || 'Any country')}</span>
+                        <span>${escapeHtml(folderCountryLabel(folder.country_code))}</span>
                         <span>${folder.channels.length} channels</span>
                         <span>Next: ${folder.next_number}</span>
                     </div>
@@ -515,7 +521,7 @@ function channelItem(ch, folderName, folderIndex, row) {
             <span class="channel-grip" aria-hidden="true" title="Drag to another folder">⠿</span>
             <span class="channel-number">${num}</span>
             <span class="channel-name">${escapeHtml(ch.name)}</span>
-            <span class="channel-country">${ch.country_code || '\u2014'}</span>
+            <span class="channel-country">${escapeHtml(folderCountryLabel(ch.country_code))}</span>
             <div class="channel-actions">
                 <button type="button" class="btn-secondary btn-sm" aria-label="Edit ${escapeHtml(ch.name)}" onclick="editChannel(${folderIndex}, ${row})">Edit</button>
             </div>
