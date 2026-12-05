@@ -335,25 +335,37 @@ let BOOT_DATA = null;
 let draggedItem = null;
 
 document.addEventListener('DOMContentLoaded', () => {
+    console.log('Sports Extra page loaded, BOOT:', BOOT);
     BOOT_DATA = BOOT;
     renderFolders();
     setupEventListeners();
+    console.log('Event listeners attached');
 });
 
 function setupEventListeners() {
-    document.getElementById('new-folder-btn')?.addEventListener('click', () => {
+    console.log('Setting up event listeners...');
+    const newFolderBtn = document.getElementById('new-folder-btn');
+    console.log('new-folder-btn:', newFolderBtn);
+    newFolderBtn?.addEventListener('click', () => {
+        console.log('New folder button clicked');
         document.getElementById('new-folder-modal').style.display = 'flex';
     });
     document.querySelectorAll('.modal .btn-secondary').forEach(btn => {
         btn.addEventListener('click', (e) => e.target.closest('.modal').style.display = 'none');
     });
-    document.getElementById('create-folder-btn')?.addEventListener('click', createFolder);
+    const createBtn = document.getElementById('create-folder-btn');
+    console.log('create-folder-btn:', createBtn);
+    createBtn?.addEventListener('click', (e) => {
+        console.log('Create folder button clicked!');
+        createFolder();
+    });
     document.querySelectorAll('.modal').forEach(modal => {
         modal.addEventListener('click', (e) => { if (e.target === modal) modal.style.display = 'none'; });
     });
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') document.querySelectorAll('.modal').forEach(m => m.style.display = 'none');
     });
+    console.log('Event listeners attached');
 }
 
 function renderFolders() {
