@@ -60,7 +60,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
         }
     }
 
-    for folder in groups.folders.iter().filter(|folder| folder.category == "SPORT_EXTRA") {
+    for folder in groups.folders.iter().filter(|folder| folder.category == "SPORT_EXTRA" && !crate::lineup::is_adult_group(&folder.path)) {
         if folder.country.is_none() && folders.keys().any(|(name, _)| name == &folder.path) {
             continue;
         }
@@ -96,7 +96,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
     h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab active\">Sports Extra</a><a href=\"sources\" class=\"nav-tab\">Sources</a></nav>");
     h.push_str("<div class=\"tv-layout\">");
     h.push_str("<aside class=\"tv-side\"><h3>Folders</h3><div id=\"folder-list\" class=\"folder-list\"></div><button id=\"new-folder-btn\" class=\"btn-primary\">+ New Folder</button></aside>");
-    h.push_str("<section class=\"tv-main\"><div class=\"tv-head\"><h2>Sports Extra Folders</h2><p>Drag a channel onto another folder, or choose Edit to move it. The channel keeps its country.</p></div><div id=\"folders-container\" class=\"folders-container\"></div></section></div>");
+    h.push_str("<section class=\"tv-main\"><div class=\"tv-head\"><h2>Sports Extra Folders</h2><p>Select a folder to see its channels. Drag a channel onto a folder on the left, or choose Edit to move it. The channel keeps its country.</p></div><div id=\"folders-container\" class=\"folders-container\"></div></section></div>");
 
     h.push_str(r#"<dialog id="unassigned-modal" class="modal-content" aria-labelledby="unassigned-title">
 <form id="unassigned-form">
@@ -153,7 +153,6 @@ fn script_json(value: &Value) -> String {
 const SPORTS_EXTRA_CSS: &str = r#"
 .folders-container {
     display: flex;
-    flex-wrap: wrap;
     gap: 16px;
     padding: 16px;
     min-height: 400px;
@@ -163,8 +162,7 @@ const SPORTS_EXTRA_CSS: &str = r#"
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: 8px;
-    min-width: 300px;
-    max-width: 400px;
+    min-width: 0;
     flex: 1;
     display: flex;
     flex-direction: column;
@@ -277,20 +275,28 @@ const SPORTS_EXTRA_CSS: &str = r#"
     margin: 0;
 }
 
-.folder-list li {
+.folder-list button {
+    width: 100%;
     padding: 8px 12px;
+    text-align: left;
     cursor: pointer;
     border-radius: 4px;
-    transition: background 0.1s;
+    background: transparent;
+    color: inherit;
 }
 
-.folder-list li:hover {
+.folder-list button:hover {
     background: var(--muted);
 }
 
-.folder-list li.active {
+.folder-list button[aria-pressed="true"] {
     background: var(--accent);
     color: var(--accent-foreground);
+}
+
+.folder-list .folder-drop-target {
+    outline: 2px solid var(--accent, Highlight);
+    outline-offset: 2px;
 }
 
 .modal-content {
@@ -393,15 +399,38 @@ function setupEventListeners() {
 }
 
 function renderFolders() {
-    const container = document.getElementById('folders-container');
-    if (!container || !BOOT_DATA) return;
-    const { folders, unassigned } = BOOT_DATA;
-    container.innerHTML = folders.map((folder, index) => folderCard(folder, unassigned, index)).join('');
-    folders.forEach((folder, index) => {
-        const list = document.getElementById(`channel-list-${index}`);
-        if (list) setupDragAndDrop(list.closest('.folder-card'), folder);
+    const list = document.getElementById('folder-list');
+    const { folders } = BOOT_DATA;
+    list.innerHTML = folders.map((folder, index) =>
+        `<button type="button" data-index="${index}" aria-pressed="false">${escapeHtml(folder.name)}
+        (${escapeHtml(folder.country_code === 'UNKNOWN' ? 'Country unassigned' : folder.country_code || 'Any country')})</button>`
+    ).join('');
+    list.querySelectorAll('button').forEach((button, index) => {
+        button.addEventListener('click', () => selectFolder(index));
+        setupDropTarget(button, folders[index]);
     });
-    renderFolderList(folders);
+    const index = folders.findIndex(folder => folderFragment(folder) === window.location.hash);
+    selectFolder(Math.max(0, index));
+}
+
+function folderFragment(folder) {
+    return '#' + encodeURIComponent(JSON.stringify([folder.name, folder.country_code]));
+}
+
+function selectFolder(index) {
+    const container = document.getElementById('folders-container');
+    const { folders, unassigned } = BOOT_DATA;
+    const folder = folders[index];
+    if (!folder) {
+        container.textContent = 'Create a folder to get started.';
+        return;
+    }
+    document.querySelectorAll('#folder-list button').forEach(button => {
+        button.setAttribute('aria-pressed', String(Number(button.dataset.index) === index));
+    });
+    window.history.replaceState(null, '', folderFragment(folder));
+    container.innerHTML = folderCard(folder, unassigned, index);
+    setupDragSource(container, folder);
 }
 
 function folderCard(folder, unassigned, index) {
@@ -451,14 +480,8 @@ function channelItem(ch, folderName, folderIndex, row) {
     `;
 }
 
-function renderFolderList(folders) {
-    const list = document.getElementById('folder-list');
-    if (!list) return;
-    list.innerHTML = folders.map(f => `<li data-folder="${escapeHtml(f.name)}" data-country="${escapeHtml(f.country_code)}">${escapeHtml(f.name)} (${escapeHtml(f.country_code === 'UNKNOWN' ? 'Country unassigned' : f.country_code || 'Any country')})</li>`).join('');
-}
-
-function setupDragAndDrop(card, folder) {
-    card.addEventListener('dragstart', (event) => {
+function setupDragSource(container, folder) {
+    container.ondragstart = (event) => {
         const row = event.target.closest('.channel-item');
         if (!row || channelMovePending) return;
         draggedChannel = {
@@ -468,12 +491,15 @@ function setupDragAndDrop(card, folder) {
         event.dataTransfer.setData('text/plain', row.dataset.channelId);
         event.dataTransfer.effectAllowed = 'move';
         row.classList.add('dragging');
-    });
-    card.addEventListener('dragend', (event) => {
+    };
+    container.ondragend = (event) => {
         event.target.classList.remove('dragging');
         draggedChannel = null;
         document.querySelectorAll('.folder-drop-target').forEach(card => card.classList.remove('folder-drop-target'));
-    });
+    };
+}
+
+function setupDropTarget(card, folder) {
     const canDrop = () => draggedChannel && !channelMovePending
         && draggedChannel.folder.name !== folder.name
         && (!folder.assigned_country || draggedChannel.folder.country_code === folder.assigned_country);

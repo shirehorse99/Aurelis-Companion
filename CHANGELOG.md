@@ -2,6 +2,11 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.20] - 2026-12-05
+
+- Show only the selected Sports Extra folder and accept channel drops on the folder list.
+- Classify adult channel banks as Adult and exclude them from Sports Extra.
+
 ## [0.2.19] - 2026-12-05
 
 - Use country dropdowns in Sports Extra, Channels, and Spreadsheet view.

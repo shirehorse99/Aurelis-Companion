@@ -276,7 +276,20 @@ pub fn aurelis_category_label(cat: aurelis_heuristics::ContentCategory) -> &'sta
     }
 }
 
+pub(crate) fn is_adult_group(name: &str) -> bool {
+    aurelis_heuristics::provider_genre_mapper::map_generic_group(name) == Some(aurelis_heuristics::ContentCategory::Adult)
+}
+
+fn was_reported_as_adult(ch: &ChannelSummary) -> bool {
+    ch.aurelis_category.as_deref().and_then(aurelis_group_key) == Some("ADULT")
+        || ch.original_genre.as_deref().or(ch.genre.as_deref()).is_some_and(is_adult_group)
+        || ch.sports_extra_group.as_deref().is_some_and(is_adult_group)
+}
+
 pub fn resolve_aurelis_category(ch: &ChannelSummary) -> &'static str {
+    if was_reported_as_adult(ch) {
+        return "Adult";
+    }
     if let Some(override_key) = ch.original_genre.as_ref().and_then(|_| ch.genre.as_deref())
         .and_then(|genre| genre.split(',').next()).and_then(aurelis_group_key)
     {
@@ -286,6 +299,9 @@ pub fn resolve_aurelis_category(ch: &ChannelSummary) -> &'static str {
 }
 
 pub fn resolve_automatic_aurelis_category(ch: &ChannelSummary) -> &'static str {
+    if was_reported_as_adult(ch) {
+        return "Adult";
+    }
     if let Some(key) = ch.aurelis_category.as_deref().and_then(aurelis_group_key) {
         return AURELIS_GROUPS.iter().find(|&&(group, _)| group == key).unwrap().1;
     }
@@ -305,6 +321,9 @@ pub fn matches_sports_folder(bank: &str, folder: &str) -> bool {
 
 pub fn matches_category_filter(ch: &ChannelSummary, filter: &str) -> bool {
     if let Some(group) = filter.strip_prefix("AURELIS::").and_then(aurelis_group_key) {
+        if was_reported_as_adult(ch) {
+            return group == "ADULT";
+        }
         if let Some(override_groups) = ch.original_genre.as_ref().and_then(|_| ch.genre.as_deref()) {
             return override_groups.split(',').filter_map(aurelis_group_key).any(|key| key == group);
         }
@@ -539,6 +558,9 @@ pub fn household_category(channel: &ChannelSummary) -> Option<&str> {
 }
 
 pub fn dial_group(channel: &ChannelSummary) -> DialGroup {
+    if was_reported_as_adult(channel) {
+        return DialGroup { country: dial_country(channel.country_code.as_deref()), category: "Adult".to_owned(), folder: None };
+    }
     let folder = channel.sports_extra_group.as_deref().map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned);
     if let Some(key) = household_category(channel) {
         return DialGroup { country: dial_country(channel.country_code.as_deref()), category: key.to_owned(), folder };
@@ -585,6 +607,10 @@ fn effective_channel(ch: &ChannelSummary, row: Option<&ChannelOverride>) -> Chan
         if let Some(folder) = &ov.sports_extra_group {
             effective.sports_extra_group = Some(folder.clone());
         }
+    }
+    if was_reported_as_adult(ch) || was_reported_as_adult(&effective) {
+        effective.aurelis_category = Some("ADULT".to_owned());
+        effective.sports_extra_group = None;
     }
     effective
 }
@@ -1520,7 +1546,7 @@ impl LineupStore {
             }
         }
         // Built-ins first in their own order, then the household's in the order it set.
-        for folder in groups.folders.iter().filter(|folder| folder.category == "SPORT_EXTRA") {
+        for folder in groups.folders.iter().filter(|folder| folder.category == "SPORT_EXTRA" && !is_adult_group(&folder.path)) {
             if let Some(country) = &folder.country {
                 let group = DialGroup {
                     country: country.clone(),
@@ -3152,6 +3178,26 @@ mod tests {
         drop(store);
         let again = LineupStore::new(dir.0.clone(), test_clock(3000));
         assert_eq!(number(&again, "snooker"), Some(2050), "runs once, never undoing a later edit");
+    }
+
+    #[test]
+    fn adult_provider_bank_is_classified_as_adult_even_with_a_sports_extra_override() {
+        let channel: ChannelSummary = serde_json::from_value(serde_json::json!({
+            "id": "adult-1",
+            "name": "Provider channel",
+            "countryCode": "GB",
+            "aurelisCategory": "SPORT_EXTRA",
+            "sportsExtraGroup": "Adult  Section (18+)"
+        })).unwrap();
+        let mut row = ChannelOverride::new(channel.id.clone(), 0);
+        row.category = Some("SPORT_EXTRA".to_owned());
+        row.sports_extra_group = Some("Events/PPV".to_owned());
+
+        let effective = effective_channel(&channel, Some(&row));
+        assert_eq!(dial_group(&effective).category, "Adult");
+        assert!(effective.sports_extra_group.is_none());
+        assert!(matches_category_filter(&effective, "AURELIS::ADULT"));
+        assert!(!matches_category_filter(&effective, "AURELIS::SPORT_EXTRA"));
     }
 
     /// A Sports Extra bank that only the televisions reported (no folder of the household's own).
