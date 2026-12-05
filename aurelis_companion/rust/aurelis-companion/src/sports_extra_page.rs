@@ -435,7 +435,7 @@ function selectFolder(index) {
 
 function folderCard(folder, unassigned, index) {
     const channelsHtml = folder.channels.map((ch, row) => channelItem(ch, folder.name, index, row)).join('');
-    const unassignedCount = unassigned.filter(c => !folder.country_code || c.country_code === folder.country_code).length;
+    const unassignedCount = unassigned.length;
     return `
         <div class="folder-card" data-folder="${escapeHtml(folder.name)}" data-country="${escapeHtml(folder.country_code)}">
             <div class="folder-header">
@@ -571,8 +571,7 @@ function updateAddButton() {
 function drawUnassigned() {
     const search = document.getElementById('unassigned-search').value.trim().toLowerCase();
     const channels = BOOT_DATA.unassigned.filter(channel =>
-        (!unassignedFolder.country_code || channel.country_code === unassignedFolder.country_code)
-        && channel.name.toLowerCase().includes(search));
+        channel.name.toLowerCase().includes(search));
     const list = document.getElementById('unassigned-list');
     const rows = channels.map(channel => {
         const row = document.createElement('label');
@@ -585,7 +584,7 @@ function drawUnassigned() {
             else selectedUnassigned.delete(channel.id);
             updateAddButton();
         });
-        row.append(checkbox, channel.name);
+        row.append(checkbox, channel.name + (channel.country_code && channel.country_code !== 'UNKNOWN' ? ' (' + channel.country_code + ')' : ''));
         return row;
     });
     list.replaceChildren(...(rows.length ? rows : ['No unassigned channels match.']));
@@ -604,7 +603,7 @@ async function addUnassigned(event) {
         const res = await fetch('ui/sports-extra/add-unassigned', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ folder: unassignedFolder.name, channelIds: [...selectedUnassigned] }),
+            body: JSON.stringify({ folder: unassignedFolder.name, country: unassignedFolder.country_code, channelIds: [...selectedUnassigned] }),
         });
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.reason || 'Could not add the selected channels.');
@@ -653,6 +652,7 @@ async function saveFolder(event) {
         });
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.reason || 'Could not save the folder.');
+        if (country.value) window.history.replaceState(null, '', folderFragment({ name: data.folder, country_code: country.value }));
         refreshFolders();
     } catch (cause) {
         error.textContent = cause.message;

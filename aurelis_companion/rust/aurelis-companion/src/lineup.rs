@@ -615,14 +615,17 @@ fn effective_channel(ch: &ChannelSummary, row: Option<&ChannelOverride>) -> Chan
     effective
 }
 
-/// A country assigned to a Sports Extra folder supplies a country only for unclassified channels.
+/// A country assigned to a Sports Extra folder takes priority while a channel belongs to it.
 fn apply_sports_folder_country(channel: &mut ChannelSummary, household: &crate::household_groups::HouseholdGroups) -> bool {
-    if dial_country(channel.country_code.as_deref()) != "UNKNOWN" || resolve_aurelis_category(channel) != "Sports Extra" {
+    if resolve_aurelis_category(channel) != "Sports Extra" {
         return false;
     }
     let Some(country) = channel.sports_extra_group.as_deref().and_then(|path| household.sports_folder_country(path)) else {
         return false;
     };
+    if channel.country_code.as_deref() == Some(country) {
+        return false;
+    }
     channel.country_code = Some(country.to_owned());
     true
 }
@@ -642,6 +645,20 @@ fn channel_dial(channel: Option<&ChannelSummary>, row: Option<&ChannelOverride>)
     let folder = row.and_then(|row| row.sports_extra_group.clone()).filter(|f| !f.trim().is_empty());
     let country = dial_country(row.and_then(|row| row.country_code.as_deref()));
     (DialGroup { country, category, folder }, row.and_then(|row| row.channel_number))
+}
+
+fn projected_channel_dial(
+    channel: Option<&ChannelSummary>,
+    row: Option<&ChannelOverride>,
+    household: &crate::household_groups::HouseholdGroups,
+) -> (DialGroup, Option<i32>) {
+    let (mut group, number) = channel_dial(channel, row);
+    if group.category == "Sports Extra" {
+        if let Some(country) = group.folder.as_deref().and_then(|path| household.sports_folder_country(path)) {
+            group.country = country.to_owned();
+        }
+    }
+    (group, number)
 }
 
 #[path = "lineup_groups.rs"]
@@ -1169,10 +1186,12 @@ impl LineupStore {
         }
         if req.sports_extra_group.is_some() || req.country_code.is_some() || req.category.is_some() {
             let (target, _) = channel_dial(base, Some(&existing));
+            let (source, _) = projected_channel_dial(base, lock.get(&channel_id), &household);
+            let target_country = if req.country_code.is_some() { &target.country } else { &source.country };
             if target.category == "Sports Extra" {
                 if let Some(country) = target.folder.as_deref().and_then(|path| household.sports_folder_country(path)) {
-                    if target.country != "UNKNOWN" && target.country != country {
-                        return Err(format!("That folder is assigned to {country}. Choose a folder for {}.", target.country));
+                    if source.folder != target.folder && target_country != "UNKNOWN" && target_country != country {
+                        return Err(format!("That folder is assigned to {country}. Choose a folder for {target_country}."));
                     }
                 }
             }
@@ -1182,7 +1201,7 @@ impl LineupStore {
         if let Some(position) = req.move_to_position {
             let mut updated = lock.clone();
             updated.insert(channel_id.clone(), existing);
-            Self::move_in_group(&channels, &mut updated, &channel_id, position, now)?;
+            Self::move_in_group(&channels, &mut updated, &channel_id, position, now, &household)?;
             self.persist_overrides(&updated)?;
             let result = updated[&channel_id].clone();
             *lock = updated;
@@ -1191,13 +1210,13 @@ impl LineupStore {
 
         // Checked before the empty-row path: clearing a row back to its provider's number can
         // land it on a dial another channel has since been given.
-        let previous_dial = channel_dial(base, lock.get(&channel_id));
-        let new_dial = channel_dial(base, Some(&existing));
+        let previous_dial = projected_channel_dial(base, lock.get(&channel_id), &household);
+        let new_dial = projected_channel_dial(base, Some(&existing), &household);
         if let (country, Some(number)) = &new_dial {
             if new_dial != previous_dial {
                 let twins = twin_ids(&channels, &lock, &channel_id, Some(&existing));
                 let conflict = channels.keys().chain(lock.keys()).find(|&id| {
-                    id != &channel_id && !twins.contains(id) && channel_dial(channels.get(id), lock.get(id)) == new_dial
+                    id != &channel_id && !twins.contains(id) && projected_channel_dial(channels.get(id), lock.get(id), &household) == new_dial
                 });
                 if let Some(id) = conflict {
                     let name = lock.get(id).and_then(|row| row.display_name.as_deref())
@@ -1249,12 +1268,13 @@ impl LineupStore {
         id: &str,
         position: usize,
         now: i64,
+        household: &crate::household_groups::HouseholdGroups,
     ) -> Result<(), String> {
         let channel = channels.get(id).ok_or("A TV must report this channel before it can be moved.")?;
-        let (country, _) = channel_dial(Some(channel), overrides.get(id));
+        let (country, _) = projected_channel_dial(Some(channel), overrides.get(id), household);
         let mut group: Vec<_> = channels.values().filter_map(|channel| {
             let entry = overrides.get(&channel.id);
-            let (group_country, number) = channel_dial(Some(channel), entry);
+            let (group_country, number) = projected_channel_dial(Some(channel), entry, household);
             (group_country == country).then(|| {
                 let name = entry.and_then(|row| row.display_name.as_deref()).unwrap_or(&channel.name);
                 (channel, number, name.to_owned())
@@ -1274,12 +1294,12 @@ impl LineupStore {
         let pool = dial_pool(&country);
         let mut reserved: HashSet<_> = overrides.iter().filter_map(|(id, row)| {
             if channels.contains_key(id) { return None; }
-            let (group_country, number) = channel_dial(None, Some(row));
+            let (group_country, number) = projected_channel_dial(None, Some(row), household);
             (dial_pool(&group_country) == pool).then_some(number).flatten()
         }).collect();
         // The other folders of a Sports Extra run keep their numbers.
         reserved.extend(channels.values().filter_map(|channel| {
-            let (group_country, number) = channel_dial(Some(channel), overrides.get(&channel.id));
+            let (group_country, number) = projected_channel_dial(Some(channel), overrides.get(&channel.id), household);
             (group_country != country && dial_pool(&group_country) == pool).then_some(number).flatten()
         }));
         let mut slots: BTreeSet<_> = group.iter().filter_map(|(_, number, _)| *number)
@@ -1396,12 +1416,13 @@ impl LineupStore {
 
         let channels = self.channels.lock().unwrap();
         let mut overrides = self.overrides.lock().unwrap();
+        let household = self.household_groups();
         let mut updated = overrides.clone();
         let mut grouped: HashMap<DialGroup, Vec<(&ChannelSummary, Option<i32>, DialGroup)>> = HashMap::new();
         let mut reserved: HashMap<DialGroup, HashSet<i32>> = HashMap::new();
 
         for channel in channels.values() {
-            let (country, number) = channel_dial(Some(channel), overrides.get(&channel.id));
+            let (country, number) = projected_channel_dial(Some(channel), overrides.get(&channel.id), &household);
             if target_country.as_ref().is_some_and(|target| target != &country.country) || req.group.as_deref().is_some_and(|group| {
                 if let Some(folder) = group.strip_prefix("SPORT_EXTRA::") {
                     country.category != "Sports Extra" || !country.folder.as_deref().is_some_and(|bank| matches_sports_folder(bank, folder))
@@ -1432,7 +1453,7 @@ impl LineupStore {
 
         // An override can be entered by ID before any TV has reported that channel.
         for (_, row) in overrides.iter().filter(|(id, _)| !channels.contains_key(*id)) {
-            let (country, number) = channel_dial(None, Some(row));
+            let (country, number) = projected_channel_dial(None, Some(row), &household);
             if let Some(number) = number {
                 reserved.entry(dial_pool(&country)).or_default().insert(number);
             }
@@ -1527,12 +1548,6 @@ impl LineupStore {
             let mut effective = effective_channel(channel, row);
             apply_sports_folder_country(&mut effective, &groups);
             let group = dial_group(&effective);
-            if group.category == "Sports Extra"
-                && group.folder.as_deref().and_then(|path| groups.sports_folder_country(path))
-                    .is_some_and(|country| country != group.country)
-            {
-                continue;
-            }
             let entry = tabs.entry(group.clone()).or_insert_with(|| TabSummary::new(&group));
             // Twins are one row on the page, so one in the count.
             if names.insert((group.clone(), twin_name_key(&effective.name))) {
@@ -1660,17 +1675,18 @@ impl LineupStore {
         let now = (self.wall)();
         let channels = self.channels.lock().unwrap();
         let mut overrides = self.overrides.lock().unwrap();
+        let household = self.household_groups();
         let pool = dial_pool(&group);
         let in_tab_or_twin: HashSet<&str> = in_tab.iter().copied()
             .chain(current.twins.values().flatten().map(|ch| ch.id.as_str())).collect();
         let mut reserved: HashSet<i32> = overrides.iter().filter(|(id, _)| !channels.contains_key(*id))
             .filter_map(|(_, row)| {
-                let (row_group, number) = channel_dial(None, Some(row));
+                let (row_group, number) = projected_channel_dial(None, Some(row), &household);
                 (dial_pool(&row_group) == pool).then_some(number).flatten()
             }).collect();
         // The other folders of a Sports Extra run keep their numbers.
         reserved.extend(channels.values().filter(|ch| !in_tab_or_twin.contains(ch.id.as_str())).filter_map(|channel| {
-            let (row_group, number) = channel_dial(Some(channel), overrides.get(&channel.id));
+            let (row_group, number) = projected_channel_dial(Some(channel), overrides.get(&channel.id), &household);
             (row_group != group && dial_pool(&row_group) == pool).then_some(number).flatten()
         }));
         let mut slots: BTreeSet<i32> = current.channels.iter()
@@ -1803,6 +1819,7 @@ impl LineupStore {
         let now = (self.wall)();
         let channels = self.channels.lock().unwrap();
         let mut overrides = self.overrides.lock().unwrap();
+        let household = self.household_groups();
         let mut updated = overrides.clone();
 
         if let BulkAction::SetGroup { sports_extra_group: Some(ref folder), .. } = req.action {
@@ -1922,7 +1939,7 @@ impl LineupStore {
             let mut seen_dials: HashMap<(DialGroup, i32), String> = HashMap::new();
             let all_ids: BTreeSet<&String> = channels.keys().chain(updated.keys()).collect();
             for id in all_ids {
-                let (group, num) = channel_dial(channels.get(id), updated.get(id));
+                let (group, num) = projected_channel_dial(channels.get(id), updated.get(id), &household);
                 if let Some(number) = num {
                     if let Some(other_id) = seen_dials.insert((group.clone(), number), id.clone()) {
                         let name_a = updated.get(&other_id).and_then(|r| r.display_name.as_deref())
@@ -1976,6 +1993,7 @@ impl LineupStore {
         let now = (self.wall)();
         let channels = self.channels.lock().unwrap();
         let mut overrides = self.overrides.lock().unwrap();
+        let household = self.household_groups();
         let mut updated = if replace {
             HashMap::new()
         } else {
@@ -2028,7 +2046,7 @@ impl LineupStore {
         let mut seen_dials: HashMap<(DialGroup, i32), String> = HashMap::new();
         let all_ids: BTreeSet<&String> = channels.keys().chain(updated.keys()).collect();
         for id in all_ids {
-            let (group, num) = channel_dial(channels.get(id), updated.get(id));
+            let (group, num) = projected_channel_dial(channels.get(id), updated.get(id), &household);
             if let Some(number) = num {
                 if let Some(other_id) = seen_dials.insert((group.clone(), number), id.clone()) {
                     return Err(format!(
@@ -2404,6 +2422,7 @@ pub struct SportsExtraFolderRequest {
 pub struct SportsExtraBulkMoveRequest {
     pub channel_ids: Vec<String>,
     pub folder: String,
+    pub country: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

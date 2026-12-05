@@ -2,6 +2,12 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.21] - 2026-12-05
+
+- Apply a Sports Extra folder country to every channel in the folder.
+- Show all unassigned Sports Extra channels in each folder picker.
+- Fix drop placement in channel ordering and support dragging by the handle on touch screens.
+
 ## [0.2.20] - 2026-12-05
 
 - Show only the selected Sports Extra folder and accept channel drops on the folder list.

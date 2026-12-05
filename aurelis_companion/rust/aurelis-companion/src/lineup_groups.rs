@@ -153,9 +153,7 @@ impl LineupStore {
                     continue;
                 }
                 has_channels = true;
-                if group.country != "UNKNOWN" && country.as_ref().is_some_and(|country| country != &group.country) {
-                    return Err(format!("This folder contains channels from {}. Move them out before assigning a different country.", group.country));
-                }
+                break;
             }
             if !has_channels && !groups.folders_of("SPORT_EXTRA").contains(&path) {
                 return Err("That folder no longer exists. Reload the page.".into());
@@ -166,20 +164,23 @@ impl LineupStore {
     }
 
     /// Adds unassigned Sports Extra channels to a folder in one write.
-    pub fn add_unassigned_sports_channels(&self, path: &str, ids: &[String]) -> Result<usize, String> {
+    pub fn add_unassigned_sports_channels(&self, path: &str, country: Option<&str>, ids: &[String]) -> Result<usize, String> {
         if ids.is_empty() {
             return Err("Select at least one channel.".into());
         }
         let channels = self.channels.lock().unwrap();
         let mut overrides = self.overrides.lock().unwrap();
         let groups = self.household_groups();
-        let country = groups.sports_folder_country(path);
+        let assigned = groups.sports_folder_country(path);
+        let country = country.map(|value| crate::lineup::dial_country(Some(value)))
+            .filter(|value| value != "UNKNOWN");
         let listed = groups.folders_of("SPORT_EXTRA").iter().any(|folder| folder == path);
-        let known = listed || channels.values().any(|channel| {
+        let reported = channels.values().any(|channel| {
             let (group, _) = channel_dial(Some(channel), overrides.get(&channel.id));
             group.category == "Sports Extra" && group.folder.as_deref() == Some(path)
+                && country.as_ref().is_none_or(|country| *country == group.country)
         });
-        if !known {
+        if !listed && !reported {
             return Err("That folder no longer exists. Reload the page.".into());
         }
 
@@ -195,11 +196,13 @@ impl LineupStore {
             if group.category != "Sports Extra" || group.folder.is_some() {
                 return Err("A selected channel is no longer unassigned. Reload the page.".into());
             }
-            if let Some(country) = country.filter(|country| *country != group.country) {
-                return Err(format!("This folder is assigned to {country}."));
-            }
             let row = updated.entry(id.clone()).or_insert_with(|| ChannelOverride::new(id.clone(), now));
             row.sports_extra_group = Some(path.to_owned());
+            if assigned.is_none() {
+                if let Some(country) = &country {
+                    row.country_code = Some(country.clone());
+                }
+            }
             row.updated_at_ms = now;
             added += 1;
         }

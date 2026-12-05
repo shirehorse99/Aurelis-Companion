@@ -950,7 +950,7 @@ async fn ui_sports_extra_add_unassigned(
     if let Err(response) = check_same_origin(&headers) {
         return response;
     }
-    match state.lineup.add_unassigned_sports_channels(req.folder.trim(), &req.channel_ids) {
+    match state.lineup.add_unassigned_sports_channels(req.folder.trim(), req.country.as_deref(), &req.channel_ids) {
         Ok(added) => json_response(StatusCode::OK, serde_json::json!({ "ok": true, "added": added })),
         Err(reason) => json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": reason })),
     }
@@ -1572,13 +1572,17 @@ mod tests {
             Some("US"),
         );
 
+        assert!(state.lineup.tabs().iter().any(|tab| {
+            tab.country == "US" && tab.folder.as_deref() == Some("Test Cup") && tab.count == 0
+        }));
+
         state.lineup.report_channels(serde_json::from_value(serde_json::json!([{
             "id": "foreign-cup", "name": "Foreign Cup", "countryCode": "GB",
             "aurelisCategory": "SPORT_EXTRA", "sportsExtraGroup": "Test Cup"
         }])).unwrap()).unwrap();
         let tabs = state.lineup.tabs();
         assert!(tabs.iter().any(|tab| {
-            tab.country == "US" && tab.folder.as_deref() == Some("Test Cup") && tab.count == 0
+            tab.country == "US" && tab.folder.as_deref() == Some("Test Cup") && tab.count == 1
         }));
         assert!(!tabs.iter().any(|tab| tab.country != "US" && tab.folder.as_deref() == Some("Test Cup")));
 
@@ -1588,7 +1592,7 @@ mod tests {
         assert_eq!(channels_page.status(), StatusCode::OK);
         let html = to_bytes(channels_page.into_body(), 1 << 20).await.unwrap();
         let html = std::str::from_utf8(&html).unwrap();
-        assert!(html.contains(r#""tab":{"count":0,"country":"US","folder":"Test Cup""#));
+        assert!(html.contains(r#""tab":{"count":1,"country":"US","folder":"Test Cup""#));
 
         let mut page = get_req("/sports-extra", None);
         page.headers_mut().insert("x-ingress-path", "/api/hassio_ingress/test".parse().unwrap());
@@ -1602,17 +1606,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sports_extra_folder_country_applies_to_channels_without_a_country() {
+    async fn sports_extra_folder_country_moves_all_channels_and_clearing_restores_source_countries() {
         let state = test_state(test_config());
         state.lineup.report_channels(serde_json::from_value(serde_json::json!([{
             "id": "sports-without-country", "name": "Events 01",
+            "aurelisCategory": "SPORT_EXTRA", "sportsExtraGroup": "Events"
+        }, {
+            "id": "sports-existing-country", "name": "Events 02", "countryCode": "US",
             "aurelisCategory": "SPORT_EXTRA", "sportsExtraGroup": "Events"
         }])).unwrap()).unwrap();
 
         state.lineup.save_sports_folder_country("Events", "UK", false).unwrap();
         let tab = lineup::TabRef { country: "GB".into(), group: "SPORT_EXTRA".into(), folder: Some("Events".into()) };
-        assert_eq!(state.lineup.tab_channels(&tab).unwrap().channels[0].country_code.as_deref(), Some("GB"));
-        assert_eq!(state.lineup.served_lineup().overrides[0].country_code.as_deref(), Some("GB"));
+        let channels = state.lineup.tab_channels(&tab).unwrap().channels;
+        assert_eq!(channels.len(), 2);
+        assert!(channels.iter().all(|channel| channel.country_code.as_deref() == Some("GB")));
+        let served = state.lineup.served_lineup();
+        assert_eq!(served.overrides.len(), 2);
+        assert!(served.overrides.iter().all(|row| row.country_code.as_deref() == Some("GB")));
         assert!(state.lineup.get_override("sports-without-country").is_none());
 
         state.lineup.save_sports_folder_country("Events", "", false).unwrap();
@@ -1628,7 +1639,6 @@ mod tests {
         }])).unwrap()).unwrap();
         state.lineup.save_sports_folder_country("Snooker", "GB", true).unwrap();
         state.lineup.save_sports_folder_country("Baseball", "US", true).unwrap();
-        assert!(state.lineup.save_sports_folder_country("Darts", "US", false).is_err());
         let mismatched_move = state.lineup.save_override(lineup::SaveOverrideRequest {
             channel_id: "test-sport".into(),
             category: Some("SPORT_EXTRA".into()),
@@ -1656,7 +1666,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sports_extra_adds_unassigned_uk_channels_to_a_gb_folder() {
+    async fn sports_extra_adds_unassigned_channels_from_multiple_countries_to_a_gb_folder() {
         let state = Arc::new(test_state(test_config()));
         state.lineup.report_channels(serde_json::from_value(serde_json::json!([
             {"id":"uk1","name":"UK One","countryCode":"UK","aurelisCategory":"SPORT_EXTRA"},
@@ -1667,7 +1677,7 @@ mod tests {
         let mut rejected = Request::post("/ui/sports-extra/add-unassigned")
             .header("x-ingress-path", "/api/hassio_ingress/test")
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"folder":"Test Sports","channelIds":["uk1","us3"]}"#))
+            .body(Body::from(r#"{"folder":"Test Sports","channelIds":["uk1","missing"]}"#))
             .unwrap();
         let ingress = ConnectInfo("172.30.32.2:50000".parse::<SocketAddr>().unwrap());
         rejected.extensions_mut().insert(ingress);
@@ -1678,12 +1688,14 @@ mod tests {
         let mut add = Request::post("/ui/sports-extra/add-unassigned")
             .header("x-ingress-path", "/api/hassio_ingress/test")
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"folder":"Test Sports","channelIds":["uk1","gb2"]}"#))
+            .body(Body::from(r#"{"folder":"Test Sports","country":"GB","channelIds":["uk1","gb2","us3"]}"#))
             .unwrap();
         add.extensions_mut().insert(ingress);
         assert_eq!(app.oneshot(add).await.unwrap().status(), StatusCode::OK);
-        assert_eq!(state.lineup.get_channels().iter()
-            .filter(|channel| channel.sports_extra_group.as_deref() == Some("Test Sports")).count(), 2);
+        let channels = state.lineup.get_channels();
+        assert_eq!(channels.len(), 3);
+        assert!(channels.iter().all(|channel| channel.sports_extra_group.as_deref() == Some("Test Sports")
+            && channel.country_code.as_deref() == Some("GB")));
     }
 
     fn pause_req_from(peer: Option<&str>, origin: Option<&str>, body: &'static str) -> Request<Body> {

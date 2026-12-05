@@ -325,6 +325,19 @@
   }
 
   let dragId = null;
+  const dropAfter = (row, event) => {
+    const bounds = row.getBoundingClientRect();
+    return event.clientY > bounds.top + bounds.height / 2;
+  };
+  function clearDropMarkers() {
+    document.querySelectorAll(".drop-before,.drop-after").forEach((row) => row.classList.remove("drop-before", "drop-after"));
+  }
+  function moveRelative(id, target, after) {
+    const order = ids().filter((candidate) => candidate !== id);
+    const index = order.indexOf(target);
+    if (index >= 0) moveTo(id, index + Number(after));
+  }
+
   function row(c, i, n) {
     const name = el("button", { type: "button", class: "ch-name", title: editor ? "Edit " + c.name : c.name, onclick: editor ? () => toggleEdit(c.id) : null, disabled: !editor },
       c.name);
@@ -347,11 +360,12 @@
         text: "Shown twice on " + c.by,
       }));
     }
-    const li = el("li", { class: "tv-row" + (c.hidden ? " is-hidden" : ""), "data-id": c.id, draggable: editor ? "true" : false },
-      editor ? el("span", { class: "grip", "aria-hidden": "true", text: "⠿" }) : null,
+    const grip = editor ? el("span", { class: "grip", draggable: "true", title: "Drag to reorder", "aria-hidden": "true", text: "⠿" }) : null;
+    const li = el("li", { class: "tv-row" + (c.hidden ? " is-hidden" : ""), "data-id": c.id },
+      grip,
       // Dial numbers are per country: Britain's 101 is not Australia's 101.
       el("span", { class: "dial", text: c.number != null ? ((data.tab && data.tab.country !== "UNKNOWN" ? data.tab.country + " " : "") + c.number) : "–" }),
-      c.logo ? el("img", { class: "ch-logo", src: c.logo, alt: "", loading: "lazy", referrerpolicy: "no-referrer" }) : el("span", { class: "ch-logo" }),
+      c.logo ? el("img", { class: "ch-logo", src: c.logo, alt: "", loading: "lazy", draggable: "false", referrerpolicy: "no-referrer" }) : el("span", { class: "ch-logo" }),
       el("span", { class: "ch-main" }, name, el("span", { class: "ch-meta" }, ...meta)),
     );
     if (editor) {
@@ -361,26 +375,67 @@
         b("▼", "Down one", () => moveTo(c.id, i + 1), i === n - 1),
         b("⋯", "More", () => toggleEdit(c.id), false),
       ));
-      li.addEventListener("dragstart", (e) => { dragId = c.id; li.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", c.id); });
-      li.addEventListener("dragend", () => { li.classList.remove("dragging"); document.querySelectorAll(".drop-before,.drop-after").forEach((x) => x.classList.remove("drop-before", "drop-after")); });
+      li.addEventListener("dragstart", (e) => {
+        if (busy || !e.target.closest(".grip")) {
+          e.preventDefault();
+          return;
+        }
+        dragId = c.id;
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", c.id);
+        li.classList.add("dragging");
+      });
+      li.addEventListener("dragend", () => {
+        dragId = null;
+        li.classList.remove("dragging");
+        clearDropMarkers();
+      });
       li.addEventListener("dragover", (e) => {
-        if (!dragId || dragId === c.id) return;
+        if (!dragId || dragId === c.id || busy) return;
         e.preventDefault();
-        const after = e.offsetY > li.offsetHeight / 2;
+        e.dataTransfer.dropEffect = "move";
+        const after = dropAfter(li, e);
         li.classList.toggle("drop-after", after);
         li.classList.toggle("drop-before", !after);
       });
-      li.addEventListener("dragleave", () => li.classList.remove("drop-before", "drop-after"));
+      li.addEventListener("dragleave", (e) => {
+        if (!li.contains(e.relatedTarget)) li.classList.remove("drop-before", "drop-after");
+      });
       li.addEventListener("drop", (e) => {
         e.preventDefault();
-        if (!dragId || dragId === c.id) return;
-        const after = li.classList.contains("drop-after");
-        const order = ids().filter((x) => x !== dragId);
-        const at = order.indexOf(c.id) + (after ? 1 : 0);
+        if (!dragId || dragId === c.id || busy) return;
         const moving = dragId;
         dragId = null;
-        moveTo(moving, at);
+        clearDropMarkers();
+        moveRelative(moving, c.id, dropAfter(li, e));
       });
+
+      let pointer = null;
+      const touchTarget = (e) => document.elementFromPoint(e.clientX, e.clientY)?.closest(".tv-row[data-id]");
+      grip.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse" || busy || pointer !== null) return;
+        e.preventDefault();
+        pointer = e.pointerId;
+        grip.setPointerCapture(pointer);
+        li.classList.add("dragging");
+      });
+      grip.addEventListener("pointermove", (e) => {
+        if (e.pointerId !== pointer) return;
+        clearDropMarkers();
+        const target = touchTarget(e);
+        if (target && target !== li) target.classList.add(dropAfter(target, e) ? "drop-after" : "drop-before");
+      });
+      const finishTouch = (e) => {
+        if (e.pointerId !== pointer) return;
+        pointer = null;
+        li.classList.remove("dragging");
+        clearDropMarkers();
+        const target = e.type === "pointerup" ? touchTarget(e) : null;
+        if (target && target !== li) moveRelative(c.id, target.dataset.id, dropAfter(target, e));
+      };
+      grip.addEventListener("pointerup", finishTouch);
+      grip.addEventListener("pointercancel", finishTouch);
+      grip.addEventListener("lostpointercapture", finishTouch);
     }
     return li;
   }
