@@ -38,9 +38,9 @@ mod diagnostics;
 mod sports_extra_page;
 mod diagnostics_page;
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Query, Request, State};
 use std::net::SocketAddr;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -195,9 +195,6 @@ fn check_same_origin(headers: &HeaderMap) -> Result<(), Response> {
     if headers.contains_key("x-ingress-path") {
         return Ok(());
     }
-    if origin.is_none_or(|o| o.trim() == "null") {
-        return Ok(());
-    }
     status_page::same_origin_checked(
         header_str(headers, "host"),
         header_str(headers, "x-forwarded-host"),
@@ -206,10 +203,44 @@ fn check_same_origin(headers: &HeaderMap) -> Result<(), Response> {
         header_str(headers, "sec-fetch-site"),
     )
     .map_err(|reason| {
-        eprintln!("ui: refused a change: {reason} (origin {:?}, sec-fetch-site {:?}, via HA panel: {})",
-            origin, header_str(headers, "sec-fetch-site"), headers.contains_key("x-ingress-path"));
+        eprintln!("ui: refused a change: {reason}");
         (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("Refused: {reason}")).into_response()
     })
+}
+
+/// Strip proxy-only headers at the boundary. Only Home Assistant's ingress peer can
+/// establish ingress trust; other clients are evaluated using their own connection.
+async fn protect_request(mut req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(addr)| addr.ip());
+    if !status_page::is_ingress(peer, req.headers().contains_key("x-ingress-path")) {
+        req.headers_mut().remove("x-ingress-path");
+        req.headers_mut().remove("x-forwarded-host");
+    }
+    let path = req.uri().path();
+    let ui_action = path.starts_with("/ui/");
+    let browser_page = matches!(path, "/" | "/lineup" | "/sources" | "/sports-extra" | "/diagnostics" | "/metrics");
+    if (ui_action || browser_page)
+        && peer.is_some_and(|ip| !status_page::is_lineup_editor(Some(ip), req.headers().contains_key("x-ingress-path")))
+    {
+        return (StatusCode::FORBIDDEN, "This Companion answers its home network only.").into_response();
+    }
+    if ((ui_action || path.starts_with("/v1/")) && req.method() != Method::GET && req.method() != Method::HEAD)
+        || req.uri().path() == "/ws/lineup"
+    {
+        if let Err(response) = check_same_origin(req.headers()) {
+            return response;
+        }
+    }
+
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if ui_action || headers.get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/html"))
+    {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {
@@ -1166,6 +1197,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/ui/sports-extra/preview", get(ui_sports_extra_preview))
         .merge(v1)
         .layer(DefaultBodyLimit::max(8 * 1024))
+        .layer(axum::middleware::from_fn(protect_request))
         .layer(axum::middleware::from_fn(tracing_middleware))
         .with_state(state)
 }
@@ -1191,14 +1223,14 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
 async fn tracing_middleware(req: Request, next: Next) -> Response {
     let start = std::time::Instant::now();
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let route = req.extensions().get::<MatchedPath>().cloned();
     let response = next.run(req).await;
     let duration = start.elapsed().as_secs_f64();
     let status = response.status().as_u16();
 
     tracing::info!(
         method = %method,
-        path = %path,
+        path = route.as_ref().map_or("unmatched", MatchedPath::as_str),
         status = status,
         duration_ms = duration * 1000.0,
         "http request"
@@ -1516,6 +1548,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(headers[header::CONTENT_TYPE].to_str().unwrap_or("").starts_with("text/html"));
         assert!(body.contains("<title>Aurelis Companion</title>"));
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
     #[tokio::test]
@@ -1650,6 +1684,30 @@ mod tests {
     /// From this machine, as the operator's own browser would be.
     fn pause_req(origin: Option<&str>, body: &'static str) -> Request<Body> {
         pause_req_from(Some("127.0.0.1:50000"), origin, body)
+    }
+
+    #[tokio::test]
+    async fn non_ingress_requests_cannot_assert_proxy_trust() {
+        let state = Arc::new(test_state(test_config()));
+        let mut req = Request::post("/ui/groups")
+            .header("host", "nuc.local:8765")
+            .header("x-ingress-path", "/api/hassio_ingress/test")
+            .header("x-forwarded-host", "example.invalid")
+            .header("origin", "https://example.invalid")
+            .body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo("192.168.1.25:50000".parse::<SocketAddr>().unwrap()));
+        let response = router(state).oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn browser_mutations_check_fetch_metadata_without_an_origin_header() {
+        let state = Arc::new(test_state(test_config()));
+        let mut req = pause_req(None, "to=pause");
+        req.headers_mut().insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let response = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!state.is_paused());
     }
 
     #[tokio::test]

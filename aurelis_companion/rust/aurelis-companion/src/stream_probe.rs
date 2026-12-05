@@ -264,17 +264,26 @@ pub fn probe_hls_playlist(text: &str) -> Option<(Option<String>, Option<String>)
 
 /// Probes a remote stream URL by requesting the initial chunk and inspecting headers/packets.
 pub async fn probe_stream_url(client: &reqwest::Client, url: &str) -> Result<StreamProbeResult, String> {
+    const PROBE_BYTES: usize = 128 * 1024;
     let req = client.get(url)
+        .timeout(std::time::Duration::from_secs(8))
         .header("User-Agent", "VLC/3.0.18 LibVLC/3.0.18")
         .header("Range", "bytes=0-131071")
         .header("Accept", "*/*");
 
-    let resp = req.send().await.map_err(|e| format!("HTTP probe request failed: {}", crate::guide_store::describe_err(e)))?;
+    let mut resp = req.send().await.map_err(|e| format!("HTTP probe request failed: {}", crate::guide_store::describe_err(e)))?;
     if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(format!("upstream HTTP status {}", resp.status()));
     }
 
-    let bytes = resp.bytes().await.map_err(|e| format!("reading stream probe body failed: {}", crate::guide_store::describe_err(e)))?;
+    let mut bytes = Vec::with_capacity(PROBE_BYTES);
+    while bytes.len() < PROBE_BYTES {
+        let Some(chunk) = resp.chunk().await
+            .map_err(|e| format!("reading stream probe body failed: {}", crate::guide_store::describe_err(e)))?
+        else { break };
+        let remaining = PROBE_BYTES - bytes.len();
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
 
     // Check if body is HLS text
     if let Ok(text) = std::str::from_utf8(&bytes) {

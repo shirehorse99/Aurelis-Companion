@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 pub const NONCE_LIFE_MS: u64 = 10_000;
 pub const NONCE_CAP: usize = 256;
@@ -486,9 +487,10 @@ pub async fn require_household(State(state): State<Arc<AppState>>, req: Request,
     } else {
         AUTH_BODY_LIMIT
     };
-    let raw = match to_bytes(body, limit).await {
-        Ok(b) => b,
-        Err(_) => return Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response(),
+    let raw = match tokio::time::timeout(Duration::from_millis(NONCE_LIFE_MS), to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response(),
+        Err(_) => return Refusal::new(StatusCode::REQUEST_TIMEOUT, "request body timed out").into_response(),
     };
     let path = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| parts.uri.path().to_string());
     let secret = match state.auth.authenticate(

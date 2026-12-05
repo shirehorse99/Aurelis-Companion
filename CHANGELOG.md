@@ -2,6 +2,13 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [0.2.17] - 2026-12-05
+
+- Show the total channel count beside Sports Extra in the Channels view.
+- Tighten browser request checks and restrict the lineup WebSocket to operators.
+- Bound request buffering and stream probes, and keep staging files inside their storage directory.
+- Keep dynamic request paths and Home Assistant URLs out of request logs.
+
 ## [0.2.16] - 2026-12-05
 
 - Remove the duplicate Sports Extra link from Channels navigation.

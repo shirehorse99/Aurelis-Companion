@@ -32,8 +32,11 @@ fn yes_no(v: bool) -> &'static str {
 /// ingress (peer 172.30.32.2 AND an `X-Ingress-Path` header, which a LAN client could forge but
 /// cannot make come from that address) or from this machine itself.
 pub fn is_operator(peer: Option<std::net::IpAddr>, has_ingress_header: bool) -> bool {
-    let Some(ip) = peer.map(|p| p.to_canonical()) else { return false };
-    ip.is_loopback() || (has_ingress_header && ip == std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 30, 32, 2)))
+    peer.is_some_and(|ip| ip.to_canonical().is_loopback()) || is_ingress(peer, has_ingress_header)
+}
+
+pub fn is_ingress(peer: Option<std::net::IpAddr>, has_ingress_header: bool) -> bool {
+    has_ingress_header && peer.map(|ip| ip.to_canonical()) == Some(std::net::Ipv4Addr::new(172, 30, 32, 2).into())
 }
 
 /// Allows editing channel lineups from Home Assistant Ingress or the local private network.
@@ -1175,13 +1178,13 @@ pub fn same_origin(host: Option<&str>, forwarded_host: Option<&str>, origin: Opt
         (None, Some(r)) => r,
     };
     let Some(claimed_host) = authority(claimed) else {
-        return Err(format!("the request's origin '{claimed}' does not name a host"));
+        return Err("the request origin does not name a host".into());
     };
     let ours = [host, forwarded_host];
     if ours.iter().flatten().any(|h| h.trim().eq_ignore_ascii_case(&claimed_host)) {
         Ok(())
     } else {
-        Err(format!("cross-site request refused: origin host {claimed_host} is not this server"))
+        Err("cross-site request refused: origin host is not this server".into())
     }
 }
 

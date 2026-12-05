@@ -212,7 +212,7 @@
         twisty(key, null, label, folders.length > 0),
         el("button", { type: "button", class: "group-item" + (isActive(key, null) ? " active" : "") + (folders.length ? " parent" : ""), "aria-current": isActive(key, null) ? "true" : false, onclick: () => open(key, null),
           title: folders.length ? total + " in all; " + own + " in no folder" : null },
-          el("span", { text: label }), el("span", { class: "count", text: folders.length ? own + " of " + total : String(total) })),
+          el("span", { text: label }), el("span", { class: "count", text: folders.length && key !== "SPORT_EXTRA" ? own + " of " + total : String(total) })),
         ...tools);
       items.push(head);
       options.push(el("option", { value: JSON.stringify([key, ""]), selected: isActive(key, null), text: label + " (" + total + ")" }));

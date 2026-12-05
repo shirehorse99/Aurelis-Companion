@@ -3,17 +3,23 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, State,
     },
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
 };
 use futures_util::{sink::SinkExt, stream::StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use crate::state::AppState;
+
+const MAX_SESSIONS: usize = 16;
+const MAX_MESSAGE: usize = 64 * 1024;
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// WebSocket message types for lineup editor
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +57,6 @@ pub enum LineupWsMessage {
 
 /// WebSocket session state
 struct WsSession {
-    sender: broadcast::Sender<LineupWsMessage>,
     subscribed_channels: Option<Vec<String>>,
 }
 
@@ -59,14 +64,16 @@ struct WsSession {
 pub struct LineupWsManager {
     sessions: Arc<Mutex<HashMap<String, WsSession>>>,
     broadcast_tx: broadcast::Sender<LineupWsMessage>,
+    slots: Arc<Semaphore>,
 }
 
 impl LineupWsManager {
     pub fn new() -> Self {
-        let (broadcast_tx, _) = broadcast::channel(1024);
+        let (broadcast_tx, _) = broadcast::channel(64);
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
+            slots: Arc::new(Semaphore::new(MAX_SESSIONS)),
         }
     }
 
@@ -93,12 +100,11 @@ impl LineupWsManager {
         self.broadcast(LineupWsMessage::NumbersAssigned { count, changes });
     }
 
-    fn register_session(&self, session_id: String, sender: broadcast::Sender<LineupWsMessage>) {
+    fn register_session(&self, session_id: String) {
         let mut sessions = self.sessions.lock().unwrap();
         sessions.insert(
             session_id,
             WsSession {
-                sender,
                 subscribed_channels: None,
             },
         );
@@ -126,11 +132,20 @@ impl Default for LineupWsManager {
 /// Handle WebSocket upgrade for lineup editor
 pub async fn lineup_ws_handler(
     ws: WebSocketUpgrade,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    peer: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    info!(%addr, "Lineup WebSocket connection attempt");
-    ws.on_upgrade(move |socket| handle_lineup_ws(socket, addr, state))
+) -> Response {
+    if !crate::operator_request(Some(peer), &headers) {
+        return (StatusCode::FORBIDDEN, "Open the lineup from Home Assistant.").into_response();
+    }
+    let Ok(permit) = state.lineup_ws_manager.slots.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Too many lineup connections.").into_response();
+    };
+    ws.max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |socket| async move {
+        let _permit = permit;
+        handle_lineup_ws(socket, peer.0, state).await;
+    })
 }
 
 async fn handle_lineup_ws(socket: WebSocket, addr: SocketAddr, state: Arc<AppState>) {
@@ -139,14 +154,14 @@ async fn handle_lineup_ws(socket: WebSocket, addr: SocketAddr, state: Arc<AppSta
 
     let manager = state.lineup_ws_manager();
     let (mut sender, mut receiver) = socket.split();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LineupWsMessage>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<LineupWsMessage>(16);
     let mut broadcast_rx = manager.broadcast_tx.subscribe();
 
     // Register session
-    manager.register_session(session_id.clone(), manager.broadcast_tx.clone());
+    manager.register_session(session_id.clone());
 
     // Send connected confirmation
-    let _ = tx.send(LineupWsMessage::Connected {
+    let _ = tx.try_send(LineupWsMessage::Connected {
         session_id: session_id.clone(),
     });
 
@@ -156,7 +171,7 @@ async fn handle_lineup_ws(socket: WebSocket, addr: SocketAddr, state: Arc<AppSta
             tokio::select! {
                 Some(msg) = rx.recv() => {
                     if let Ok(json) = serde_json::to_string(&msg) {
-                        if sender.send(Message::Text(json)).await.is_err() {
+                        if !matches!(tokio::time::timeout(SEND_TIMEOUT, sender.send(Message::Text(json))).await, Ok(Ok(()))) {
                             break;
                         }
                     }
@@ -164,7 +179,7 @@ async fn handle_lineup_ws(socket: WebSocket, addr: SocketAddr, state: Arc<AppSta
                 Ok(msg) = broadcast_rx.recv() => {
                     // Filter by subscription if needed
                     if let Ok(json) = serde_json::to_string(&msg) {
-                        if sender.send(Message::Text(json)).await.is_err() {
+                        if !matches!(tokio::time::timeout(SEND_TIMEOUT, sender.send(Message::Text(json))).await, Ok(Ok(()))) {
                             break;
                         }
                     }
@@ -175,7 +190,6 @@ async fn handle_lineup_ws(socket: WebSocket, addr: SocketAddr, state: Arc<AppSta
     });
 
     // Task: handle incoming messages from client
-    let state_clone = state.clone();
     let manager_clone = manager.clone();
     let session_id_clone = session_id.clone();
     let mut recv_task = tokio::spawn(async move {
@@ -183,15 +197,15 @@ async fn handle_lineup_ws(socket: WebSocket, addr: SocketAddr, state: Arc<AppSta
             match msg {
                 Ok(Message::Text(text)) => {
                     if let Ok(ws_msg) = serde_json::from_str::<LineupWsMessage>(&text) {
-                        handle_incoming_ws_msg(ws_msg, &state_clone, &manager_clone, &session_id_clone, &tx).await;
+                        handle_incoming_ws_msg(ws_msg, &manager_clone, &session_id_clone, &tx);
                     }
                 }
                 Ok(Message::Close(_)) => {
                     debug!(%session_id_clone, "Client closed connection");
                     break;
                 }
-                Ok(Message::Ping(data)) => {
-                    let _ = tx.send(LineupWsMessage::Pong);
+                Ok(Message::Ping(_)) => {
+                    let _ = tx.try_send(LineupWsMessage::Pong);
                 }
                 Err(e) => {
                     warn!(%session_id_clone, error = %e, "WebSocket error");
@@ -204,8 +218,8 @@ async fn handle_lineup_ws(socket: WebSocket, addr: SocketAddr, state: Arc<AppSta
 
     // Wait for any task to finish
     tokio::select! {
-        _ = (&mut send_task) => {},
-        _ = (&mut recv_task) => {},
+        _ = (&mut send_task) => recv_task.abort(),
+        _ = (&mut recv_task) => send_task.abort(),
     }
 
     // Cleanup
@@ -213,25 +227,24 @@ async fn handle_lineup_ws(socket: WebSocket, addr: SocketAddr, state: Arc<AppSta
     info!(%session_id, "Lineup WebSocket disconnected");
 }
 
-async fn handle_incoming_ws_msg(
+fn handle_incoming_ws_msg(
     msg: LineupWsMessage,
-    state: &Arc<AppState>,
     manager: &LineupWsManager,
     session_id: &str,
-    tx: &tokio::sync::mpsc::UnboundedSender<LineupWsMessage>,
+    tx: &tokio::sync::mpsc::Sender<LineupWsMessage>,
 ) {
     match msg {
         LineupWsMessage::Subscribe { channel_ids } => {
-            let ids = channel_ids.clone();
+            let count = channel_ids.as_ref().map(Vec::len);
             manager.update_subscription(session_id, channel_ids);
-            debug!(%session_id, "Subscribed to channels: {:?}", ids);
+            debug!(%session_id, ?count, "Updated lineup subscription");
         }
         LineupWsMessage::Unsubscribe => {
             manager.update_subscription(session_id, None);
             debug!(%session_id, "Unsubscribed");
         }
         LineupWsMessage::Ping => {
-            let _ = tx.send(LineupWsMessage::Pong);
+            let _ = tx.try_send(LineupWsMessage::Pong);
         }
         LineupWsMessage::SaveOverride { override_data } => {
             // This is an optimistic update - the actual save goes through HTTP
@@ -246,7 +259,7 @@ async fn handle_incoming_ws_msg(
         LineupWsMessage::BulkSaveOverrides { overrides } => {
             manager.broadcast_bulk_overrides_updated(overrides);
         }
-        LineupWsMessage::AssignNumbers { request } => {
+        LineupWsMessage::AssignNumbers { request: _ } => {
             // Broadcast that numbers are being assigned
             // Actual assignment happens via HTTP
         }
@@ -268,9 +281,6 @@ impl AppStateLineupWsExt for AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
-    use axum::http::Request;
-    use tower::ServiceExt;
 
     #[tokio::test]
     async fn test_ws_manager_broadcast() {

@@ -26,6 +26,20 @@ pub const STAGED_FILE: &str = "staged.json";
 pub const DEFAULT_RETENTION_MS: i64 = 7 * 24 * 3600 * 1000; // 7 days
 pub const STREAM_TOKEN_VALIDITY_MS: i64 = 24 * 3600 * 1000; // 24 hours
 
+/// Staged files always live directly under the stage directory.
+fn staged_file_path(dir: &Path, file: &str) -> Option<PathBuf> {
+    let path = Path::new(file);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None)
+            if name == file && path.extension().is_some_and(|ext| ext == "ts") && !file.contains('\\') =>
+        {
+            Some(dir.join(name))
+        }
+        _ => None,
+    }
+}
+
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +114,11 @@ impl StageStore {
                 Ok(text) => match serde_json::from_str::<Vec<StagedEntry>>(&text) {
                     Ok(list) => {
                         let mut m = HashMap::new();
-                        for item in list {
+                        for mut item in list {
+                            if item.status == StageStatus::Downloading {
+                                item.status = StageStatus::Failed;
+                                item.error_message = Some("Interrupted by restart.".into());
+                            }
                             m.insert(item.id.clone(), item);
                         }
                         m
@@ -122,8 +140,7 @@ impl StageStore {
         let mut initial_used = 0u64;
         for item in items_map.values() {
             if item.status == StageStatus::Ready {
-                if let Some(file_name) = &item.file_name {
-                    let p = files.join(file_name);
+                if let Some(p) = item.file_name.as_deref().and_then(|name| staged_file_path(&files, name)) {
                     if let Ok(meta) = std::fs::metadata(p) {
                         initial_used = initial_used.saturating_add(meta.len());
                     }
@@ -182,7 +199,14 @@ impl StageStore {
 
         let now = self.now_ms();
         let expires = req.expires_at_ms.unwrap_or(now + DEFAULT_RETENTION_MS);
-        let id = format!("{}_{}", req.channel_id, req.start_ms);
+        let channel = if req.channel_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) &&
+            req.channel_id.len() <= 120
+        {
+            req.channel_id.clone()
+        } else {
+            crate::stream_relay::url_hash(&req.channel_id)
+        };
+        let id = format!("{channel}_{}", req.start_ms);
         let file_name = format!("{}.ts", id);
 
         let mut lock = self.lock_items();
@@ -220,25 +244,23 @@ impl StageStore {
     }
 
     pub async fn start_download(self: &Arc<Self>, id: String) {
-        let entry = match self.get(&id) {
-            Some(e) => e,
-            None => return,
-        };
-
-        let file_name = match &entry.file_name {
-            Some(f) => f.clone(),
-            None => return,
-        };
-
-        let target_path = self.files_dir.join(&file_name);
-
-        {
+        let (entry, target_path) = {
             let mut lock = self.lock_items();
-            if let Some(e) = lock.get_mut(&id) {
-                e.status = StageStatus::Downloading;
+            let Some(entry) = lock.get_mut(&id) else { return };
+            if entry.status != StageStatus::Queued {
+                return;
             }
+            let Some(path) = entry.file_name.as_deref().and_then(|name| staged_file_path(&self.files_dir, name)) else {
+                entry.status = StageStatus::Failed;
+                entry.error_message = Some("Invalid staging filename.".into());
+                self.persist_locked(&lock);
+                return;
+            };
+            entry.status = StageStatus::Downloading;
+            let started = entry.clone();
             self.persist_locked(&lock);
-        }
+            (started, path)
+        };
 
         let req = self.client.get(&entry.stream_url)
             .header("User-Agent", "VLC/3.0.18 LibVLC/3.0.18")
@@ -291,7 +313,7 @@ impl StageStore {
                     }
                 }
                 Err(e) => {
-                    self.mark_failed(&id, &format!("stream error: {e}"));
+                    self.mark_failed(&id, &format!("stream error: {}", crate::guide_store::describe_err(e)));
                     return;
                 }
             }
@@ -326,10 +348,9 @@ impl StageStore {
         let mut lock = self.lock_items();
         let entry = lock.remove(id).ok_or_else(|| (StatusCode::NOT_FOUND, "item not found".to_string()))?;
 
-        if let Some(f) = entry.file_name {
-            let p = self.files_dir.join(f);
+        if let Some(p) = entry.file_name.as_deref().and_then(|name| staged_file_path(&self.files_dir, name)) {
             if let Ok(meta) = std::fs::metadata(&p) {
-                self.used_bytes.fetch_sub(meta.len(), Ordering::Relaxed);
+                let _ = self.used_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| Some(used.saturating_sub(meta.len())));
             }
             let _ = std::fs::remove_file(p);
         }
@@ -487,7 +508,9 @@ pub async fn stream_route(
         None => return (StatusCode::NOT_FOUND, "staged file missing").into_response(),
     };
 
-    let path = state.stage.files_dir.join(file_name);
+    let Some(path) = staged_file_path(&state.stage.files_dir, &file_name) else {
+        return (StatusCode::NOT_FOUND, "staged file missing").into_response();
+    };
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
         Err(_) => return (StatusCode::NOT_FOUND, "file not found on disk").into_response(),
@@ -616,6 +639,27 @@ mod tests {
         assert_eq!(list[0].id, "bbc1_1000000");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn staging_paths_stay_flat_for_provider_channel_ids() {
+        let dir = crate::household::TempDir::new();
+        let store = StageStore::open(&dir.0, Arc::new(|| 1_000_000));
+        let entry = store.schedule(ScheduleStageRequest {
+            programme_id: "programme".into(),
+            channel_id: "live/103".into(),
+            channel_name: "Channel 103".into(),
+            title: "Programme".into(),
+            description: None,
+            stream_url: "https://example.invalid/catchup/103.ts".into(),
+            start_ms: 1_000_000,
+            duration_sec: 1800,
+            expires_at_ms: None,
+        }).unwrap();
+
+        let path = staged_file_path(&store.files_dir, entry.file_name.as_deref().unwrap()).unwrap();
+        assert_eq!(path.parent(), Some(store.files_dir.as_path()));
+        assert!(staged_file_path(&store.files_dir, "nested/channel.ts").is_none());
     }
 
     #[test]

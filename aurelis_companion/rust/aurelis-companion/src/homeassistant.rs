@@ -397,7 +397,7 @@ impl HaManager {
                 synced_to_ha = match res {
                     Ok(resp) => resp.status().is_success(),
                     Err(e) => {
-                        eprintln!("[HA] Failed to sync state to {target_url}: {e}");
+                        eprintln!("[HA] Failed to sync state: {}", e.without_url());
                         false
                     }
                 };
