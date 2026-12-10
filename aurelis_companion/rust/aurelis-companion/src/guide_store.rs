@@ -433,6 +433,11 @@ impl GuideSources {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Every registered guide's id and name.
+    pub fn all(&self) -> Vec<(String, String)> {
+        self.lock().sources.iter().map(|s| (s.id.clone(), s.name.clone())).collect()
+    }
+
     pub fn source(&self, id: &str) -> Option<Source> {
         self.lock().sources.iter().find(|s| s.id == id).cloned()
     }

@@ -881,6 +881,9 @@ pub fn render_lineup_with_flash(
             h.push_str("<th>Actions</th>");
         }
         h.push_str("</tr></thead><tbody>");
+        if operator {
+            h.push_str(GUIDE_PICK_SCRIPT);
+        }
 
         let mut row_forms = String::new();
         for (idx, ch) in channels.iter().skip(start_idx).take(PER_PAGE).enumerate() {
@@ -973,7 +976,15 @@ pub fn render_lineup_with_flash(
                 if !show_folder_inline && !sports_folders.is_empty() {
                     render_sports_folder_dropdown(&mut h, idx, "", "Keep current folder");
                 }
-                h.push_str("</details></td>");
+                h.push_str("</details>");
+                // The TV guide channel this channel reads, chosen from every guide the Companion
+                // holds (external XMLTV guides included). Blank is automatic matching.
+                let epg_choice = channel_override.as_ref().and_then(|row| row.epg_id.as_deref()).unwrap_or("");
+                let epg_summary = if epg_choice.is_empty() { "TV guide: automatic".to_string() } else { format!("TV guide: {}", escape(epg_choice)) };
+                h.push_str(&format!(
+                    "<details class=\"channel-guide\"><summary>{epg_summary}</summary><input aria-label=\"TV guide channel\" form=\"rows_form\" type=\"text\" list=\"guide-channels\" class=\"guide-pick\" name=\"epg_id__{idx}\" value=\"{}\" placeholder=\"Type to search guide channels\"><small>Leave blank for automatic matching.</small></details></td>",
+                    escape(epg_choice),
+                ));
                 h.push_str("<td data-label=\"Country\">");
                 render_country_dropdown(
                     &mut h,
@@ -1182,6 +1193,15 @@ fn when(ms: i64) -> String {
     let iso = crate::guide_store::iso_utc(ms);
     format!("<time datetime=\"{iso}\">{iso}</time>")
 }
+
+/// Fills the shared guide-channel list the first time a "TV guide" box is opened: thousands of
+/// options are fetched once, not written into every page. A failure is said in the box itself.
+const GUIDE_PICK_SCRIPT: &str = "<datalist id=\"guide-channels\"></datalist><script>(()=>{let asked=false;\
+document.addEventListener('focusin',e=>{if(asked||!e.target.classList||!e.target.classList.contains('guide-pick'))return;asked=true;\
+fetch('ui/guide_channels').then(r=>r.ok?r.json():Promise.reject(r.status)).then(d=>{const l=document.getElementById('guide-channels');\
+for(const c of d.channels){const o=document.createElement('option');o.value=c.id;o.label=c.name+' · '+c.guide;l.appendChild(o);}\
+if(!d.channels.length)e.target.placeholder='No guide channels held yet'+(d.skipped.length?' ('+d.skipped.map(s=>s.guide+': '+s.why).join('; ')+')':'');})\
+.catch(x=>{e.target.placeholder='Guide channels could not be loaded ('+x+')';});});})();</script>";
 
 const LOCAL_TIMES_SCRIPT: &str = "<script>(()=>{const now=new Date();const day=(d)=>d.toDateString();\
 const yest=new Date(now);yest.setDate(now.getDate()-1);\

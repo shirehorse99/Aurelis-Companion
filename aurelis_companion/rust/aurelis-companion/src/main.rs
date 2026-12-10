@@ -1,4 +1,5 @@
 mod ai_jobs;
+mod guide_channels;
 mod ai_runner;
 mod ai_store;
 mod ai_failure;
@@ -461,7 +462,8 @@ fn row_save_request(form: &std::collections::HashMap<String, String>, suffix: &s
         country_code,
         position: None,
         channel_number: num,
-        epg_id: None,
+        // Present only on rows the spreadsheet drew it for; blank clears a chosen guide channel.
+        epg_id: get("epg_id").cloned(),
         hidden,
         updated_at_ms: None,
         logo_url: get("logo_url").cloned(),
@@ -530,6 +532,35 @@ async fn ui_save_channel_override(
 /// changes" (or Enter in any field) saves every row on the page that was changed. Rows are
 /// retried while any save succeeds, so a chain of renumbers (A to 102 while B leaves 102)
 /// lands whatever order the rows were in; a straight swap still needs a spare number.
+/// Every guide channel the Companion holds, for the spreadsheet's per-channel "TV guide" box:
+/// `[{"id", "name", "guide"}]`. A guide that cannot be read is listed in `skipped` with why.
+async fn ui_guide_channels(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "forbidden").into_response();
+    }
+    let guides: Vec<(String, String, std::path::PathBuf)> = state.guides.all().into_iter()
+        .map(|(id, name)| {
+            let body = state.stores.guide.path_of(&guide_store::guide_key(&id));
+            let label = if name.trim().is_empty() { id.clone() } else { name };
+            (id, label, body)
+        })
+        .collect();
+    let built = tokio::task::spawn_blocking(move || {
+        let mut channels = Vec::new();
+        let mut skipped = Vec::new();
+        for (id, label, body) in guides {
+            match guide_channels::channels_of(&body) {
+                Ok(list) => channels.extend(list.into_iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "guide": label}))),
+                Err(why) => skipped.push(serde_json::json!({"guide": label, "why": why, "id": id})),
+            }
+        }
+        serde_json::json!({"channels": channels, "skipped": skipped})
+    })
+    .await
+    .unwrap_or_else(|e| serde_json::json!({"channels": [], "skipped": [{"guide": "all", "why": e.to_string()}]}));
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], built.to_string()).into_response()
+}
+
 async fn ui_save_channel_rows(
     State(state): State<Arc<AppState>>,
     peer: Option<ConnectInfo<SocketAddr>>,
@@ -1181,6 +1212,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/sports-extra", get(sports_extra_view))
         .route("/diagnostics", get(diagnostics_view))
         .route("/sources", get(sources_ui::get))
+        .route("/ui/guide_channels", get(ui_guide_channels))
         .route("/ui/source", post(sources_ui::post).layer(DefaultBodyLimit::max(24 * 1024)))
         .route("/ui/pause", post(pause))
         .route("/ui/unpair", post(ui_unpair))
@@ -1878,6 +1910,19 @@ mod tests {
         req.extensions_mut().insert(ConnectInfo("192.168.1.25:50000".parse::<SocketAddr>().unwrap()));
         let response = router(state).oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn a_spreadsheet_row_carries_its_chosen_guide_channel_and_blank_clears_it() {
+        let mut form = std::collections::HashMap::new();
+        form.insert("channel_id__0".to_string(), "ch1".to_string());
+        form.insert("row_edit__0".to_string(), "1".to_string());
+        form.insert("epg_id__0".to_string(), "bbc1.uk".to_string());
+        assert_eq!(row_save_request(&form, "__0").unwrap().epg_id.as_deref(), Some("bbc1.uk"));
+        form.insert("epg_id__0".to_string(), String::new());
+        assert_eq!(row_save_request(&form, "__0").unwrap().epg_id.as_deref(), Some(""));
+        form.remove("epg_id__0");
+        assert_eq!(row_save_request(&form, "__0").unwrap().epg_id, None, "a row without the box leaves the choice alone");
     }
 
     #[tokio::test]
