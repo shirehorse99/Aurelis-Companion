@@ -728,6 +728,12 @@ pub fn render_lineup_with_flash(
         h.push_str("<label>Import mode <select name=\"import_mode\"><option value=\"merge\">Merge with existing overrides</option><option value=\"replace\">Replace all existing overrides</option></select></label>");
         h.push_str("<button type=\"submit\" class=\"btn-save\">Import Overrides</button>");
         h.push_str("</div></form></div></details>");
+        // The starter list: names, categories, countries and dial numbers only — the arbiter's
+        // starting point on every television, beneath each box's own edits.
+        h.push_str("<details class=\"starter-list\"><summary>Starter channel list</summary><p class=\"job-meta\">Saves each channel's name, category, country and dial number from this lineup — no ids, streams or logins. Televisions use it as their starting point; anything changed on a television still wins.</p>");
+        h.push_str("<div class=\"import-controls\"><form method=\"post\" action=\"ui/starter_save\"><button type=\"submit\" class=\"btn-save\">Save as starter list</button></form>");
+        h.push_str("<a href=\"ui/starter.json\" class=\"btn-secondary\">Download starter list</a>");
+        h.push_str("</div><form method=\"post\" action=\"ui/starter_load\" class=\"import-box\"><label>Paste a starter list file<textarea name=\"starter_json\" rows=\"4\" placeholder='{ \"version\": 1, \"entries\": [...] }'></textarea></label><button type=\"submit\" class=\"btn-save\">Load starter list</button></form></details>");
     }
 
     h.push_str("</section>");

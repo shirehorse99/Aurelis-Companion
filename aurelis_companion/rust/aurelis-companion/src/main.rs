@@ -1,4 +1,5 @@
 mod ai_jobs;
+mod starter;
 mod guide_channels;
 mod ai_runner;
 mod ai_store;
@@ -559,6 +560,65 @@ async fn ui_guide_channels(State(state): State<Arc<AppState>>, peer: Option<Conn
     .await
     .unwrap_or_else(|e| serde_json::json!({"channels": [], "skipped": [{"guide": "all", "why": e.to_string()}]}));
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], built.to_string()).into_response()
+}
+
+/// The starter list for a television: 404 with a reason when none has been saved.
+async fn get_starter(State(state): State<Arc<AppState>>) -> Response {
+    match starter::load(&state.config.data_dir) {
+        Some(list) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], serde_json::to_string(&list).unwrap_or_default()).into_response(),
+        None => (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "no starter list has been saved on the Companion").into_response(),
+    }
+}
+
+async fn ui_starter_download(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "forbidden").into_response();
+    }
+    match starter::load(&state.config.data_dir) {
+        Some(list) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json"), (header::CONTENT_DISPOSITION, "attachment; filename=\"aurelis-starter-channels.json\"")],
+            serde_json::to_string_pretty(&list).unwrap_or_default(),
+        ).into_response(),
+        None => (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "No starter list has been saved yet.").into_response(),
+    }
+}
+
+/// "Save as starter list": the current lineup's names, categories, countries and numbers.
+async fn ui_starter_save(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "forbidden").into_response();
+    }
+    if let Err(resp) = check_same_origin(&headers) { return resp; }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let list = starter::from_lineup(&state.lineup.get_channels(), now);
+    match starter::save(&state.config.data_dir, &list) {
+        Ok(()) => {
+            state.push_job(&format!("lineup: starter list saved, {} channels", list.entries.len()));
+            redirect_with_flash(&state, "../lineup?view=table", state::FlashKind::Success, format!("Starter list saved: {} channels.", list.entries.len()), None)
+        }
+        Err(why) => ui_error_or_redirect(&state, &headers, "../lineup?view=table", format!("Starter list not saved — {why}")),
+    }
+}
+
+/// Loads a starter list file (the body is the file's JSON, sent by the page's script).
+async fn ui_starter_load(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, body: String) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "forbidden").into_response();
+    }
+    if let Err(resp) = check_same_origin(&headers) { return resp; }
+    let form = parse_form(&body);
+    let raw = form.get("starter_json").map(String::as_str).unwrap_or("");
+    let result = serde_json::from_str::<starter::StarterList>(raw)
+        .map_err(|e| format!("not a starter list file ({e})"))
+        .and_then(|list| starter::save(&state.config.data_dir, &list).map(|_| list.entries.len()));
+    match result {
+        Ok(n) => {
+            state.push_job(&format!("lineup: starter list loaded from a file, {n} channels"));
+            redirect_with_flash(&state, "../lineup?view=table", state::FlashKind::Success, format!("Starter list loaded: {n} channels."), None)
+        }
+        Err(why) => ui_error_or_redirect(&state, &headers, "../lineup?view=table", format!("Starter list not loaded — {why}")),
+    }
 }
 
 async fn ui_save_channel_rows(
@@ -1148,6 +1208,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/notifications/poll", get(homeassistant::handle_poll_notifications))
         .route("/v1/notifications/active", get(homeassistant::handle_get_active_notifications))
         .route("/v1/lineup/tv/overrides", get(lineup::handle_get_overrides))
+        .route("/v1/lineup/tv/starter", get(lineup::handle_get_starter))
         .route("/v1/lineup/tv/override", post(lineup::handle_save_override))
         .route("/v1/lineup/tv/override/:channel_id", axum::routing::delete(lineup::handle_delete_override))
         .route("/v1/lineup/tv/channels/report", post(lineup::handle_report_channels))
@@ -1190,6 +1251,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/lineup/override", post(lineup::handle_save_override))
         .route("/v1/lineup/override/:channel_id", axum::routing::delete(lineup::handle_delete_override))
         .route("/v1/lineup/channels", get(lineup::handle_get_channels))
+        .route("/v1/lineup/starter", get(get_starter))
         .route("/v1/lineup/channels/report", post(lineup::handle_report_channels))
         .route("/v1/lineup/assign_numbers", post(lineup::handle_assign_numbers))
         // Diagnostics endpoints (require household auth)
@@ -1213,6 +1275,9 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/diagnostics", get(diagnostics_view))
         .route("/sources", get(sources_ui::get))
         .route("/ui/guide_channels", get(ui_guide_channels))
+        .route("/ui/starter.json", get(ui_starter_download))
+        .route("/ui/starter_save", post(ui_starter_save))
+        .route("/ui/starter_load", post(ui_starter_load).layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
         .route("/ui/source", post(sources_ui::post).layer(DefaultBodyLimit::max(24 * 1024)))
         .route("/ui/pause", post(pause))
         .route("/ui/unpair", post(ui_unpair))

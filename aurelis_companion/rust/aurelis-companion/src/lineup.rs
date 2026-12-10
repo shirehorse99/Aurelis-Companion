@@ -2251,6 +2251,16 @@ fn etag_matches(if_none_match: &str, current: &str) -> bool {
     })
 }
 
+/// The starter list for a television, sealed like the overrides; `{"entries": []}` with a
+/// `reason` when none has been saved.
+pub async fn handle_get_starter(State(state): State<Arc<AppState>>, session: Option<Extension<Session>>) -> Response {
+    let body = match crate::starter::load(&state.config.data_dir) {
+        Some(list) => serde_json::to_value(&list).unwrap_or_else(|_| serde_json::json!({"version": 1, "entries": []})),
+        None => serde_json::json!({"version": 1, "savedAtMs": 0, "entries": [], "reason": "no starter list has been saved on the Companion"}),
+    };
+    lineup_reply(session.as_ref().map(|s| &s.0), StatusCode::OK, body)
+}
+
 pub async fn handle_get_overrides(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
