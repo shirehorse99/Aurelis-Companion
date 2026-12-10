@@ -231,6 +231,7 @@ pub const AURELIS_GROUPS: &[(&str, &str)] = &[
     ("INTERNATIONAL", "International"),
     ("REGIONAL", "Regional"),
     ("OTHERS", "Others"),
+    ("TV_EXTRA", "TV Extra"),
     ("ADULT", "Adult"),
     ("HIDDEN", "Remove from groups"),
 ];
@@ -1371,6 +1372,7 @@ impl LineupStore {
         let now = (self.wall)();
         let mut lock = self.channels.lock().unwrap();
         let mut updated = 0;
+        let mut seen = std::collections::HashSet::new();
         for mut ch in channels {
             let id = ch.id.trim().to_string();
             if id.is_empty() {
@@ -1386,8 +1388,24 @@ impl LineupStore {
                     ch.sports_extra_group = previous.sports_extra_group.clone();
                 }
             }
+            seen.insert(id.clone());
             lock.insert(id, ch);
             updated += 1;
+        }
+        // A television sends its whole lineup in one report. A channel it reported last time and
+        // left out now is gone from it (an id the lineup no longer builds): kept for 21 days, the
+        // old and new ids of the same channels piled up and the editor counted over 7,000 channels
+        // for a lineup of about 5,000 (owner, 10 Dec 2026). Channels another television reported
+        // stay; an override stays either way.
+        if let Some(reporter) = reporter {
+            if !seen.is_empty() {
+                let before = lock.len();
+                lock.retain(|id, ch| seen.contains(id) || ch.reported_by.as_deref() != Some(reporter));
+                let gone = before - lock.len();
+                if gone > 0 {
+                    eprintln!("lineup: {gone} channels '{reporter}' no longer reports left the editor");
+                }
+            }
         }
         // A channel no television has reported for three weeks has gone from every lineup (an
         // old box, a provider's renamed event channel): it leaves the editor. Its override, if
@@ -3009,6 +3027,35 @@ mod tests {
         assert_eq!(list2[0].name, "Sky Sports Main Event");
         assert_eq!(list2[0].channel_number, Some(401));
         assert_eq!(list2[0].original_name, Some("Sky Sports ME UK FHD".into()));
+    }
+
+    #[test]
+    fn a_tv_extra_channel_is_dialled_in_tv_extra() {
+        let ch = ChannelSummary {
+            id: "x".into(), name: "24/7: 30 Rock".into(), original_name: None, original_genre: None,
+            genre: Some("24/7 MOVIES & SERIES".into()), country_code: Some("GB".into()), channel_number: Some(178),
+            source_id: None, source_type: None, logo_url: None, hidden: None, updated_at_ms: 0,
+            aurelis_category: Some("TV_EXTRA".into()), sports_extra_group: None, reported_by: None,
+        };
+        assert_eq!(dial_group(&ch).category, "TV Extra");
+    }
+
+    #[test]
+    fn a_report_drops_the_channels_that_television_no_longer_has() {
+        let dir = temp_test_dir();
+        let store = LineupStore::new(dir.0.clone(), test_clock(1000));
+        let ch = |id: &str| ChannelSummary {
+            id: id.into(), name: id.into(), original_name: None, original_genre: None, genre: None,
+            country_code: Some("GB".into()), channel_number: None, source_id: None, source_type: None,
+            logo_url: None, hidden: None, updated_at_ms: 0, aurelis_category: None,
+            sports_extra_group: None, reported_by: None,
+        };
+        store.report_channels_from(vec![ch("old_id"), ch("kept")], Some("Lounge")).unwrap();
+        store.report_channels_from(vec![ch("other_box")], Some("Bedroom")).unwrap();
+        store.report_channels_from(vec![ch("new_id"), ch("kept")], Some("Lounge")).unwrap();
+        let mut ids: Vec<String> = store.get_channels().into_iter().map(|c| c.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["kept", "new_id", "other_box"]);
     }
 
     #[test]
