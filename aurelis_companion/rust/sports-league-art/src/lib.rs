@@ -100,7 +100,11 @@ pub fn guess_sport_from_title(title: &str) -> Option<String> {
     if t.contains("rugby") {
         return Some("Rugby".into());
     }
-    if t.contains("cricket") {
+    // A cricket competition rarely says "cricket": "ICC Women's T20 World Cup" fell through to
+    // "world cup" and was called football (.246, 9 Dec 2026). Mirrors the Kotlin twin.
+    if t.contains("cricket") || t.contains("t20") || t.starts_with("icc ") || t.contains(" icc ")
+        || t.contains("test match") || t.contains("the ashes")
+    {
         return Some("Cricket".into());
     }
     if t.contains("evian") || (t.contains("lpga") && t.contains("golf")) {
@@ -1327,5 +1331,18 @@ mod formula_one_kickboxing_tests {
         assert!(!sports_agree("Motorsport", "Fighting"));
         assert!(sports_agree("Kabaddi", "Kabaddi"));
         assert!(!sports_agree("Kabaddi", "Curling"));
+    }
+}
+
+#[cfg(test)]
+mod cricket_guess_tests {
+    use super::guess_sport_from_title;
+
+    #[test]
+    fn a_t20_world_cup_is_cricket_not_football() {
+        assert_eq!(guess_sport_from_title("ICC Women's T20 World Cup").as_deref(), Some("Cricket"));
+        assert_eq!(guess_sport_from_title("The Ashes: Day 2").as_deref(), Some("Cricket"));
+        assert_eq!(guess_sport_from_title("FIFA World Cup").as_deref(), Some("Soccer"));
+        assert_eq!(guess_sport_from_title("Licc Valley Cup").as_deref(), None);
     }
 }
