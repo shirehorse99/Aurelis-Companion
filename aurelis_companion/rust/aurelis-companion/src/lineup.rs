@@ -1382,6 +1382,11 @@ impl LineupStore {
             // Reported now, whatever the sender stamped: the age-out below reads this.
             ch.updated_at_ms = now;
             ch.reported_by = reporter.map(str::to_owned);
+            // A television's logo cache is a path on that television (`file:///data/user/0/…`):
+            // a browser here can never load it, so it is not kept as the channel's logo.
+            if ch.logo_url.as_deref().is_some_and(|l| !is_valid_logo_url(l)) {
+                ch.logo_url = None;
+            }
             if let Some(previous) = lock.get(&id) {
                 if ch.aurelis_category.is_none() {
                     ch.aurelis_category = previous.aurelis_category.clone();
@@ -4109,5 +4114,24 @@ mod tests {
         let ch3 = store3.get_override("ch3").unwrap();
         assert_eq!(ch3.channel_number, Some(200));
     }
-}
 
+    #[test]
+    fn a_reported_logo_that_is_a_path_on_the_television_is_not_kept() {
+        let dir = temp_test_dir();
+        let store = LineupStore::new(dir.0.clone(), test_clock(1000));
+        let ch = |id: &str, logo: &str| ChannelSummary {
+            id: id.into(), name: id.into(), original_name: None, original_genre: None, genre: None,
+            country_code: Some("GB".into()), channel_number: None, source_id: None, source_type: None,
+            logo_url: Some(logo.into()), hidden: None, updated_at_ms: 0, aurelis_category: None,
+            sports_extra_group: None, reported_by: None,
+        };
+        store.report_channels_from(vec![
+            ch("trt", "file:///data/user/0/com.aurelis.tv/files/logo_cache/x.img"),
+            ch("bbc", "https://example.org/bbc.png"),
+        ], Some("Lounge")).unwrap();
+        let all = store.get_channels();
+        let logo = |id: &str| all.iter().find(|c| c.id == id).unwrap().logo_url.clone();
+        assert_eq!(logo("trt"), None);
+        assert_eq!(logo("bbc").as_deref(), Some("https://example.org/bbc.png"));
+    }
+}
