@@ -415,6 +415,18 @@ fn render_sports_folder_dropdown(out: &mut String, index: usize, selected: &str,
     out.push_str("</select>");
 }
 
+/// A category's name for the drop-down: a household category's own name, else the built-in label.
+fn category_name(key: &str) -> String {
+    HOUSEHOLD_NAMES.with(|n| n.borrow().iter().find(|(k, _)| k == key).map(|(_, name)| name.clone()))
+        .unwrap_or_else(|| crate::lineup::group_label(key).to_owned())
+}
+
+thread_local! {
+    static HOUSEHOLD_NAMES: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The household's folders as (category, path), set while a page renders.
+    static HOUSEHOLD_FOLDERS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn render_group_dropdown(
     out: &mut String,
     form: &str,
@@ -425,6 +437,8 @@ fn render_group_dropdown(
     sports_folders: &std::collections::BTreeSet<String>,
     include_sports_folders: bool,
 ) {
+    let selected_folder = selected_folder.filter(|folder| !folder.is_empty());
+    let household = HOUSEHOLD_FOLDERS.with(|h| h.borrow().clone());
     let keys = selected.map(|value| {
         value.split(',').filter_map(crate::lineup::aurelis_group_key).collect::<Vec<_>>().join(",")
     }).unwrap_or_default();
@@ -438,6 +452,22 @@ fn render_group_dropdown(
         let selected = if key == keys && selected_folder.is_none() { " selected" } else { "" };
         out.push_str(&format!("<option value=\"{key}\"{selected}>{label}</option>"));
     }
+    // Every category's own folders (owner, 11 Dec 2026: "sub folders cant be selected as an aurelis
+    // group"). Few, so every drop-down lists them; Sports Extra's provider folders follow below.
+    let mut listed_selected = false;
+    let mut last_category = String::new();
+    for (category, path) in household.iter().filter(|(c, _)| c != "SPORT_EXTRA" || !include_sports_folders) {
+        if *category != last_category {
+            if !last_category.is_empty() { out.push_str("</optgroup>"); }
+            out.push_str(&format!("<optgroup label=\"{} folders\">", escape(&category_name(category))));
+            last_category = category.clone();
+        }
+        let chosen = keys == *category && selected_folder == Some(path.as_str());
+        listed_selected |= chosen;
+        out.push_str(&format!("<option value=\"{}::{}\"{}>{}</option>",
+            escape(category), escape(path), if chosen { " selected" } else { "" }, escape(&path.replace("::", " / "))));
+    }
+    if !last_category.is_empty() { out.push_str("</optgroup>"); }
     if include_sports_folders && !sports_folders.is_empty() {
         out.push_str("<optgroup label=\"Sports Extra folders\">");
         for folder in sports_folders {
@@ -446,11 +476,13 @@ fn render_group_dropdown(
                 escape(folder), escape(&sports_folder_label(folder))));
         }
         out.push_str("</optgroup>");
-    } else if let Some(folder) = selected_folder {
-        // Keep the channel's currently assigned Sports Extra folder selected without repeating all folders per row.
+    } else if let Some(folder) = selected_folder.filter(|_| !listed_selected) {
+        // Keep the channel's current folder selected without repeating every provider folder per row.
+        let category = if keys.is_empty() || keys.contains(',') { "SPORT_EXTRA" } else { keys.as_str() };
         out.push_str(&format!(
-            "<option value=\"SPORT_EXTRA::{}\" selected>Sports Extra / {}</option>",
-            escape(folder), escape(&sports_folder_label(folder))
+            "<option value=\"{}::{}\" selected>{} / {}</option>",
+            escape(category), escape(folder),
+            escape(&category_name(category)), escape(&sports_folder_label(folder))
         ));
     }
     out.push_str("</select>");
@@ -504,6 +536,15 @@ pub fn render_lineup_with_flash(
     let country_val = query.country.as_deref().map(str::trim).filter(|value| !value.is_empty())
         .map(|value| crate::lineup::dial_country(Some(value))).unwrap_or_default();
     let groups = lineup.household_groups();
+    HOUSEHOLD_FOLDERS.with(|h| {
+        let mut all: Vec<(String, String)> = groups.folders.iter()
+            .filter(|f| !crate::lineup::is_adult_group(&f.path))
+            .map(|f| (f.category.clone(), f.path.clone())).collect();
+        all.sort_by(|a, b| (a.0.as_str(), a.1.to_lowercase()).cmp(&(b.0.as_str(), b.1.to_lowercase())));
+        all.dedup();
+        *h.borrow_mut() = all;
+    });
+    HOUSEHOLD_NAMES.with(|n| *n.borrow_mut() = groups.categories.iter().map(|c| (c.key.clone(), c.name.clone())).collect());
 
     let mut countries = std::collections::BTreeSet::new();
     let mut categories = std::collections::BTreeSet::new();

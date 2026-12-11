@@ -423,6 +423,10 @@ fn row_save_request(form: &std::collections::HashMap<String, String>, suffix: &s
                 };
                 sports_extra_group = Some(effective_folder);
                 Some("SPORT_EXTRA".into())
+            } else if let Some((key, folder)) = value.split_once("::").and_then(|(k, f)| lineup::folder_category_key(k).map(|k| (k, f))) {
+                // A folder of any category ("TV_EXTRA::Christmas", "HC_3::Kids").
+                sports_extra_group = Some(folder.to_owned());
+                Some(key)
             } else if let Some(groups) = value.split(',').map(lineup::aurelis_group_key).collect::<Option<Vec<_>>>() {
                 let joined = groups.join(",");
                 if joined == "SPORT_EXTRA" {
@@ -857,6 +861,14 @@ async fn ui_bulk_channel_override(
                         sports_extra_group: Some(folder.to_owned()),
                     },
                     "moved to Sports Extra folder",
+                )
+            } else if let Some((key, folder)) = val.split_once("::").and_then(|(k, f)| lineup::folder_category_key(k).map(|k| (k, f))) {
+                (
+                    lineup::BulkAction::SetGroup {
+                        category: Some(key),
+                        sports_extra_group: Some(folder.to_owned()),
+                    },
+                    "moved to folder",
                 )
             } else if let Some(key) = lineup::aurelis_group_key(val) {
                 (

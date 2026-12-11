@@ -249,6 +249,13 @@ pub fn aurelis_group_key(value: &str) -> Option<&'static str> {
     })
 }
 
+/// The category part of a folder choice: a built-in group key, or a household key ("HC_3") as is.
+pub fn folder_category_key(value: &str) -> Option<String> {
+    let value = value.trim();
+    let household = value.strip_prefix("HC_").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if household { Some(value.to_owned()) } else { aurelis_group_key(value).map(str::to_owned) }
+}
+
 /// The display label for an Aurelis group key ("DOCUMENTARIES" -> "Documentaries").
 pub fn group_label(key: &str) -> &'static str {
     AURELIS_GROUPS.iter().find(|&&(k, _)| k == key).map_or("Others", |&(_, label)| label)

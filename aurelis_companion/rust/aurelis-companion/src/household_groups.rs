@@ -342,6 +342,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_folder_choice_names_its_category() {
+        assert_eq!(crate::lineup::folder_category_key("TV_EXTRA").as_deref(), Some("TV_EXTRA"));
+        assert_eq!(crate::lineup::folder_category_key("HC_3").as_deref(), Some("HC_3"));
+        assert_eq!(crate::lineup::folder_category_key("HC_"), None);
+        assert_eq!(crate::lineup::folder_category_key("Nonsense"), None);
+    }
+
+    #[test]
     fn folder_order_is_kept_per_category_and_country_and_follows_renames() {
         let mut g = HouseholdGroups::default();
         g.add_folder("TV_EXTRA", None, "Zeta").unwrap();

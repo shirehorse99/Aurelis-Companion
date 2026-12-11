@@ -2,6 +2,10 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.36 — 11 Dec 2026
+- Spreadsheet page: every category's own folders (TV Extra, Sports Extra, the household's categories)
+  can be chosen as a channel's Aurelis group, on each row and in Apply to selected.
+
 ## 0.2.35 — 11 Dec 2026
 - Channels page: Sports Extra and TV Extra take folders of your own, like any other category: add,
   rename and delete them, and a folder inside a folder.
