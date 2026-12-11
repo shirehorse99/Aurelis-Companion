@@ -140,11 +140,12 @@ async fn lineup_view(State(state): State<Arc<AppState>>, peer: Option<ConnectInf
 }
 
 /// Sports Extra dedicated page with drag-and-drop folder management.
-async fn sports_extra_view(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Response {
+async fn sports_extra_view(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
     if !lineup_editor_request(peer, &headers) {
         return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Sports Extra management is only available from Home Assistant or this machine").into_response();
     }
-    let page = sports_extra_page::render(&state.page_view(), &state.lineup, true);
+    let category = lineup::folder_page_category(q.get("category").map(String::as_str));
+    let page = sports_extra_page::render(&state.page_view(), &state.lineup, true, &category);
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
 }
 
@@ -994,14 +995,15 @@ async fn ui_sports_extra_folder(
         return response;
     }
 
+    let category = lineup::folder_page_category(req.category.as_deref());
     let result = if req.delete {
-        state.lineup.delete_household_folder("SPORT_EXTRA", folder)
+        state.lineup.delete_household_folder(&category, folder)
             .map(|change| serde_json::json!({ "ok": true, "deleted": true, "affected": change.moved }))
     } else if let Some(new_name) = req.new_name {
-        state.lineup.rename_household_folder("SPORT_EXTRA", folder, &new_name)
+        state.lineup.rename_household_folder(&category, folder, &new_name)
             .map(|change| serde_json::json!({ "ok": true, "renamed": true, "affected": change.moved }))
     } else {
-        state.lineup.save_sports_folder_country(folder, &req.country, !req.assign_country)
+        state.lineup.save_folder_country(&category, folder, &req.country, !req.assign_country)
             .map(|path| serde_json::json!({ "ok": true, "folder": path }))
     };
     match result {
@@ -1053,6 +1055,8 @@ async fn ui_sports_extra_bulk_move(
 
 #[derive(serde::Deserialize)]
 struct SportsFolderOrder {
+    #[serde(default)]
+    category: Option<String>,
     country: String,
     folders: Vec<String>,
 }
@@ -1069,7 +1073,8 @@ async fn ui_sports_extra_folder_order(
     if let Err(response) = check_same_origin(&headers) {
         return response;
     }
-    match state.lineup.save_sports_folder_order(&req.country, req.folders) {
+    let category = lineup::folder_page_category(req.category.as_deref());
+    match state.lineup.save_category_folder_order(&category, &req.country, req.folders) {
         Ok(()) => json_response(StatusCode::OK, serde_json::json!({ "ok": true })),
         Err(reason) => json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": reason })),
     }
@@ -1087,7 +1092,8 @@ async fn ui_sports_extra_add_unassigned(
     if let Err(response) = check_same_origin(&headers) {
         return response;
     }
-    match state.lineup.add_unassigned_sports_channels(req.folder.trim(), req.country.as_deref(), &req.channel_ids) {
+    let category = lineup::folder_page_category(req.category.as_deref());
+    match state.lineup.add_unassigned_channels(&category, req.folder.trim(), req.country.as_deref(), &req.channel_ids) {
         Ok(added) => json_response(StatusCode::OK, serde_json::json!({ "ok": true, "added": added })),
         Err(reason) => json_response(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": reason })),
     }
@@ -1900,6 +1906,28 @@ mod tests {
 
         state.lineup.save_sports_folder_country("Events", "", false).unwrap();
         assert!(state.lineup.served_lineup().overrides.is_empty());
+    }
+
+    /// Owner, 11 Dec 2026: "usa would have a latino folder but no uk".
+    #[tokio::test]
+    async fn a_tv_extra_folder_given_a_country_is_listed_only_there() {
+        let state = test_state(test_config());
+        state.lineup.report_channels(serde_json::from_value(serde_json::json!([
+            {"id":"lat1","name":"Latino Uno","countryCode":"GB","aurelisCategory":"TV_EXTRA"},
+            {"id":"lat2","name":"Latino Dos","countryCode":"US","aurelisCategory":"TV_EXTRA"},
+            {"id":"gb1","name":"UK Extra","countryCode":"GB","aurelisCategory":"TV_EXTRA"}
+        ])).unwrap()).unwrap();
+        state.lineup.save_folder_country("TV_EXTRA", "Latino", "US", true).unwrap();
+        assert_eq!(state.lineup.add_unassigned_channels("TV_EXTRA", "Latino", None, &["lat1".into(), "lat2".into()]).unwrap(), 2);
+        let tabs = state.lineup.tabs();
+        let latino: Vec<_> = tabs.iter().filter(|t| t.folder.as_deref() == Some("Latino")).map(|t| t.country.as_str()).collect();
+        assert_eq!(latino, vec!["US"]);
+        let tab = lineup::TabRef { country: "US".into(), group: "TV_EXTRA".into(), folder: Some("Latino".into()) };
+        assert_eq!(state.lineup.tab_channels(&tab).unwrap().channels.len(), 2);
+        state.lineup.save_folder_country("TV_EXTRA", "Comedy", "GB", true).unwrap();
+        state.lineup.save_category_folder_order("GB", "GB", vec![]).unwrap_err();
+        let html = sports_extra_page::render(&state.page_view(), &state.lineup, true, "TV_EXTRA");
+        assert!(html.contains("Latino") && html.contains("\"category\":\"TV_EXTRA\""));
     }
 
     #[tokio::test]

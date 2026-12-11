@@ -26,14 +26,17 @@ struct ChannelData {
 
 const PRODUCT_NAME: &str = "Aurelis Companion";
 
-pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
+pub fn render(_view: &PageView, store: &LineupStore, _editor: bool, category: &str) -> String {
     let channels = store.get_channels();
     let groups = store.household_groups();
+    let dial_label = crate::lineup::dial_label_of_key(category).unwrap_or_else(|| "Sports Extra".into());
+    let title = groups.category(category).map(|c| c.name.clone())
+        .unwrap_or_else(|| crate::lineup::group_label(category).to_owned());
 
     let mut folders: HashMap<(String, String), FolderData> = HashMap::new();
     let mut unassigned: Vec<ChannelData> = Vec::new();
 
-    for ch in channels.into_iter().filter(|ch| matches_category_filter(ch, "AURELIS::SPORT_EXTRA")) {
+    for ch in channels.into_iter().filter(|ch| !crate::lineup::is_reported_adult(ch) && crate::lineup::dial_group_category(ch) == dial_label) {
         let folder_name = ch.sports_extra_group.as_deref().map(|f| f.trim()).filter(|f| !f.is_empty());
         let country_code = dial_country(ch.country_code.as_deref());
 
@@ -50,7 +53,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
             let entry = folders.entry(key).or_insert_with(|| FolderData {
                 name: folder.to_string(),
                 country_code: country_code.clone(),
-                assigned_country: groups.sports_folder_country(folder).map(str::to_owned),
+                assigned_country: groups.folder_country(category, folder).map(str::to_owned),
                 channels: Vec::new(),
                 next_number: 1101,
             });
@@ -60,7 +63,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
         }
     }
 
-    for folder in groups.folders.iter().filter(|folder| folder.category == "SPORT_EXTRA" && !crate::lineup::is_adult_group(&folder.path)) {
+    for folder in groups.folders.iter().filter(|folder| folder.category == category && !crate::lineup::is_adult_group(&folder.path)) {
         if folder.country.is_none() && folders.keys().any(|(name, _)| name == &folder.path) {
             continue;
         }
@@ -83,23 +86,33 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
 
     let mut folders_vec: Vec<FolderData> = folders.into_values().collect();
     folders_vec.sort_by(|a, b| a.country_code.cmp(&b.country_code)
-        .then_with(|| groups.sports_folder_rank(&a.country_code, &a.name)
-            .cmp(&groups.sports_folder_rank(&b.country_code, &b.name)))
+        .then_with(|| groups.folder_rank(category, &a.country_code, &a.name)
+            .cmp(&groups.folder_rank(category, &b.country_code, &b.name)))
         .then_with(|| a.name.cmp(&b.name)));
 
     let mut h = String::new();
     h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
     h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    h.push_str(&format!("<title>Sports Extra - {PRODUCT_NAME}</title><style>"));
+    h.push_str(&format!("<title>{} folders - {PRODUCT_NAME}</title><style>", esc(&title)));
     h.push_str(include_str!("status_page.css"));
     h.push_str(include_str!("lineup_tv.css"));
     h.push_str(SPORTS_EXTRA_CSS);
     h.push_str("</style></head><body><main class=\"tv-page\">");
-    h.push_str(&format!("<h1>{PRODUCT_NAME} - Sports Extra</h1>"));
-    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab active\">Sports Extra</a><a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a></nav>");
+    h.push_str(&format!("<h1>{PRODUCT_NAME} - {} folders</h1>", esc(&title)));
+    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab active\">Folders</a><a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a></nav>");
+    h.push_str("<form method=\"get\" action=\"sports-extra\" class=\"folder-category\"><label>Category <select name=\"category\" onchange=\"this.form.submit()\">");
+    let mut keys: Vec<(String, String)> = crate::lineup::AURELIS_GROUPS.iter()
+        .filter(|(k, _)| *k != "HIDDEN" && *k != "ADULT")
+        .map(|(k, l)| (k.to_string(), l.to_string())).collect();
+    keys.extend(groups.categories.iter().map(|c| (c.key.clone(), c.name.clone())));
+    for (k, l) in keys {
+        let sel = if k == category { " selected" } else { "" };
+        h.push_str(&format!("<option value=\"{}\"{sel}>{}</option>", esc(&k), esc(&l)));
+    }
+    h.push_str("</select></label> <span>A folder given a country is listed only in that country.</span></form>");
     h.push_str("<div class=\"tv-layout\">");
     h.push_str("<aside class=\"tv-side\"><h3>Folders</h3><div id=\"folder-list\" class=\"folder-list\"></div><button id=\"new-folder-btn\" class=\"btn-primary\">+ New Folder</button></aside>");
-    h.push_str("<section class=\"tv-main\"><div class=\"tv-head\"><h2>Sports Extra Folders</h2><p>Select a folder to see its channels. Drag a channel onto a folder on the left, or choose Edit to move it. The channel keeps its country.</p></div><div id=\"folders-container\" class=\"folders-container\"></div></section></div>");
+    h.push_str("<section class=\"tv-main\"><div class=\"tv-head\"><h2>Folders</h2><p>Select a folder to see its channels. Drag a channel onto a folder on the left, or choose Edit to move it. The channel keeps its country.</p></div><div id=\"folders-container\" class=\"folders-container\"></div></section></div>");
 
     h.push_str(r#"<dialog id="unassigned-modal" class="modal-content" aria-labelledby="unassigned-title">
 <form id="unassigned-form">
@@ -112,7 +125,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
 
     h.push_str(r#"<dialog id="new-folder-modal" class="modal-content" aria-labelledby="folder-editor-title">
 <form id="folder-editor-form">
-<h3 id="folder-editor-title">New Sports Extra Folder</h3>
+<h3 id="folder-editor-title">New folder</h3>
 <label>Folder name <input id="new-folder-name" required maxlength="40"></label>
 <label>Country <select id="new-folder-country"></select></label>
 <p id="folder-editor-error" role="alert" hidden></p>
@@ -132,7 +145,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
 
     h.push_str("<div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div></main>");
 
-    let data = json!({ "folders": folders_vec, "unassigned": unassigned });
+    let data = json!({ "folders": folders_vec, "unassigned": unassigned, "category": category });
     h.push_str("<script>const BOOT=");
     h.push_str(&script_json(&data));
     h.push_str(";</script><script>");
@@ -384,6 +397,15 @@ const SPORTS_EXTRA_CSS: &str = r#"
 "#;
 
 const SPORTS_EXTRA_JS: &str = r#"
+(() => {
+    const plain = window.fetch.bind(window);
+    window.fetch = (url, opts) => {
+        if (typeof url === 'string' && url.startsWith('ui/sports-extra/') && opts && typeof opts.body === 'string') {
+            try { const b = JSON.parse(opts.body); b.category = BOOT.category; opts = { ...opts, body: JSON.stringify(b) }; } catch (e) {}
+        }
+        return plain(url, opts);
+    };
+})();
 let BOOT_DATA = null;
 let draggedChannel = null;
 let channelMovePending = false;
@@ -453,7 +475,7 @@ function selectFolder(index) {
 function folderCard(folder, unassigned, index) {
     const channelsHtml = folder.channels.map((ch, row) => channelItem(ch, folder.name, index, row)).join('');
     const unassignedCount = unassigned.length;
-    const spreadsheet = new URLSearchParams({ view: 'table', category: 'SPORT_EXTRA::' + folder.name });
+    const spreadsheet = new URLSearchParams({ view: 'table', category: BOOT.category + '::' + folder.name });
     if (folder.country_code) spreadsheet.set('country', folder.country_code);
     const canMove = (offset) => folder.country_code &&
         BOOT_DATA.folders[index + offset]?.country_code === folder.country_code;
@@ -568,7 +590,7 @@ function setupDropTarget(card, folder) {
         const source = draggedChannel;
         channelMovePending = true;
         try {
-            await updateChannel(source, { moveToGroup: 'SPORT_EXTRA::' + folder.name });
+            await updateChannel(source, { moveToGroup: BOOT.category + '::' + folder.name });
             refreshFolders();
         } catch (error) {
             showToast(error.message, true);
@@ -677,7 +699,7 @@ function editFolderCountry(index) {
     name.value = folder?.name ?? '';
     name.readOnly = Boolean(folder);
     populateCountrySelect(country, 'Any country', folder?.assigned_country ?? folder?.country_code ?? '');
-    document.getElementById('folder-editor-title').textContent = folder ? 'Assign folder country' : 'New Sports Extra Folder';
+    document.getElementById('folder-editor-title').textContent = folder ? 'Assign folder country' : 'New folder';
     document.getElementById('create-folder-btn').textContent = folder ? 'Save country' : 'Create';
     document.getElementById('folder-editor-error').hidden = true;
     dialog.showModal();
@@ -798,7 +820,7 @@ async function saveChannelEdit(event) {
     if (display_name.value.trim() !== channel.name) changes.displayName = display_name.value.trim();
     if (number.value !== String(channel.channel_number ?? '')) changes.number = number.value;
     if (country.value !== (folder.country_code === 'UNKNOWN' ? '' : folder.country_code)) changes.countryCode = country.value;
-    if (destination.value !== folder.name) changes.moveToGroup = 'SPORT_EXTRA::' + destination.value;
+    if (destination.value !== folder.name) changes.moveToGroup = BOOT.category + '::' + destination.value;
     if (!Object.keys(changes).length) {
         document.getElementById('channel-editor').close();
         return;
@@ -822,7 +844,7 @@ async function updateChannel({ folder, channel }, changes) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
             country: folder.country_code,
-            group: 'SPORT_EXTRA',
+            group: BOOT.category,
             folder: folder.name,
             channelId: channel.id,
             ...changes,
@@ -836,3 +858,6 @@ async function refreshFolders() {
     window.location.reload();
 }
 "#;
+fn esc(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}

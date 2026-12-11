@@ -302,6 +302,33 @@ impl HouseholdGroups {
         all
     }
 
+    /// Where one category's folder sits in its country's saved order (usize::MAX when unordered).
+    pub fn folder_rank(&self, category: &str, country: &str, path: &str) -> usize {
+        if category == "SPORT_EXTRA" {
+            return self.sports_folder_rank(country, path);
+        }
+        self.folder_order.get(&format!("{category}|{country}"))
+            .and_then(|folders| folders.iter().position(|folder| folder == path))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// The country a household gave one category's folder; its channels are listed there.
+    pub fn folder_country(&self, category: &str, path: &str) -> Option<&str> {
+        self.folders.iter()
+            .find(|folder| folder.category == category && folder.path.eq_ignore_ascii_case(path))
+            .and_then(|folder| folder.country.as_deref())
+    }
+
+    pub fn set_folder_country(&mut self, category: &str, path: &str, country: Option<&str>) {
+        if let Some(folder) = self.folders.iter_mut()
+            .find(|folder| folder.category == category && folder.path.eq_ignore_ascii_case(path))
+        {
+            folder.country = country.map(str::to_owned);
+        } else if let Some(country) = country {
+            self.folders.push(HouseholdFolder { category: category.into(), path: path.into(), country: Some(country.into()) });
+        }
+    }
+
     pub fn sports_folder_rank(&self, country: &str, path: &str) -> usize {
         self.sports_folder_order.get(country)
             .and_then(|folders| folders.iter().position(|folder| folder == path))

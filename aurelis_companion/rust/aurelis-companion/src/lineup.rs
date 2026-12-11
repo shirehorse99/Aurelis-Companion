@@ -630,12 +630,45 @@ fn effective_channel(ch: &ChannelSummary, row: Option<&ChannelOverride>) -> Chan
     effective
 }
 
-/// A country assigned to a Sports Extra folder takes priority while a channel belongs to it.
+/// The group key behind a dial group's category: a household key as it is, a built-in label
+/// ("Sports Extra") as its key ("SPORT_EXTRA").
+pub fn dial_category_key(category: &str) -> Option<String> {
+    if crate::household_groups::is_household_key(category) {
+        return Some(category.to_owned());
+    }
+    AURELIS_GROUPS.iter().find(|&&(_, label)| tab_category(label) == category || label == category).map(|&(k, _)| k.to_owned())
+}
+
+/// The dial-group category a channel is listed under ("Sports Extra", "HC_3").
+pub fn dial_group_category(channel: &ChannelSummary) -> String {
+    dial_group(channel).category
+}
+
+pub fn is_reported_adult(channel: &ChannelSummary) -> bool {
+    was_reported_as_adult(channel)
+}
+
+/// A request's category key, checked; Sports Extra when absent or unknown.
+pub fn folder_page_category(value: Option<&str>) -> String {
+    value.and_then(folder_category_key).filter(|k| k != "HIDDEN" && k != "ADULT").unwrap_or_else(|| "SPORT_EXTRA".to_owned())
+}
+
+/// The dial-group category for a group key: "SPORT_EXTRA" -> "Sports Extra", "HC_3" -> "HC_3".
+pub fn dial_label_of_key(key: &str) -> Option<String> {
+    if crate::household_groups::is_household_key(key) {
+        return Some(key.to_owned());
+    }
+    AURELIS_GROUPS.iter().find(|&&(k, _)| k == key).map(|&(_, label)| tab_category(label).to_owned())
+}
+
+/// A country assigned to a folder (any category's) takes priority while a channel belongs to it.
 fn apply_sports_folder_country(channel: &mut ChannelSummary, household: &crate::household_groups::HouseholdGroups) -> bool {
-    if resolve_aurelis_category(channel) != "Sports Extra" {
+    if was_reported_as_adult(channel) {
         return false;
     }
-    let Some(country) = channel.sports_extra_group.as_deref().and_then(|path| household.sports_folder_country(path)) else {
+    let group = dial_group(channel);
+    let Some(key) = dial_category_key(&group.category) else { return false };
+    let Some(country) = group.folder.as_deref().and_then(|path| household.folder_country(&key, path)) else {
         return false;
     };
     if channel.country_code.as_deref() == Some(country) {
@@ -668,8 +701,8 @@ fn projected_channel_dial(
     household: &crate::household_groups::HouseholdGroups,
 ) -> (DialGroup, Option<i32>) {
     let (mut group, number) = channel_dial(channel, row);
-    if group.category == "Sports Extra" {
-        if let Some(country) = group.folder.as_deref().and_then(|path| household.sports_folder_country(path)) {
+    if let Some(key) = dial_category_key(&group.category) {
+        if let Some(country) = group.folder.as_deref().and_then(|path| household.folder_country(&key, path)) {
             group.country = country.to_owned();
         }
     }
@@ -1220,8 +1253,8 @@ impl LineupStore {
                 existing.country_code = Some(current.country.clone());
             }
             let target_country = if req.country_code.is_some() { &target.country } else { &current.country };
-            if target.category == "Sports Extra" {
-                if let Some(country) = target.folder.as_deref().and_then(|path| household.sports_folder_country(path)) {
+            if let Some(key) = dial_category_key(&target.category) {
+                if let Some(country) = target.folder.as_deref().and_then(|path| household.folder_country(&key, path)) {
                     if source.folder != target.folder && target_country != "UNKNOWN" && target_country != country {
                         return Err(format!("That folder is assigned to {country}. Choose a folder for {target_country}."));
                     }
@@ -1608,16 +1641,13 @@ impl LineupStore {
     /// Uses the saved Sports Extra folder sequence without disturbing channel order within each folder.
     pub fn sort_spreadsheet_lineup(&self, channels: &mut [ChannelSummary]) {
         let groups = self.household_groups();
-        if groups.sports_folder_order.is_empty() {
+        if groups.sports_folder_order.is_empty() && groups.folder_order.is_empty() {
             return;
         }
         channels.sort_by_cached_key(|channel| {
             let group = dial_group(channel);
-            let rank = if group.category == "Sports Extra" {
-                group.folder.as_deref().map(|folder| groups.sports_folder_rank(&group.country, folder))
-            } else {
-                None
-            };
+            let rank = dial_category_key(&group.category).and_then(|key|
+                group.folder.as_deref().map(|folder| groups.folder_rank(&key, &group.country, folder)));
             (group.country, group.category, rank, group.folder)
         });
     }
@@ -1647,11 +1677,17 @@ impl LineupStore {
             }
         }
         // Built-ins first in their own order, then the household's in the order it set.
-        for folder in groups.folders.iter().filter(|folder| folder.category == "SPORT_EXTRA" && !is_adult_group(&folder.path)) {
+        for folder in groups.folders.iter().filter(|folder| !is_adult_group(&folder.path)) {
             if let Some(country) = &folder.country {
+                let category = if crate::household_groups::is_household_key(&folder.category) {
+                    folder.category.clone()
+                } else {
+                    let Some(&(_, label)) = AURELIS_GROUPS.iter().find(|&&(k, _)| k == folder.category) else { continue };
+                    tab_category(label).to_owned()
+                };
                 let group = DialGroup {
                     country: country.clone(),
-                    category: "Sports Extra".into(),
+                    category,
                     folder: Some(folder.path.clone()),
                 };
                 tabs.entry(group.clone()).or_insert_with(|| TabSummary::new(&group));
@@ -1673,12 +1709,12 @@ impl LineupStore {
             .then_with(|| order(if crate::household_groups::is_household_key(&a.group) { &a.group } else { &a.label })
                 .cmp(&order(if crate::household_groups::is_household_key(&b.group) { &b.group } else { &b.label })))
             .then_with(|| {
-                if a.group != "SPORT_EXTRA" || b.group != "SPORT_EXTRA" {
+                if a.group != b.group {
                     return std::cmp::Ordering::Equal;
                 }
                 match (&a.folder, &b.folder) {
-                    (Some(a_path), Some(b_path)) => groups.sports_folder_rank(&a.country, a_path)
-                        .cmp(&groups.sports_folder_rank(&b.country, b_path)),
+                    (Some(a_path), Some(b_path)) => groups.folder_rank(&a.group, &a.country, a_path)
+                        .cmp(&groups.folder_rank(&b.group, &b.country, b_path)),
                     _ => a.folder.cmp(&b.folder),
                 }
             })
@@ -2521,6 +2557,9 @@ pub async fn handle_assign_numbers(
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SportsExtraFolderRequest {
+    /// The category whose folders these are ("TV_EXTRA", "HC_3"); Sports Extra when absent.
+    #[serde(default)]
+    pub category: Option<String>,
     pub folder: String,
     #[serde(default)]
     pub new_name: Option<String>,
@@ -2535,6 +2574,9 @@ pub struct SportsExtraFolderRequest {
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SportsExtraBulkMoveRequest {
+    /// The category whose folders these are ("TV_EXTRA", "HC_3"); Sports Extra when absent.
+    #[serde(default)]
+    pub category: Option<String>,
     pub channel_ids: Vec<String>,
     pub folder: String,
     pub country: Option<String>,

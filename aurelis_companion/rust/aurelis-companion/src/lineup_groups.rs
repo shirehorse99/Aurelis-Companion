@@ -187,6 +187,12 @@ impl LineupStore {
 
     /// Creates a Sports Extra folder or changes the country on an existing one.
     pub fn save_sports_folder_country(&self, name: &str, country: &str, create: bool) -> Result<String, String> {
+        self.save_folder_country("SPORT_EXTRA", name, country, create)
+    }
+
+    /// Creates a folder in any category, or changes the country on an existing one.
+    pub fn save_folder_country(&self, category: &str, name: &str, country: &str, create: bool) -> Result<String, String> {
+        let label = super::dial_label_of_key(category).ok_or("Choose a category.")?;
         let country = country.trim();
         if !country.is_empty() && !(country.len() == 2 && country.bytes().all(|c| c.is_ascii_alphabetic())) {
             return Err("Enter a two-letter country code, such as GB or US.".into());
@@ -196,34 +202,39 @@ impl LineupStore {
         let overrides = self.overrides.lock().unwrap();
         self.edit_groups(|groups| {
             let path = if create {
-                groups.add_folder("SPORT_EXTRA", None, name)?
+                groups.add_folder(category, None, name)?
             } else {
                 name.to_owned()
             };
             let mut has_channels = false;
             for id in channels.keys().chain(overrides.keys().filter(|id| !channels.contains_key(*id))) {
                 let (group, _) = channel_dial(channels.get(id), overrides.get(id));
-                if group.category != "Sports Extra" || group.folder.as_deref() != Some(path.as_str()) {
+                if group.category != label || group.folder.as_deref() != Some(path.as_str()) {
                     continue;
                 }
                 has_channels = true;
                 break;
             }
-            if !has_channels && !groups.folders_of("SPORT_EXTRA").contains(&path) {
+            if !has_channels && !groups.folders_of(category).contains(&path) {
                 return Err("That folder no longer exists. Reload the page.".into());
             }
-            groups.set_sports_folder_country(&path, country.as_deref());
+            groups.set_folder_country(category, &path, country.as_deref());
             Ok(path)
         })
     }
 
     pub fn save_sports_folder_order(&self, country: &str, order: Vec<String>) -> Result<(), String> {
+        self.save_category_folder_order("SPORT_EXTRA", country, order)
+    }
+
+    /// Saves one category's folder order for one country.
+    pub fn save_category_folder_order(&self, category: &str, country: &str, order: Vec<String>) -> Result<(), String> {
         let country = super::dial_country(Some(country));
         if country != "UNKNOWN" && !(country.len() == 2 && country.bytes().all(|c| c.is_ascii_alphabetic())) {
             return Err("Choose a country.".into());
         }
         let known: std::collections::HashSet<_> = self.tabs().into_iter()
-            .filter(|tab| tab.country == country && tab.group == "SPORT_EXTRA")
+            .filter(|tab| tab.country == country && tab.group == category)
             .filter_map(|tab| tab.folder)
             .collect();
         let received: std::collections::HashSet<_> = order.iter().cloned().collect();
@@ -231,26 +242,36 @@ impl LineupStore {
             return Err("The folders for this country have changed. Reload the page and try again.".into());
         }
         self.edit_groups(|groups| {
-            groups.sports_folder_order.insert(country, order);
+            if category == "SPORT_EXTRA" {
+                groups.sports_folder_order.insert(country, order);
+            } else {
+                groups.folder_order.insert(format!("{category}|{country}"), order);
+            }
             Ok(())
         })
     }
 
     /// Adds unassigned Sports Extra channels to a folder in one write.
     pub fn add_unassigned_sports_channels(&self, path: &str, country: Option<&str>, ids: &[String]) -> Result<usize, String> {
+        self.add_unassigned_channels("SPORT_EXTRA", path, country, ids)
+    }
+
+    /// Files channels of a category that sit in no folder into one of its folders, in one write.
+    pub fn add_unassigned_channels(&self, category: &str, path: &str, country: Option<&str>, ids: &[String]) -> Result<usize, String> {
+        let label = super::dial_label_of_key(category).ok_or("Choose a category.")?;
         if ids.is_empty() {
             return Err("Select at least one channel.".into());
         }
         let channels = self.channels.lock().unwrap();
         let mut overrides = self.overrides.lock().unwrap();
         let groups = self.household_groups();
-        let assigned = groups.sports_folder_country(path);
+        let assigned = groups.folder_country(category, path);
         let country = country.map(|value| crate::lineup::dial_country(Some(value)))
             .filter(|value| value != "UNKNOWN");
-        let listed = groups.folders_of("SPORT_EXTRA").iter().any(|folder| folder == path);
+        let listed = groups.folders_of(category).iter().any(|folder| folder == path);
         let reported = channels.values().any(|channel| {
             let (group, _) = channel_dial(Some(channel), overrides.get(&channel.id));
-            group.category == "Sports Extra" && group.folder.as_deref() == Some(path)
+            group.category == label && group.folder.as_deref() == Some(path)
                 && country.as_ref().is_none_or(|country| *country == group.country)
         });
         if !listed && !reported {
@@ -263,10 +284,10 @@ impl LineupStore {
         for id in ids {
             let channel = channels.get(id).ok_or("A selected channel is no longer available.")?;
             let (group, _) = channel_dial(Some(channel), updated.get(id));
-            if group.category == "Sports Extra" && group.folder.as_deref() == Some(path) {
+            if group.category == label && group.folder.as_deref() == Some(path) {
                 continue;
             }
-            if group.category != "Sports Extra" || group.folder.is_some() {
+            if group.category != label || group.folder.is_some() {
                 return Err("A selected channel is no longer unassigned. Reload the page.".into());
             }
             let row = updated.entry(id.clone()).or_insert_with(|| ChannelOverride::new(id.clone(), now));
