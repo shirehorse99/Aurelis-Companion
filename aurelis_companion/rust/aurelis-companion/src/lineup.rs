@@ -2353,6 +2353,7 @@ pub async fn handle_get_overrides(
             "categories": served.groups.categories,
             "folders": served.groups.folders,
             "folderOrder": served.groups.all_folder_orders(),
+            "categoryOrder": served.groups.category_order,
             "pinProtectedCategories": served.groups.pin_protected_categories,
             "updatedAtMs": updated_at_ms,
             "etag": etag,

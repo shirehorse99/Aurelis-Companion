@@ -2,6 +2,10 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.40 — 11 Dec 2026
+- The order you give the categories for a country now reaches the televisions: the guide's category
+  tabs, each with its folders, follow it (needs the television update of the same day).
+
 ## 0.2.39 — 11 Dec 2026
 - Spreadsheet bulk actions: "Select all shown" ticks every channel on the page as filtered, "Deselect all"
   clears them, and a count says how many are selected.
