@@ -1646,10 +1646,10 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry) {
             // A refusal of the first connection is final (wrong URL, no subscription); later
             // it is usually the provider's connection limit, so keep trying until the end.
             Ok(r) if written == 0 && drops == 0 => {
-                fatal = Some(format!("stream HTTP {}", r.status()));
+                fatal = Some(stream_refusal(r.status()));
                 break;
             }
-            Ok(r) => format!("stream HTTP {}", r.status()),
+            Ok(r) => stream_refusal(r.status()),
             Err(e) if written == 0 && drops == 0 => {
                 fatal = Some(format!("stream connection failed: {}", describe_err(e)));
                 break;
@@ -2355,5 +2355,21 @@ mod tests {
         assert!(ran_ms >= 23_000 && done.bytes_written > 0, "ran {ran_ms} ms, {} bytes", done.bytes_written);
         assert!(done.failure_reason.as_deref().is_some_and(|r| r.starts_with("1 stream drop")), "{:?}", done.failure_reason);
     }
+}
+
+/// A provider's refusal in words a viewer can read: "the provider refused the stream (HTTP 454)",
+/// never reqwest's "<unknown status code>" for a code outside the standard list.
+fn stream_refusal(status: reqwest::StatusCode) -> String {
+    match status.canonical_reason() {
+        Some(reason) => format!("the provider refused the stream (HTTP {} {reason})", status.as_u16()),
+        None => format!("the provider refused the stream (HTTP {})", status.as_u16()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_refusal_reads_plainly() {
+    assert_eq!(stream_refusal(reqwest::StatusCode::from_u16(454).unwrap()), "the provider refused the stream (HTTP 454)");
+    assert_eq!(stream_refusal(reqwest::StatusCode::NOT_FOUND), "the provider refused the stream (HTTP 404 Not Found)");
 }
 
