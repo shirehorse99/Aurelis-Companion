@@ -41,7 +41,11 @@ const TOMBSTONES_KEPT: usize = 50;
 pub const DETAIL_MAX_CHARS: usize = 500;
 pub const RUNNER_OFF_REASON: &str = "switched off in the Companion's options (ai_runner)";
 const AUTH_SCHEMES: [&str; 3] = ["bearer", "glm-jwt", "goog-api-key"];
-const KINDS: [&str; 2] = ["openai", "gemini"];
+const KINDS: [&str; 3] = ["openai", "gemini", "jev"];
+/// Jev (TypeSafe) typed checks: the household's own paid service, switched on by the household and
+/// asked at once on a television. Not a chat provider, so the free-slot wait does not apply to it, and
+/// it never shares a job with one (nothing fails over to it or from it).
+pub const KIND_JEV: &str = "jev";
 
 #[derive(Debug, PartialEq)]
 pub struct Refusal {
@@ -65,6 +69,9 @@ pub struct JobHeader {
     pub paid_allowed: bool,
     pub free_slot_wait_ms: u64,
     pub attempt_count: usize,
+    /// Every attempt is a Jev check: sent at once, with no free-slot wait (see [KIND_JEV]).
+    #[serde(default)]
+    pub decision_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -304,7 +311,16 @@ pub fn parse_job(plain: &[u8]) -> Result<JobHeader, Refusal> {
             return bad(format!("'attempts[{i}].auth.key' is required"));
         }
     }
+    let jev = attempts.iter().filter(|a| a.get("kind").and_then(Value::as_str) == Some(KIND_JEV)).count();
+    if jev > 0 && jev < attempts.len() {
+        return bad("a Jev attempt cannot share a job with chat providers: nothing fails over to Jev or from it".into());
+    }
+    let decision_only = jev > 0;
+    if decision_only && !paid_allowed {
+        return bad("a Jev job must allow paying: Jev is the household's own paid service".into());
+    }
     Ok(JobHeader {
+        decision_only,
         cache_key: cache_key.to_string(),
         label: one_line(text("label").unwrap_or(""), 80),
         due_at_ms,
@@ -460,7 +476,10 @@ impl JobStore {
         if header.due_at_ms == 0 {
             header.due_at_ms = now;
         }
-        header.free_slot_wait_ms = header.free_slot_wait_ms.max(MIN_FREE_SLOT_WAIT_MS);
+        // Jev is not a chat provider waiting on a free slot: the household switched it on to be asked.
+        if !header.decision_only {
+            header.free_slot_wait_ms = header.free_slot_wait_ms.max(MIN_FREE_SLOT_WAIT_MS);
+        }
         if header.expires_at_ms == 0 {
             header.expires_at_ms = header.due_at_ms + DEFAULT_LIFE_MS;
         } else if header.expires_at_ms <= now {
@@ -1191,6 +1210,35 @@ mod tests {
         j["freeSlotWaitMs"] = json!(null);
         assert_eq!(r.submit(&j).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(r.state.ai_jobs.counts().queued, 0);
+    }
+
+    #[tokio::test]
+    async fn a_jev_job_keeps_no_wait_and_never_mixes_with_chat() {
+        let r = rig();
+        let mut j = job("jev");
+        j["freeSlotWaitMs"] = json!(0);
+        j["paidAllowed"] = json!(true);
+        j["attempts"][0]["kind"] = json!("jev");
+        j["attempts"][0]["free"] = json!(false);
+        let (s, v) = r.submit(&j).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        let h = r.state.ai_jobs.header(v["id"].as_str().unwrap()).unwrap();
+        assert_eq!((h.free_slot_wait_ms, h.decision_only), (0, true));
+
+        let mut unpaid = j.clone();
+        unpaid["cacheKey"] = json!("jev-unpaid");
+        unpaid["paidAllowed"] = json!(false);
+        assert_eq!(r.submit(&unpaid).await.0, StatusCode::BAD_REQUEST);
+
+        let mut mixed = job("mixed");
+        let chat = mixed["attempts"][0].clone();
+        let mut jev = chat.clone();
+        jev["kind"] = json!("jev");
+        mixed["attempts"] = json!([chat, jev]);
+        mixed["paidAllowed"] = json!(true);
+        let (s, v) = r.submit(&mixed).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(v["reason"].as_str().unwrap().contains("Jev"), "{v}");
     }
 
     #[tokio::test]
