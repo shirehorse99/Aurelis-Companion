@@ -155,6 +155,8 @@ pub async fn post_groups(
             None => Err("Choose whether to require the TV PIN.".into()),
         },
         "renameCategory" => store.rename_household_category(category, name).map(|c| format!("Renamed to {}.", c.name)),
+        "saveFolderOrder" => store.save_folder_order(category, &tab.country, req.order)
+            .map(|()| "Folder order saved.".to_owned()),
         "saveCategoryOrder" => store.save_category_order(&tab.country, req.order).map(|()| "Category order saved.".to_owned()),
         "moveCategory" => store.move_household_category(category, req.index.unwrap_or(0)).map(|()| "Category order saved.".to_owned()),
         "deleteCategory" => store.delete_household_category(category).map(|change| {

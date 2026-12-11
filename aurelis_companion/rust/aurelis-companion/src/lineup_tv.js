@@ -106,6 +106,20 @@
     .filter((f) => f.category === key && (!f.country || f.country === country)
       && (key !== "SPORT_EXTRA" || !/(adult|xxx|18\+)/i.test(f.path))).map((f) => f.path);
   const folderLabel = (path) => path.replace(/::/g, " / ");
+  const folderParent = (path) => (path.includes("::") ? path.slice(0, path.lastIndexOf("::")) : null);
+  // The household's saved order for one category's folders in one country (owner, 11 Dec 2026).
+  const savedFolderOrder = (key, country) => (key === "SPORT_EXTRA"
+    ? household().sports_folder_order?.[country]
+    : household().folder_order?.[key + "|" + country]) || [];
+  // Parents before children, siblings in list order; a folder whose parent is not listed sits at the top.
+  function treeOrder(list) {
+    const listed = new Set(list);
+    const shownParent = (f) => { let a = folderParent(f); while (a && !listed.has(a)) a = folderParent(a); return a; };
+    const out = [];
+    const visit = (parent) => { for (const f of list) if (shownParent(f) === parent) { out.push(f); visit(f); } };
+    visit(null);
+    return out;
+  }
   const leaf = (path) => path.split("::").pop();
   function categoryLabel(key) {
     const c = household().categories.find((x) => x.key === key);
@@ -225,6 +239,9 @@
       const listed = householdFolders(key, country);
       const folders = [...new Set(tabs.filter((t) => t.folder).map((t) => t.folder).concat(listed))];
       if (key !== "SPORT_EXTRA") folders.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+      const folderRank = new Map(savedFolderOrder(key, country).map((f, i) => [f, i]));
+      if (folderRank.size) folders.sort((a, b) => (folderRank.get(a) ?? Infinity) - (folderRank.get(b) ?? Infinity));
+      folders.splice(0, folders.length, ...treeOrder(folders));
       const count = (t) => (t ? t.count - t.hidden : 0);
       const total = tabs.reduce((n, t) => n + count(t), 0);
       const tools = [];
@@ -232,7 +249,7 @@
         const locked = (household().pin_protected_categories || []).includes(key);
         tools.push(tool(locked ? "🔒" : "🔑", "TV PIN settings for " + label, () => openCategorySettings(key)));
       }
-      if (editor && key !== "SPORT_EXTRA") {
+      if (editor) {
         if (mine) {
           tools.push(tool("✎", "Rename " + label, () => {
             const name = askName("New name for " + label + ":", label);
@@ -285,7 +302,21 @@
         }
         if (!shown) continue;
         const hasChildren = folders.some((f) => f.startsWith(folder + "::"));
-        const editable = editor && key !== "SPORT_EXTRA" && key !== "OTHERS" && listed.includes(folder);
+        const editable = editor && key !== "OTHERS" && listed.includes(folder);
+        // Up and down among the folders beside it; the whole branch moves with it.
+        const siblings = folders.filter((f) => folderParent(f) === folderParent(folder));
+        const at = siblings.indexOf(folder);
+        const moveFolder = (direction) => {
+          const order = siblings.slice();
+          [order[at], order[at + direction]] = [order[at + direction], order[at]];
+          let next = 0;
+          const all = folders.map((f) => (folderParent(f) === folderParent(folder) ? order[next++] : f));
+          groupsCall("saveFolderOrder", { category: key, order: treeOrder(all) });
+        };
+        const orderTools = editor && key !== "OTHERS" && siblings.length > 1 ? [
+          tool("↑", "Move the folder " + leaf(folder) + " up", () => moveFolder(-1), at <= 0),
+          tool("↓", "Move the folder " + leaf(folder) + " down", () => moveFolder(1), at >= siblings.length - 1),
+        ] : [];
         const ftools = [];
         if (editable) {
           ftools.push(tool("✎", "Rename the folder " + leaf(folder), () => {
@@ -309,7 +340,7 @@
           el("button", { type: "button", class: "group-item sub" + (isActive(key, folder) ? " active" : ""), "aria-current": isActive(key, folder) ? "true" : false, onclick: () => open(key, folder),
             title: shownName === folderLabel(folder) ? null : folderLabel(folder) },
             el("span", { text: shownName }), key === "SPORT_EXTRA" ? null : el("span", { class: "count", text: String(count(t)) })),
-          ...ftools));
+          ...ftools, ...orderTools));
       }
     }
     if (editor) {

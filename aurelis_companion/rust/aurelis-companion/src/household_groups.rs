@@ -48,6 +48,10 @@ pub struct HouseholdGroups {
     pub folders: Vec<HouseholdFolder>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sports_folder_order: BTreeMap<String, Vec<String>>,
+    /// Folder order of every other category, keyed `CATEGORY|CC` (owner, 11 Dec 2026: "be able
+    /// to order those sub folders"). Sports Extra keeps [Self::sports_folder_order].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub folder_order: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub category_order: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -239,11 +243,12 @@ impl HouseholdGroups {
         if !found {
             self.folders.push(HouseholdFolder { category: category.into(), path: renamed.clone(), country: None });
         }
-        if category == "SPORT_EXTRA" {
-            for ordered in self.sports_folder_order.values_mut() {
-                for folder in ordered.iter_mut().filter(|folder| folder_contains(path, folder)) {
-                    *folder = format!("{renamed}{}", &folder[path.len()..]);
-                }
+        let prefix = format!("{category}|");
+        let lists = self.folder_order.iter_mut().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| v)
+            .chain(self.sports_folder_order.values_mut().filter(|_| category == "SPORT_EXTRA"));
+        for ordered in lists {
+            for folder in ordered.iter_mut().filter(|folder| folder_contains(path, folder)) {
+                *folder = format!("{renamed}{}", &folder[path.len()..]);
             }
         }
         Ok(renamed)
@@ -258,6 +263,43 @@ impl HouseholdGroups {
                 !folders.is_empty()
             });
         }
+        let prefix = format!("{category}|");
+        self.folder_order.retain(|key, folders| {
+            if key.starts_with(&prefix) {
+                folders.retain(|folder| !folder_contains(path, folder));
+            }
+            !folders.is_empty()
+        });
+    }
+
+    /// Saves the order of one category's folders for one country. Blank and repeated paths are
+    /// dropped; a folder left out keeps its place after the ordered ones.
+    pub fn save_folder_order(&mut self, category: &str, country: &str, order: Vec<String>) -> Result<(), String> {
+        if !self.knows(category) || category == "HIDDEN" {
+            return Err("Choose a category.".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let order: Vec<String> = order.into_iter().map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty() && seen.insert(p.to_lowercase())).collect();
+        if order.is_empty() {
+            return Err("There are no folders to order.".into());
+        }
+        if category == "SPORT_EXTRA" {
+            self.sports_folder_order.insert(country.to_owned(), order);
+        } else {
+            self.folder_order.insert(format!("{category}|{country}"), order);
+        }
+        Ok(())
+    }
+
+    /// Every saved folder order, keyed `CATEGORY|CC`, Sports Extra's included: what the
+    /// televisions are sent.
+    pub fn all_folder_orders(&self) -> BTreeMap<String, Vec<String>> {
+        let mut all = self.folder_order.clone();
+        for (country, folders) in &self.sports_folder_order {
+            all.insert(format!("SPORT_EXTRA|{country}"), folders.clone());
+        }
+        all
     }
 
     pub fn sports_folder_rank(&self, country: &str, path: &str) -> usize {
@@ -298,6 +340,23 @@ impl HouseholdGroups {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_order_is_kept_per_category_and_country_and_follows_renames() {
+        let mut g = HouseholdGroups::default();
+        g.add_folder("TV_EXTRA", None, "Zeta").unwrap();
+        g.add_folder("TV_EXTRA", None, "Alpha").unwrap();
+        g.save_folder_order("TV_EXTRA", "GB", vec!["Zeta".into(), "Alpha".into(), "zeta".into(), " ".into()]).unwrap();
+        g.save_folder_order("SPORT_EXTRA", "GB", vec!["EFL".into(), "Football".into()]).unwrap();
+        let all = g.all_folder_orders();
+        assert_eq!(all["TV_EXTRA|GB"], vec!["Zeta".to_string(), "Alpha".to_string()]);
+        assert_eq!(all["SPORT_EXTRA|GB"], vec!["EFL".to_string(), "Football".to_string()]);
+        g.rename_folder("TV_EXTRA", "Zeta", "Omega").unwrap();
+        assert_eq!(g.all_folder_orders()["TV_EXTRA|GB"][0], "Omega");
+        g.delete_folder("TV_EXTRA", "Alpha");
+        assert_eq!(g.all_folder_orders()["TV_EXTRA|GB"], vec!["Omega".to_string()]);
+        assert!(g.save_folder_order("HIDDEN", "GB", vec!["x".into()]).is_err());
+    }
 
     fn groups() -> HouseholdGroups {
         HouseholdGroups { next_key: 1, ..HouseholdGroups::default() }

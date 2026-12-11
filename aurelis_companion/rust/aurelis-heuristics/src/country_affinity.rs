@@ -132,7 +132,7 @@ fn prefix_aliases() -> &'static HashMap<&'static str, &'static str> {
             ("CZE", "CZ"), ("ROM", "RO"), ("HUN", "HU"), ("BUL", "BG"), ("BRA", "BR"),
             ("MEX", "MX"), ("ARG", "AR"), ("COL", "CO"), ("CHI", "CL"), ("IND", "IN"),
             ("PAK", "PK"), ("JPN", "JP"), ("KOR", "KR"), ("CHN", "CN"), ("HKG", "HK"),
-            ("AUS", "AU"), ("NZL", "NZ"), ("CAN", "CA"), ("ZAF", "ZA"), ("RSA", "ZA"),
+            ("AUS", "AU"), ("NZL", "NZ"), ("SGP", "SG"), ("CAN", "CA"), ("ZAF", "ZA"), ("RSA", "ZA"),
             ("EGY", "EG"),
         ] {
             m.insert(k, v);
@@ -181,6 +181,10 @@ fn countries() -> &'static [CountryInfo] {
         ]},
         CountryInfo { code: "NZ", display_name: "New Zealand", language: Language::English, region: Region::Oceania, tokens: &[
             "new zealand", " nz ", "[nz]", "(nz)", " tvnz", "three nz"
+        ]},
+        // ENGLISH - East Asia
+        CountryInfo { code: "SG", display_name: "Singapore", language: Language::English, region: Region::EastAsia, tokens: &[
+            "singapore", " sg ", "[sg]", "(sg)", "sg:", "sg|", "|sg", "mediacorp", "channel newsasia"
         ]},
         // ENGLISH - Africa
         CountryInfo { code: "ZA", display_name: "South Africa", language: Language::English, region: Region::Africa, tokens: &[

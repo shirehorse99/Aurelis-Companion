@@ -136,6 +136,12 @@ impl LineupStore {
         })
     }
 
+    /// Saves the order of one category's folders for one country, as the Channels page lists them.
+    pub fn save_folder_order(&self, category: &str, country: &str, order: Vec<String>) -> Result<(), String> {
+        let country = super::dial_country(Some(country));
+        self.edit_groups(|groups| groups.save_folder_order(category, &country, order))
+    }
+
     /// Deletes a household category. Its channels go back to the groups Aurelis would put them
     /// in, without their dial numbers (which belonged to this category's list).
     pub fn delete_household_category(&self, key: &str) -> Result<GroupsChange, String> {

@@ -2,6 +2,12 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.35 — 11 Dec 2026
+- Channels page: Sports Extra and TV Extra take folders of your own, like any other category: add,
+  rename and delete them, and a folder inside a folder.
+- Folders can be put in order with ↑ and ↓ (a folder's own folders move with it), saved per country.
+  Every television lists the guide's folder tabs in that order.
+
 ## 0.2.34 — 11 Dec 2026
 - Jev checks can be asked by the Companion for the whole house. A Jev job is sent at once, with no
   free-slot wait, because Jev is the household's own paid service and is switched on deliberately.
