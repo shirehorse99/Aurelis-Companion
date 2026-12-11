@@ -96,7 +96,7 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool) -> String {
     h.push_str(SPORTS_EXTRA_CSS);
     h.push_str("</style></head><body><main class=\"tv-page\">");
     h.push_str(&format!("<h1>{PRODUCT_NAME} - Sports Extra</h1>"));
-    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab active\">Sports Extra</a><a href=\"sources\" class=\"nav-tab\">Sources</a></nav>");
+    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab active\">Sports Extra</a><a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a></nav>");
     h.push_str("<div class=\"tv-layout\">");
     h.push_str("<aside class=\"tv-side\"><h3>Folders</h3><div id=\"folder-list\" class=\"folder-list\"></div><button id=\"new-folder-btn\" class=\"btn-primary\">+ New Folder</button></aside>");
     h.push_str("<section class=\"tv-main\"><div class=\"tv-head\"><h2>Sports Extra Folders</h2><p>Select a folder to see its channels. Drag a channel onto a folder on the left, or choose Edit to move it. The channel keeps its country.</p></div><div id=\"folders-container\" class=\"folders-container\"></div></section></div>");

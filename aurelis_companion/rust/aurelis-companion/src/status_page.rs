@@ -70,7 +70,7 @@ pub fn render(view: &PageView, operator: bool) -> String {
     h.push_str("<a href=\"lineup?view=table\" class=\"nav-tab\">Spreadsheet view</a>");
     h.push_str("<a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a>");
     h.push_str("<a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a>");
-    h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a>");
+    h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a>");
     h.push_str("</nav>");
 
     let state_line = match &c.busy_reason {
@@ -519,7 +519,7 @@ pub fn render_lineup_with_flash(
     h.push_str("<a href=\"lineup?view=table\" class=\"nav-tab active\">Spreadsheet view</a>");
     h.push_str("<a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a>");
     h.push_str("<a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a>");
-    h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a>");
+    h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a>");
     h.push_str("</nav>");
 
     if let Some(notice) = flash {

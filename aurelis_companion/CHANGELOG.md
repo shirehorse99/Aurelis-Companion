@@ -2,6 +2,13 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.37 — 11 Dec 2026
+- New "AI models" tab: once a day, which free model each AI provider should be asked, checked against the
+  provider's own live list, with OpenRouter's free models and prices. The televisions are sent the
+  recommendation. The Companion reads OpenRouter's public list itself; the household's main television reads
+  the other providers' lists with its own keys (a list request, no allowance spent) and sends only model names.
+  No key is sent to or kept by the Companion.
+
 ## 0.2.36 — 11 Dec 2026
 - Spreadsheet page: every category's own folders (TV Extra, Sports Extra, the household's categories)
   can be chosen as a channel's Aurelis group, on each row and in Apply to selected.

@@ -84,7 +84,7 @@ fn secure_source_response(mut response: Response) -> Response {
 fn page(status: StatusCode, content: &str) -> Response {
     secure_source_response((status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sources · Aurelis Companion</title><style>{}</style></head><body><main>
-        <nav class="nav-tabs" aria-label="Companion"><a class="nav-tab" href="./">System Status</a><a class="nav-tab" href="lineup">Channels</a><a class="nav-tab" href="sports-extra">Sports Extra</a><a class="nav-tab" href="diagnostics">Diagnostics</a><a class="nav-tab active" aria-current="page" href="sources">Sources</a></nav>
+        <nav class="nav-tabs" aria-label="Companion"><a class="nav-tab" href="./">System Status</a><a class="nav-tab" href="lineup">Channels</a><a class="nav-tab" href="sports-extra">Sports Extra</a><a class="nav-tab" href="diagnostics">Diagnostics</a><a class="nav-tab active" aria-current="page" href="sources">Sources</a><a class="nav-tab" href="ai-models">AI models</a></nav>
         <h1>Sources</h1>{content}</main></body></html>"#, include_str!("status_page.css")
     )).into_response())
 }

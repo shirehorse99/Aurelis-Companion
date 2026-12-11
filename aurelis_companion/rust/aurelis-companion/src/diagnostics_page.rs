@@ -26,7 +26,7 @@ pub fn render(view: &PageView, diagnostics: &DiagnosticContext, _editor: bool) -
     h.push_str(DIAGNOSTICS_CSS);
     h.push_str("</style></head><body><main class=\"tv-page\">");
     h.push_str(&format!("<h1>{PRODUCT_NAME} - Diagnostics</h1>"));
-    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a><a href=\"diagnostics\" class=\"nav-tab active\">Diagnostics</a><a href=\"sources\" class=\"nav-tab\">Sources</a></nav>");
+    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a><a href=\"diagnostics\" class=\"nav-tab active\">Diagnostics</a><a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a></nav>");
 
     h.push_str("<div class=\"tv-layout\">");
     h.push_str("<aside class=\"tv-side\">");

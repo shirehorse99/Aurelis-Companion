@@ -107,6 +107,8 @@ pub struct AppState {
     pub lineup_ws_manager: Arc<LineupWsManager>,
     /// Encrypted keysafe for API keys, secrets, and sensitive settings.
     pub keysafe: Arc<crate::keysafe::Keysafe>,
+    /// The daily free-model board (`ai_models`).
+    pub ai_models: Arc<crate::ai_models::ModelBoard>,
     /// Diagnostics and health checks
     pub diagnostics: Arc<crate::diagnostics::DiagnosticContext>,
     pub auth: Arc<Auth>,
@@ -194,6 +196,7 @@ impl AppState {
                 wall.clone(),
             )),
             diagnostics: Arc::new(crate::diagnostics::DiagnosticContext::new()),
+            ai_models: Arc::new(crate::ai_models::ModelBoard::open(&config.data_dir)),
             stream_relay: crate::stream_relay::StreamRelayManager::new(
                 wall.clone(),
                 Some(config.data_dir.clone()),

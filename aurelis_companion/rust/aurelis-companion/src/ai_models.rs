@@ -1,0 +1,406 @@
+//! The free-model board (owner, 11 Dec 2026): once a day, which free model each AI provider should
+//! be asked, checked against the provider's own live list, shown on the Companion's "AI models" tab
+//! and handed to every television.
+//!
+//! Who reads which list. The Companion holds no AI keys — they live on the televisions, inside a
+//! household bundle it keeps sealed — so it reads only the list that needs none: OpenRouter's public
+//! catalogue, with its prices. The household master reads the keyed providers' own model lists (a
+//! list request, never a chat call, so no allowance is spent) and reports the model ids here.
+//!
+//! What "best" means. [`PREFERENCE`] is a hand-written order per provider, most generous free
+//! allowance first (CLAUDE.md, owner 9 Nov 2026: "lets choose most generous always"). The board
+//! recommends the first name the provider's live list still offers. A name the provider has
+//! withdrawn (Groq's `llama-3.3-70b-versatile`, 16 Aug 2026) therefore stops being recommended the
+//! day it disappears, and the next one on the order takes over. A provider whose list could not be
+//! read gets no recommendation: the televisions keep their own default, and the tab says why.
+
+use crate::auth::Session;
+use crate::state::AppState;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::Extension;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const PATH: &str = "/v1/ai/models";
+const FILE: &str = "ai_models.json";
+/// A day between checks, and a list older than two days is not used for a recommendation.
+pub const CHECK_EVERY_MS: i64 = 24 * 3_600_000;
+pub const STALE_AFTER_MS: i64 = 2 * CHECK_EVERY_MS;
+const OPENROUTER_MODELS: &str = "https://openrouter.ai/api/v1/models";
+
+/// Most generous free allowance first. Change an entry only with the provider's own page open,
+/// and note the date beside it, as `AiModelNameGuardTest` does on the television.
+pub const PREFERENCE: &[(&str, &[&str])] = &[
+    // console.groq.com/docs/models (3 and 10 Oct 2026): gpt-oss-120b replaced llama-3.3-70b.
+    ("groq", &["openai/gpt-oss-120b", "openai/gpt-oss-20b"]),
+    // Flash-Lite carries the larger free daily allowance of the two.
+    ("gemini", &["gemini-2.5-flash-lite", "gemini-2.5-flash"]),
+    ("mistral", &["mistral-small-latest"]),
+    ("glm", &["glm-4.7-flash"]),
+    // The free router picks among OpenRouter's free models itself.
+    ("openrouter", &["openrouter/free"]),
+];
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRow {
+    pub id: String,
+    /// US dollars per token as the provider prints them ("0" when free); None when it prints none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_price: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_price: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+}
+
+impl ModelRow {
+    pub fn is_free(&self) -> bool {
+        let zero = |p: &Option<String>| p.as_deref().and_then(|s| s.parse::<f64>().ok()) == Some(0.0);
+        zero(&self.prompt_price) && zero(&self.completion_price)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderList {
+    pub provider: String,
+    /// "companion" or the reporting television's name.
+    pub read_by: String,
+    pub checked_at_ms: i64,
+    pub models: Vec<ModelRow>,
+    /// Why the list could not be read; the models are then the last good list's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Board {
+    lists: BTreeMap<String, ProviderList>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recommendation {
+    pub model: String,
+    pub why: String,
+}
+
+pub struct ModelBoard {
+    path: PathBuf,
+    board: Mutex<Board>,
+}
+
+impl ModelBoard {
+    pub fn open(dir: &Path) -> ModelBoard {
+        let path = dir.join(FILE);
+        let board = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        ModelBoard { path, board: Mutex::new(board) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Board> {
+        self.board.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn lists(&self) -> Vec<ProviderList> {
+        self.lock().lists.values().cloned().collect()
+    }
+
+    pub fn checked_at(&self, provider: &str) -> Option<i64> {
+        self.lock().lists.get(provider).map(|l| l.checked_at_ms)
+    }
+
+    /// Keeps a fresh list; a failed read keeps the last good models beside the reason.
+    pub fn record(&self, mut list: ProviderList) {
+        let mut b = self.lock();
+        if list.error.is_some() && list.models.is_empty() {
+            if let Some(old) = b.lists.get(&list.provider) {
+                list.models = old.models.clone();
+            }
+        }
+        b.lists.insert(list.provider.clone(), list);
+        if let Ok(bytes) = serde_json::to_vec(&*b) {
+            if let Err(e) = std::fs::write(&self.path, bytes) {
+                eprintln!("AI models: could not keep the board: {e}");
+            }
+        }
+    }
+
+    pub fn recommendations(&self, now_ms: i64) -> BTreeMap<String, Recommendation> {
+        recommend(&self.lock().lists, now_ms)
+    }
+}
+
+/// The first name on each provider's order that its live list still offers. No fresh, error-free
+/// list → no recommendation for that provider.
+pub fn recommend(lists: &BTreeMap<String, ProviderList>, now_ms: i64) -> BTreeMap<String, Recommendation> {
+    let mut out = BTreeMap::new();
+    for (provider, order) in PREFERENCE {
+        let Some(list) = lists.get(*provider) else { continue };
+        if list.error.is_some() || now_ms - list.checked_at_ms > STALE_AFTER_MS {
+            continue;
+        }
+        // The router is not a catalogue entry; it stands while the catalogue has free models.
+        let offered = |name: &str| {
+            if name == "openrouter/free" {
+                list.models.iter().any(ModelRow::is_free)
+            } else {
+                list.models.iter().any(|m| m.id == name)
+            }
+        };
+        if let Some((rank, name)) = order.iter().enumerate().find(|(_, n)| offered(n)) {
+            let why = if rank == 0 {
+                "first choice, offered today".to_owned()
+            } else {
+                format!("{} is no longer offered; next on the order", order[..rank].join(", "))
+            };
+            out.insert((*provider).to_owned(), Recommendation { model: (*name).to_owned(), why });
+        }
+    }
+    out
+}
+
+/// OpenRouter's public catalogue: every model with its prices. Needs no key.
+pub fn parse_openrouter(body: &[u8]) -> Result<Vec<ModelRow>, String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| format!("not JSON: {e}"))?;
+    let data = v.get("data").and_then(Value::as_array).ok_or("no 'data' list")?;
+    Ok(data
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?.to_owned();
+            let price = |k: &str| m.get("pricing").and_then(|p| p.get(k)).and_then(Value::as_str).map(str::to_owned);
+            Some(ModelRow {
+                id,
+                prompt_price: price("prompt"),
+                completion_price: price("completion"),
+                context: m.get("context_length").and_then(Value::as_u64),
+            })
+        })
+        .collect())
+}
+
+async fn read_openrouter(client: &reqwest::Client) -> Result<Vec<ModelRow>, String> {
+    let resp = client.get(OPENROUTER_MODELS).timeout(Duration::from_secs(30)).send().await.map_err(|e| format!("no answer: {e}"))?;
+    let code = resp.status();
+    let body = resp.bytes().await.map_err(|e| format!("body not read: {e}"))?;
+    if !code.is_success() {
+        return Err(format!("HTTP {}: {}", code.as_u16(), String::from_utf8_lossy(&body[..body.len().min(200)])));
+    }
+    parse_openrouter(&body)
+}
+
+/// Checks OpenRouter's catalogue once a day (gated: not while paused, not within a day of the last).
+pub fn spawn(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let client = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(concat!("AurelisCompanion/", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("AI models: check not started: {e}");
+                return;
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let now = state.wall_ms();
+            if state.is_paused() || state.ai_models.checked_at("openrouter").is_some_and(|at| now - at < CHECK_EVERY_MS) {
+                continue;
+            }
+            let list = match read_openrouter(&client).await {
+                Ok(models) => {
+                    eprintln!("AI models: OpenRouter lists {} models, {} free", models.len(), models.iter().filter(|m| m.is_free()).count());
+                    ProviderList { provider: "openrouter".into(), read_by: "companion".into(), checked_at_ms: now, models, error: None }
+                }
+                Err(why) => {
+                    eprintln!("AI models: OpenRouter's list not read: {why}");
+                    ProviderList { provider: "openrouter".into(), read_by: "companion".into(), checked_at_ms: now, models: vec![], error: Some(why) }
+                }
+            };
+            state.ai_models.record(list);
+        }
+    });
+}
+
+/// GET: what the televisions should ask. POST: a television's reading of a keyed provider's list.
+pub async fn get_route(State(state): State<Arc<AppState>>, Extension(session): Extension<Session>) -> Response {
+    let now = state.wall_ms();
+    let lists = state.ai_models.lists();
+    let checked: BTreeMap<String, i64> = lists.iter().map(|l| (l.provider.clone(), l.checked_at_ms)).collect();
+    session.sealed_json(StatusCode::OK, &json!({
+        "recommended": state.ai_models.recommendations(now),
+        "checkedAtMs": checked,
+    }))
+}
+
+pub async fn post_route(State(state): State<Arc<AppState>>, Extension(session): Extension<Session>, body: Bytes) -> Response {
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return session.sealed_reason(StatusCode::BAD_REQUEST, "the body is not JSON");
+    };
+    let Some(provider) = v.get("provider").and_then(Value::as_str).map(str::trim).filter(|p| PREFERENCE.iter().any(|(k, _)| k == p) && *p != "openrouter") else {
+        return session.sealed_reason(StatusCode::BAD_REQUEST, "'provider' must be groq, gemini, mistral or glm");
+    };
+    let models: Vec<ModelRow> = v.get("models").and_then(Value::as_array).map(|a| {
+        a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() < 200)
+            .take(500).map(|id| ModelRow { id: id.to_owned(), ..Default::default() }).collect()
+    }).unwrap_or_default();
+    let error = v.get("error").and_then(Value::as_str).map(|s| s.chars().take(300).collect::<String>());
+    if models.is_empty() && error.is_none() {
+        return session.sealed_reason(StatusCode::BAD_REQUEST, "'models' is empty and no 'error' says why");
+    }
+    let read_by = v.get("device").and_then(Value::as_str).unwrap_or("a television").chars().take(60).collect();
+    eprintln!("AI models: {provider} list from {read_by}: {} models{}", models.len(), error.as_deref().map(|e| format!(", not read: {e}")).unwrap_or_default());
+    state.ai_models.record(ProviderList { provider: provider.to_owned(), read_by, checked_at_ms: state.wall_ms(), models, error });
+    session.sealed_json(StatusCode::OK, &json!({ "recommended": state.ai_models.recommendations(state.wall_ms()) }))
+}
+
+fn age(now: i64, at: i64) -> String {
+    let mins = (now - at).max(0) / 60_000;
+    match mins {
+        0 => "just now".into(),
+        1..=59 => format!("{mins} min ago"),
+        60..=2879 => format!("{} h ago", mins / 60),
+        _ => format!("{} days ago", mins / 1440),
+    }
+}
+
+fn per_million(price: &Option<String>) -> String {
+    match price.as_deref().and_then(|s| s.parse::<f64>().ok()) {
+        Some(p) if p == 0.0 => "free".into(),
+        Some(p) => format!("${:.2}", p * 1_000_000.0),
+        None => "—".into(),
+    }
+}
+
+/// The "AI models" tab: Companion only.
+pub fn render(board: &ModelBoard, now: i64) -> String {
+    use crate::status_page::escape;
+    let recs = board.recommendations(now);
+    let lists: BTreeMap<String, ProviderList> = board.lists().into_iter().map(|l| (l.provider.clone(), l)).collect();
+    let mut h = String::new();
+    h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    h.push_str("<title>AI models - Aurelis Companion</title><style>");
+    h.push_str(include_str!("status_page.css"));
+    h.push_str("table{border-collapse:collapse;width:100%;margin:.5rem 0 1.5rem}td,th{text-align:left;padding:.35rem .6rem;border-bottom:1px solid #2a2f3a}td.num{text-align:right;font-variant-numeric:tabular-nums}.why{color:#9aa3b2;font-size:.9rem}</style></head><body><main>");
+    h.push_str("<h1>Aurelis Companion - AI models</h1>");
+    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a><a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a><a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab active\">AI models</a></nav>");
+    h.push_str("<p class=\"why\">Checked once a day. OpenRouter's catalogue is read here; the other providers' lists are read by the household's main television, which holds their keys, and only the model names come here. The televisions are sent the recommendation below.</p>");
+    h.push_str("<h2>What the televisions are told to ask</h2><table><tr><th>Provider</th><th>Model</th><th>Why</th><th>List read</th></tr>");
+    for (provider, _) in PREFERENCE {
+        let list = lists.get(*provider);
+        let (model, why) = match (recs.get(*provider), list) {
+            (Some(r), _) => (escape(&r.model), escape(&r.why)),
+            (None, None) => ("—".into(), "no list yet: the television keeps its own default".into()),
+            (None, Some(l)) => ("—".into(), escape(&match &l.error {
+                Some(e) => format!("list not read ({e}); the television keeps its own default"),
+                None if now - l.checked_at_ms > STALE_AFTER_MS => "list older than two days; the television keeps its own default".into(),
+                None => "none of the ranked models is offered; the television keeps its own default".into(),
+            })),
+        };
+        let read = list.map(|l| format!("{} by {}", age(now, l.checked_at_ms), escape(&l.read_by))).unwrap_or_else(|| "never".into());
+        h.push_str(&format!("<tr><td>{}</td><td><code>{model}</code></td><td class=\"why\">{why}</td><td>{read}</td></tr>", escape(provider)));
+    }
+    h.push_str("</table>");
+    if let Some(or) = lists.get("openrouter") {
+        let mut free: Vec<&ModelRow> = or.models.iter().filter(|m| m.is_free()).collect();
+        free.sort_by(|a, b| b.context.cmp(&a.context).then_with(|| a.id.cmp(&b.id)));
+        h.push_str(&format!("<h2>OpenRouter: free models today ({})</h2>", free.len()));
+        h.push_str("<p class=\"why\">Prices are OpenRouter's own, per million tokens. The free router chooses among these.</p>");
+        h.push_str("<table><tr><th>Model</th><th>Context</th><th>Input</th><th>Output</th></tr>");
+        for m in free {
+            h.push_str(&format!("<tr><td><code>{}</code></td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                escape(&m.id), m.context.map(|c| format!("{}k", c / 1000)).unwrap_or_else(|| "—".into()),
+                per_million(&m.prompt_price), per_million(&m.completion_price)));
+        }
+        h.push_str("</table>");
+    }
+    for (provider, list) in &lists {
+        if provider == "openrouter" || list.models.is_empty() {
+            continue;
+        }
+        h.push_str(&format!("<h2>{}: {} models listed</h2><p class=\"why\">This provider's list carries no prices; its free tier is its account's own.</p><p>", escape(provider), list.models.len()));
+        let ids: Vec<String> = list.models.iter().map(|m| format!("<code>{}</code>", escape(&m.id))).collect();
+        h.push_str(&ids.join(" · "));
+        h.push_str("</p>");
+    }
+    h.push_str("</main></body></html>");
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(provider: &str, ids: &[&str], at: i64) -> ProviderList {
+        ProviderList {
+            provider: provider.into(),
+            read_by: "test".into(),
+            checked_at_ms: at,
+            models: ids.iter().map(|i| ModelRow { id: (*i).into(), ..Default::default() }).collect(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_model_gives_way_to_the_next_on_the_order() {
+        let mut lists = BTreeMap::new();
+        lists.insert("groq".into(), list("groq", &["openai/gpt-oss-20b", "whisper-large-v3"], 0));
+        let r = recommend(&lists, 1000);
+        assert_eq!(r["groq"].model, "openai/gpt-oss-20b");
+        assert!(r["groq"].why.contains("no longer offered"));
+    }
+
+    #[test]
+    fn a_failed_stale_or_empty_list_recommends_nothing() {
+        let mut lists = BTreeMap::new();
+        let mut failed = list("gemini", &["gemini-2.5-flash-lite"], 0);
+        failed.error = Some("HTTP 401".into());
+        lists.insert("gemini".into(), failed);
+        lists.insert("groq".into(), list("groq", &["openai/gpt-oss-120b"], 0));
+        lists.insert("mistral".into(), list("mistral", &["codestral-latest"], 0));
+        let r = recommend(&lists, STALE_AFTER_MS + 1);
+        assert!(r.is_empty(), "{r:?}");
+        let r = recommend(&lists, 1000);
+        assert_eq!(r.keys().collect::<Vec<_>>(), vec!["groq"]);
+    }
+
+    #[test]
+    fn openrouter_prices_are_read_and_the_router_stands_while_free_models_exist() {
+        let body = br#"{"data":[{"id":"a/free-one:free","context_length":131072,"pricing":{"prompt":"0","completion":"0"}},
+            {"id":"b/paid","context_length":8000,"pricing":{"prompt":"0.000001","completion":"0.000002"}}]}"#;
+        let models = parse_openrouter(body).unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models[0].is_free() && !models[1].is_free());
+        assert_eq!(per_million(&models[1].prompt_price), "$1.00");
+        let mut lists = BTreeMap::new();
+        lists.insert("openrouter".into(), ProviderList { provider: "openrouter".into(), read_by: "companion".into(), checked_at_ms: 0, models, error: None });
+        assert_eq!(recommend(&lists, 1)["openrouter"].model, "openrouter/free");
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_last_good_models_with_its_reason() {
+        let dir = std::env::temp_dir().join(format!("aimodels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = ModelBoard::open(&dir);
+        board.record(list("groq", &["openai/gpt-oss-120b"], 0));
+        board.record(ProviderList { provider: "groq".into(), read_by: "t".into(), checked_at_ms: 5, models: vec![], error: Some("HTTP 503".into()) });
+        let l = board.lists().into_iter().find(|l| l.provider == "groq").unwrap();
+        assert_eq!(l.models.len(), 1);
+        assert_eq!(l.error.as_deref(), Some("HTTP 503"));
+        let page = render(&board, 10);
+        assert!(page.contains("list not read (HTTP 503)"), "{page}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

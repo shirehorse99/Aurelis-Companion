@@ -17,6 +17,7 @@ mod host;
 mod household;
 mod household_groups;
 mod keysafe;
+mod ai_models;
 mod mdns;
 mod metrics;
 mod pairing_routes;
@@ -144,6 +145,15 @@ async fn sports_extra_view(State(state): State<Arc<AppState>>, peer: Option<Conn
         return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Sports Extra management is only available from Home Assistant or this machine").into_response();
     }
     let page = sports_extra_page::render(&state.page_view(), &state.lineup, true);
+    (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
+}
+
+/// The free-model board (Companion only).
+async fn ai_models_view(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Response {
+    if !lineup_editor_request(peer, &headers) {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "AI models is only available from Home Assistant or this machine").into_response();
+    }
+    let page = ai_models::render(&state.ai_models, state.wall_ms());
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
 }
 
@@ -1189,6 +1199,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/unpair", post(pairing_routes::unpair))
         .route("/v1/ai/get", post(ai_store::get_route))
         .route("/v1/ai/put", post(ai_store::put_route))
+        .route(ai_models::PATH, get(ai_models::get_route).post(ai_models::post_route))
         .route("/v1/guide/register", post(guide_store::register_route))
         .route("/v1/guide/get", post(guide_store::get_route))
         .route("/v1/picture/get", post(picture_store::get_route))
@@ -1285,6 +1296,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/lineup", get(lineup_view))
         .route("/sports-extra", get(sports_extra_view))
         .route("/diagnostics", get(diagnostics_view))
+        .route("/ai-models", get(ai_models_view))
         .route("/sources", get(sources_ui::get))
         .route("/ui/guide_channels", get(ui_guide_channels))
         .route("/ui/starter.json", get(ui_starter_download))
@@ -1489,6 +1501,7 @@ async fn main() {
     // Handed-over AI jobs: a pass every 15 s, free providers first, paid only after the wait.
     if state.config.ai_runner {
         ai_runner::spawn(state.clone());
+        ai_models::spawn(state.clone());
         println!("AI runner on: a pass every {} s", ai_runner::PASS_EVERY.as_secs());
     } else {
         println!("AI runner off: {}", ai_jobs::RUNNER_OFF_REASON);
