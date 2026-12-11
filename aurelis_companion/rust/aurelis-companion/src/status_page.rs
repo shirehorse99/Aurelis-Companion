@@ -905,8 +905,20 @@ pub fn render_lineup_with_flash(
             h.push_str("<label>Group ");
             render_group_dropdown(&mut h, "", "", None, None, "Automatic", &sports_folders, true);
             h.push_str("</label>");
+            h.push_str("<button type=\"button\" class=\"btn-secondary\" id=\"bulk_select_all\">Select all shown</button>");
+            h.push_str("<button type=\"button\" class=\"btn-secondary\" id=\"bulk_select_none\">Deselect all</button>");
+            h.push_str("<span id=\"bulk_count\" role=\"status\" aria-live=\"polite\">0 selected</span>");
             h.push_str("<button type=\"submit\" class=\"btn-save\">Apply to selected</button>");
             h.push_str("</form>");
+            h.push_str(r#"<script>(() => {
+const all = () => [...document.getElementsByName('channel_ids')].filter(b => b.type === 'checkbox');
+const boxes = () => all().filter(b => b.offsetParent !== null);
+const count = () => { const n = all().filter(b => b.checked).length;
+    document.getElementById('bulk_count').textContent = n + ' selected'; };
+document.getElementById('bulk_select_all').addEventListener('click', () => { boxes().forEach(b => b.checked = true); count(); });
+document.getElementById('bulk_select_none').addEventListener('click', () => { all().forEach(b => b.checked = false); count(); });
+document.addEventListener('change', e => { if (e.target.name === 'channel_ids') count(); });
+})();</script>"#);
         }
 
         if operator {

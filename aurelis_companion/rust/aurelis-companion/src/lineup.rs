@@ -3936,6 +3936,7 @@ mod tests {
 
         let html = crate::status_page::render_lineup(&state.page_view(), &state.lineup, true, &ChannelQuery::default());
         assert_eq!(html.matches("name=\"channel_ids\"").count(), 3, "BBC One's two ids are one row");
+        assert!(html.contains("id=\"bulk_select_all\"") && html.contains("id=\"bulk_select_none\""), "bulk bar offers select all and deselect all");
         assert!(html.contains(">2 ids</span>"));
 
         // Hiding the folded row hides both ids.

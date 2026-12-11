@@ -2,6 +2,10 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.39 — 11 Dec 2026
+- Spreadsheet bulk actions: "Select all shown" ticks every channel on the page as filtered, "Deselect all"
+  clears them, and a count says how many are selected.
+
 ## 0.2.38 — 11 Dec 2026
 - Folders in every category work per country, as Sports Extra's always have. The Sports Extra page is now
   "Folders", with a Category picker: TV Extra, every other category and the household's own categories. A
