@@ -595,7 +595,7 @@ async fn ui_starter_save(State(state): State<Arc<AppState>>, peer: Option<Connec
     match starter::save(&state.config.data_dir, &list) {
         Ok(()) => {
             state.push_job(&format!("lineup: starter list saved, {} channels", list.entries.len()));
-            redirect_with_flash(&state, "../lineup?view=table", state::FlashKind::Success, format!("Starter list saved: {} channels.", list.entries.len()), None)
+            redirect_with_flash(&state, "../lineup?view=table", state::FlashKind::Success, format!("Starter list saved: {} channels.", list.entries.len()), Some("starter-list"))
         }
         Err(why) => ui_error_or_redirect(&state, &headers, "../lineup?view=table", format!("Starter list not saved — {why}")),
     }
@@ -615,7 +615,7 @@ async fn ui_starter_load(State(state): State<Arc<AppState>>, peer: Option<Connec
     match result {
         Ok(n) => {
             state.push_job(&format!("lineup: starter list loaded from a file, {n} channels"));
-            redirect_with_flash(&state, "../lineup?view=table", state::FlashKind::Success, format!("Starter list loaded: {n} channels."), None)
+            redirect_with_flash(&state, "../lineup?view=table", state::FlashKind::Success, format!("Starter list loaded: {n} channels."), Some("starter-list"))
         }
         Err(why) => ui_error_or_redirect(&state, &headers, "../lineup?view=table", format!("Starter list not loaded — {why}")),
     }

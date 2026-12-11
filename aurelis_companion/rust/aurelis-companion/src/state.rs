@@ -150,6 +150,8 @@ pub struct PageView {
     pub lineup_overrides_count: usize,
     pub lineup_channels_count: usize,
     pub lineup_etag: String,
+    /// The saved starter list, (saved at, channels), or None when there is none.
+    pub starter_saved: Option<(i64, usize)>,
 }
 
 impl AppState {
@@ -326,6 +328,7 @@ impl AppState {
             lineup_overrides_count: self.lineup.overrides_count(),
             lineup_channels_count: self.lineup.channels_count(),
             lineup_etag: self.lineup.overrides_etag(),
+            starter_saved: crate::starter::load(&self.config.data_dir).map(|l| (l.saved_at_ms, l.entries.len())),
         }
     }
 

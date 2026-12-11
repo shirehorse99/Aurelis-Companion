@@ -730,7 +730,9 @@ pub fn render_lineup_with_flash(
         h.push_str("</div></form></div></details>");
         // The starter list: names, categories, countries and dial numbers only — the arbiter's
         // starting point on every television, beneath each box's own edits.
-        h.push_str("<details class=\"starter-list\"><summary>Starter channel list</summary><p class=\"job-meta\">Saves each channel's name, category, country and dial number from this lineup — no ids, streams or logins. Televisions use it as their starting point; anything changed on a television still wins.</p>");
+        let starter_state = starter_state_text(view.starter_saved, view.now_ms);
+        h.push_str(&format!("<details id=\"starter-list\" class=\"starter-list\"{}><summary>Starter channel list — {}</summary>", if flash.is_some_and(|f| f.message.starts_with("Starter list")) { " open" } else { "" }, escape(&starter_state)));
+        h.push_str("<p class=\"job-meta\">Saves each channel's name, category, country and dial number from this lineup — no ids, streams or logins. Televisions use it as their starting point; anything changed on a television still wins.</p>");
         h.push_str("<div class=\"import-controls\"><form method=\"post\" action=\"ui/starter_save\"><button type=\"submit\" class=\"btn-save\">Save as starter list</button></form>");
         h.push_str("<a href=\"ui/starter.json\" class=\"btn-secondary\">Download starter list</a>");
         h.push_str("</div><form method=\"post\" action=\"ui/starter_load\" class=\"import-box\"><label>Paste a starter list file<textarea name=\"starter_json\" rows=\"4\" placeholder='{ \"version\": 1, \"entries\": [...] }'></textarea></label><button type=\"submit\" class=\"btn-save\">Load starter list</button></form></details>");
@@ -1527,3 +1529,21 @@ mod tests {
     }
 }
 
+/// What the starter section says about the saved list, so a save can be seen after the notice goes.
+pub fn starter_state_text(saved: Option<(i64, usize)>, now_ms: i64) -> String {
+    match saved {
+        Some((at, n)) if at > 0 => format!("saved {} ago, {n} channels", age(now_ms, at.max(0) as u64)),
+        Some((_, n)) => format!("saved, {n} channels"),
+        None => "none saved yet".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod starter_state_tests {
+    #[test]
+    fn says_when_and_how_many_or_none() {
+        assert_eq!(super::starter_state_text(None, 1_000), "none saved yet");
+        let s = super::starter_state_text(Some((1_000, 4979)), 1_000 + 2 * 3_600_000);
+        assert!(s.starts_with("saved ") && s.ends_with(" ago, 4979 channels"), "{s}");
+    }
+}
