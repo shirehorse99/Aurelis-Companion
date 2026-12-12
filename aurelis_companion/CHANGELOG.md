@@ -2,6 +2,10 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.43 — 12 Dec 2026
+- Categories made before 0.2.42 no longer show in every country: each shows only in the countries where
+  it has channels. To list one in a country where it has none yet, add a category of the same name there.
+
 ## 0.2.42 — 12 Dec 2026
 - A category you add appears only in the country whose list you added it in. Categories made before this
   still show everywhere; delete one from a country's list to take it out of that country only.

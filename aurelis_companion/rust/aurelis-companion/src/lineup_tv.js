@@ -128,10 +128,10 @@
     if (g) return g.label;
     return key === "SPORT_EXTRA" ? "Sports Extra" : key;
   }
-  // Whether a household category shows in a country's list (made there, or made before lists were per country).
+  // Whether a household category shows in a country's list with no channel there (made or added there).
   function listedIn(c, country) {
     if ((c.removed_from || []).includes(country)) return false;
-    return !(c.countries && c.countries.length) || c.countries.includes(country);
+    return (c.countries || []).includes(country);
   }
   function groupsCall(action, fields) {
     return call("ui/groups", Object.assign(tabRef(), { action }, fields));

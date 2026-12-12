@@ -39,9 +39,11 @@ pub struct HouseholdCategory {
 }
 
 impl HouseholdCategory {
-    /// Whether [country]'s list shows it.
+    /// Whether [country]'s list shows it even with no channel there. A category made before lists
+    /// were per country names no country, so it shows only where it has channels (owner, 12 Dec
+    /// 2026: "its in every country").
     pub fn listed_in(&self, country: &str) -> bool {
-        !self.removed_from.contains(country) && (self.countries.is_empty() || self.countries.contains(country))
+        !self.removed_from.contains(country) && self.countries.contains(country)
     }
 }
 
@@ -214,9 +216,8 @@ impl HouseholdGroups {
     /// Puts a category taken out of [country]'s list back into it.
     pub fn restore_category_in(&mut self, key: &str, country: &str) -> bool {
         self.categories.iter_mut().find(|c| c.key == key).is_some_and(|c| {
-            let was = c.removed_from.remove(country) || (!c.countries.is_empty() && !c.countries.contains(country));
-            if !c.countries.is_empty() { c.countries.insert(country.to_owned()); }
-            was
+            let removed = c.removed_from.remove(country);
+            c.countries.insert(country.to_owned()) || removed
         })
     }
 

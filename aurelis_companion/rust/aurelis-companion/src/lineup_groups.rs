@@ -480,6 +480,11 @@ mod tests {
         let back = store.add_or_restore_household_category("new york", "GB", None).unwrap();
         assert_eq!(back.key, ny.key);
         assert!(store.household_groups().category(&ny.key).unwrap().listed_in("GB"));
+        // Made before lists were per country, with no channel: no country lists it.
+        let old = store.add_household_category("Old").unwrap();
+        assert!(!store.household_groups().category(&old.key).unwrap().listed_in("US"));
+        store.add_or_restore_household_category("old", "US", None).unwrap();
+        assert!(store.household_groups().category(&old.key).unwrap().listed_in("US"));
     }
 
     #[test]
