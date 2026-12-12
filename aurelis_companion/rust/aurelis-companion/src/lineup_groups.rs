@@ -121,7 +121,7 @@ impl LineupStore {
                 .filter(|tab| tab.country == country)
                 .map(|tab| tab.group.as_str())
                 .collect();
-            known.extend(groups.categories.iter().map(|category| category.key.as_str()));
+            known.extend(groups.categories.iter().filter(|c| !c.removed_from.contains(&country)).map(|category| category.key.as_str()));
             if groups.folders.iter().any(|folder| folder.category == "SPORT_EXTRA"
                 && folder.country.as_deref().is_none_or(|value| value == country) && !super::is_adult_group(&folder.path))
             {
@@ -179,6 +179,67 @@ impl LineupStore {
             },
             moved,
         })
+    }
+
+    /// Deletes a household category from one country's list: that country's channels in it go back
+    /// to their automatic groups; every other country keeps the category and its channels.
+    pub fn delete_household_category_in(&self, key: &str, country: &str) -> Result<GroupsChange, String> {
+        let country = super::dial_country(Some(country));
+        let name = self.household_groups().category(key).map(|c| c.name.clone());
+        let moved = {
+            let channels = self.channels.lock().unwrap();
+            let mut overrides = self.overrides.lock().unwrap();
+            let mut updated = overrides.clone();
+            let now = (self.wall)();
+            let mut moved = 0;
+            for (id, row) in updated.iter_mut() {
+                let first = row.category.as_deref().and_then(|csv| csv.split(',').next()).map(str::trim);
+                if first != Some(key) {
+                    continue;
+                }
+                let (group, _) = channel_dial(channels.get(id), Some(row));
+                if group.country != country {
+                    continue;
+                }
+                row.category = None;
+                row.sports_extra_group = None;
+                row.channel_number = None;
+                row.position = None;
+                row.updated_at_ms = now;
+                moved += 1;
+            }
+            updated.retain(|_, row| !row.is_empty());
+            if moved > 0 {
+                self.persist_overrides(&updated)?;
+                *overrides = updated;
+            }
+            moved
+        };
+        let removed = self.edit_groups(|g| g.remove_category_from(key, &country))?;
+        let name = name.unwrap_or(removed.name);
+        Ok(GroupsChange {
+            message: if moved == 0 {
+                format!("Removed {name} from {country}. Other countries keep it.")
+            } else {
+                format!("Removed {name} from {country}; {} went back to the groups Aurelis puts them in. Other countries keep it.", plural(moved, "channel", "channels"))
+            },
+            moved,
+        })
+    }
+
+    /// Adds a category, or puts back one of that name taken out of [country]'s list.
+    pub fn add_or_restore_household_category(&self, name: &str, country: &str, protected: Option<bool>) -> Result<HouseholdCategory, String> {
+        let country = super::dial_country(Some(country));
+        let existing = self.household_groups().categories.into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name.trim()) && c.removed_from.contains(&country));
+        if let Some(c) = existing {
+            self.edit_groups(|g| { g.restore_category_in(&c.key, &country); Ok(()) })?;
+            return Ok(c);
+        }
+        match protected {
+            Some(true) => self.add_household_category_with_pin(name, true),
+            _ => self.add_household_category(name),
+        }
     }
 
     pub fn add_household_folder(&self, category: &str, parent: Option<&str>, name: &str) -> Result<String, String> {
@@ -384,6 +445,29 @@ mod tests {
 
     fn tab(country: &str, group: &str, folder: Option<&str>) -> TabRef {
         TabRef { country: country.into(), group: group.into(), folder: folder.map(str::to_owned) }
+    }
+
+    /// Owner, 12 Dec 2026: "deleting the new york folder in gb list deleted new york folder in us list".
+    #[test]
+    fn deleting_a_category_from_one_country_keeps_it_in_the_others() {
+        let (store, _dir) = store();
+        let ny = store.add_household_category("New York").unwrap();
+        store.report_channels(vec![
+            channel("gb1", "NY One", "ENTERTAINMENT", None),
+            channel("us1", "NY Two", "ENTERTAINMENT", None),
+        ]).unwrap();
+        for (id, cc) in [("gb1", "GB"), ("us1", "US")] {
+            store.save_override(super::super::SaveOverrideRequest { channel_id: id.into(), category: Some(ny.key.clone()), country_code: Some(cc.into()), ..Default::default() }).unwrap();
+        }
+        let change = store.delete_household_category_in(&ny.key, "GB").unwrap();
+        assert_eq!(change.moved, 1);
+        let groups = store.household_groups();
+        assert!(groups.category(&ny.key).is_some(), "the US keeps New York");
+        assert!(store.get_override("us1").and_then(|r| r.category).as_deref() == Some(ny.key.as_str()));
+        assert!(store.get_override("gb1").and_then(|r| r.category).is_none());
+        let back = store.add_or_restore_household_category("new york", "GB", None).unwrap();
+        assert_eq!(back.key, ny.key);
+        assert!(store.household_groups().categories.iter().all(|c| c.removed_from.is_empty()));
     }
 
     #[test]

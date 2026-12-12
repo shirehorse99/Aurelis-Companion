@@ -212,7 +212,7 @@
       const sport = keys.indexOf("SPORT");
       keys.splice(sport < 0 ? keys.length : sport + 1, 0, "SPORT_EXTRA");
     }
-    for (const c of household().categories) if (!keys.includes(c.key)) keys.push(c.key);
+    for (const c of household().categories) if (!keys.includes(c.key) && !(c.removed_from || []).includes(country)) keys.push(c.key);
 
     const items = [];
     const options = [];
@@ -257,8 +257,8 @@
           }));
           tools.push(tool("✕", "Delete " + label, () => {
             const ask = total
-              ? "Delete " + label + "? Its " + total + " channel(s) go back to the groups Aurelis puts them in, without dial numbers."
-              : "Delete " + label + "?";
+              ? "Delete " + label + " from " + country + "? Its " + total + " channel(s) here go back to the groups Aurelis puts them in, without dial numbers. Other countries keep it."
+              : "Delete " + label + " from " + country + "? Other countries keep it.";
             if (confirm(ask)) groupsCall("deleteCategory", { category: key });
           }));
         } else {

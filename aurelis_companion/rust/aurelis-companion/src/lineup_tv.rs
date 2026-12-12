@@ -142,10 +142,7 @@ pub async fn post_groups(
     let path = req.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
     let mut tab = req.tab.clone();
     let result: Result<String, String> = match req.action.as_str() {
-        "addCategory" => match req.pin_protected {
-            Some(true) => store.add_household_category_with_pin(name, true),
-            _ => store.add_household_category(name),
-        }.map(|c| {
+        "addCategory" => store.add_or_restore_household_category(name, &tab.country, req.pin_protected).map(|c| {
             tab = TabRef { country: tab.country.clone(), group: c.key.clone(), folder: None };
             format!("Added {}. Move channels into it from a channel's ⋯ menu; every television shows it once it has a channel.", c.name)
         }),
@@ -159,7 +156,7 @@ pub async fn post_groups(
             .map(|()| "Folder order saved.".to_owned()),
         "saveCategoryOrder" => store.save_category_order(&tab.country, req.order).map(|()| "Category order saved.".to_owned()),
         "moveCategory" => store.move_household_category(category, req.index.unwrap_or(0)).map(|()| "Category order saved.".to_owned()),
-        "deleteCategory" => store.delete_household_category(category).map(|change| {
+        "deleteCategory" => store.delete_household_category_in(category, &tab.country).map(|change| {
             if tab.group == category {
                 tab = TabRef { country: tab.country.clone(), group: "ENTERTAINMENT".into(), folder: None };
             }

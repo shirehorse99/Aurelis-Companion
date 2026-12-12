@@ -2,6 +2,11 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.41 — 12 Dec 2026
+- Deleting one of your own categories on a country's page removes it from that country only: its channels
+  there go back to their automatic groups, and every other country keeps the category and its channels.
+  Adding a category of the same name on that page brings it back.
+
 ## 0.2.40 — 11 Dec 2026
 - The order you give the categories for a country now reaches the televisions: the guide's category
   tabs, each with its folders, follow it (needs the television update of the same day).

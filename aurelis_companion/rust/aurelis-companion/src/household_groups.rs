@@ -28,6 +28,10 @@ const MAX_FOLDER_DEPTH: usize = 3;
 pub struct HouseholdCategory {
     pub key: String,
     pub name: String,
+    /// Countries it was deleted from (owner, 12 Dec 2026: deleting New York from the GB list
+    /// deleted it from the US list too). It stays everywhere else.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_from: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,7 +151,7 @@ impl HouseholdGroups {
         if self.name_taken(&name, None) {
             return Err(format!("There is already a category called {name}."));
         }
-        let category = HouseholdCategory { key: format!("{HOUSEHOLD_KEY_PREFIX}{}", self.next_key.max(1)), name };
+        let category = HouseholdCategory { key: format!("{HOUSEHOLD_KEY_PREFIX}{}", self.next_key.max(1)), name, removed_from: BTreeSet::new() };
         self.next_key = self.next_key.max(1) + 1;
         self.categories.push(category.clone());
         Ok(category)
@@ -177,6 +181,27 @@ impl HouseholdGroups {
             !categories.is_empty()
         });
         Ok(self.categories.remove(index))
+    }
+
+    /// Takes a household category out of one country's list; it stays in every other country.
+    pub fn remove_category_from(&mut self, key: &str, country: &str) -> Result<HouseholdCategory, String> {
+        Self::refuse_builtin(key, "deleted")?;
+        let category = self.categories.iter_mut().find(|c| c.key == key)
+            .ok_or_else(|| "That category no longer exists.".to_owned())?;
+        category.removed_from.insert(country.to_owned());
+        let out = category.clone();
+        if let Some(order) = self.category_order.get_mut(country) {
+            order.retain(|k| k != key);
+            if order.is_empty() {
+                self.category_order.remove(country);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Puts a category taken out of [country]'s list back into it.
+    pub fn restore_category_in(&mut self, key: &str, country: &str) -> bool {
+        self.categories.iter_mut().find(|c| c.key == key).is_some_and(|c| c.removed_from.remove(country))
     }
 
     /// Moves a household category to `index` among the household's categories.
@@ -401,7 +426,7 @@ mod tests {
     fn a_new_category_gets_a_key_that_is_never_reused() {
         let mut g = groups();
         let a = g.add_category("  Christmas   films ").unwrap();
-        assert_eq!(a, HouseholdCategory { key: "HC_1".into(), name: "Christmas films".into() });
+        assert_eq!(a, HouseholdCategory { key: "HC_1".into(), name: "Christmas films".into(), removed_from: BTreeSet::new() });
         g.delete_category("HC_1").unwrap();
         assert_eq!(g.add_category("Kids' favourites").unwrap().key, "HC_2");
         assert!(is_household_key("HC_2"));
