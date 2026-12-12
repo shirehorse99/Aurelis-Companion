@@ -128,6 +128,11 @@
     if (g) return g.label;
     return key === "SPORT_EXTRA" ? "Sports Extra" : key;
   }
+  // Whether a household category shows in a country's list (made there, or made before lists were per country).
+  function listedIn(c, country) {
+    if ((c.removed_from || []).includes(country)) return false;
+    return !(c.countries && c.countries.length) || c.countries.includes(country);
+  }
   function groupsCall(action, fields) {
     return call("ui/groups", Object.assign(tabRef(), { action }, fields));
   }
@@ -212,7 +217,7 @@
       const sport = keys.indexOf("SPORT");
       keys.splice(sport < 0 ? keys.length : sport + 1, 0, "SPORT_EXTRA");
     }
-    for (const c of household().categories) if (!keys.includes(c.key) && !(c.removed_from || []).includes(country)) keys.push(c.key);
+    for (const c of household().categories) if (!keys.includes(c.key) && listedIn(c, country)) keys.push(c.key);
 
     const items = [];
     const options = [];

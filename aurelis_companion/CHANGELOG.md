@@ -2,6 +2,10 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.42 — 12 Dec 2026
+- A category you add appears only in the country whose list you added it in. Categories made before this
+  still show everywhere; delete one from a country's list to take it out of that country only.
+
 ## 0.2.41 — 12 Dec 2026
 - Deleting one of your own categories on a country's page removes it from that country only: its channels
   there go back to their automatic groups, and every other country keeps the category and its channels.

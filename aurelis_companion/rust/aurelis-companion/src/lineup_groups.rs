@@ -121,7 +121,7 @@ impl LineupStore {
                 .filter(|tab| tab.country == country)
                 .map(|tab| tab.group.as_str())
                 .collect();
-            known.extend(groups.categories.iter().filter(|c| !c.removed_from.contains(&country)).map(|category| category.key.as_str()));
+            known.extend(groups.categories.iter().filter(|c| c.listed_in(&country)).map(|category| category.key.as_str()));
             if groups.folders.iter().any(|folder| folder.category == "SPORT_EXTRA"
                 && folder.country.as_deref().is_none_or(|value| value == country) && !super::is_adult_group(&folder.path))
             {
@@ -231,15 +231,23 @@ impl LineupStore {
     pub fn add_or_restore_household_category(&self, name: &str, country: &str, protected: Option<bool>) -> Result<HouseholdCategory, String> {
         let country = super::dial_country(Some(country));
         let existing = self.household_groups().categories.into_iter()
-            .find(|c| c.name.eq_ignore_ascii_case(name.trim()) && c.removed_from.contains(&country));
+            .find(|c| c.name.eq_ignore_ascii_case(name.trim()) && !c.listed_in(&country));
         if let Some(c) = existing {
             self.edit_groups(|g| { g.restore_category_in(&c.key, &country); Ok(()) })?;
             return Ok(c);
         }
-        match protected {
+        let made = match protected {
             Some(true) => self.add_household_category_with_pin(name, true),
             _ => self.add_household_category(name),
-        }
+        }?;
+        // A new category belongs to the country whose list it was made in.
+        self.edit_groups(|g| {
+            if let Some(c) = g.categories.iter_mut().find(|c| c.key == made.key) {
+                c.countries.insert(country.clone());
+            }
+            Ok(())
+        })?;
+        Ok(made)
     }
 
     pub fn add_household_folder(&self, category: &str, parent: Option<&str>, name: &str) -> Result<String, String> {
@@ -465,9 +473,13 @@ mod tests {
         assert!(groups.category(&ny.key).is_some(), "the US keeps New York");
         assert!(store.get_override("us1").and_then(|r| r.category).as_deref() == Some(ny.key.as_str()));
         assert!(store.get_override("gb1").and_then(|r| r.category).is_none());
+        let usa = store.add_or_restore_household_category("USA 1", "US", None).unwrap();
+        let groups = store.household_groups();
+        let usa = groups.category(&usa.key).unwrap();
+        assert!(usa.listed_in("US") && !usa.listed_in("GB"), "made in the US list, shown only there");
         let back = store.add_or_restore_household_category("new york", "GB", None).unwrap();
         assert_eq!(back.key, ny.key);
-        assert!(store.household_groups().categories.iter().all(|c| c.removed_from.is_empty()));
+        assert!(store.household_groups().category(&ny.key).unwrap().listed_in("GB"));
     }
 
     #[test]
