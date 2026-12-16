@@ -85,6 +85,10 @@ pub struct RecordingEntry {
     pub episode_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub programme_year: Option<String>,
+    /// The folder the file is in, when it is not the Companion's own (a USB drive or network
+    /// folder from `recording_dirs`). Absent for every recording made before places existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 /// Conflict resolution strategy for overlapping recordings
@@ -305,6 +309,52 @@ pub struct DiskInfo {
     pub pressure: DiskPressure,
 }
 
+/// One place recordings may be written, as the status page shows it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingPlace {
+    pub path: String,
+    /// A short name to show: "Companion" for its own folder, else the folder's last part.
+    pub name: String,
+    /// Size of the disk the place is on, in MB, when it can be told.
+    pub disk_total_mb: Option<u64>,
+    /// The Companion's own folder (always there) rather than one from `recording_dirs`.
+    pub own: bool,
+    pub free_mb: Option<u64>,
+    pub used_mb: u64,
+    /// The `recording_max_gb` limit, in MB, when one is set.
+    pub limit_mb: Option<u64>,
+    pub recordings: usize,
+    /// Why nothing new can be written here, when that is so.
+    pub problem: Option<String>,
+}
+
+fn describe_place(path: &Path, own: bool) -> RecordingPlace {
+    let problem = if !path.is_dir() {
+        Some("not found: is the drive or network folder mounted in Home Assistant?".to_string())
+    } else {
+        let probe = path.join(".aurelis-write-test");
+        match std::fs::write(&probe, b"") {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                None
+            }
+            Err(e) => Some(format!("cannot be written to: {e}")),
+        }
+    };
+    let free_mb = crate::host::free_disk_bytes(path).ok().map(|b| b / (1024 * 1024));
+    // What may be used, after the disk floor every place keeps.
+    let free_mb = free_mb.map(|f| f.saturating_sub(crate::host::MIN_FREE_DISK_MB));
+    let problem = problem.or_else(|| (free_mb == Some(0)).then(|| format!("low: under {} MB free on its disk", crate::host::MIN_FREE_DISK_MB)));
+    let name = if own {
+        "Companion".to_string()
+    } else {
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+    };
+    let disk_total_mb = crate::host::total_disk_bytes(path).ok().map(|b| b / (1024 * 1024));
+    RecordingPlace { path: path.display().to_string(), name, disk_total_mb, own, free_mb, used_mb: 0, limit_mb: None, recordings: 0, problem }
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredRecordings {
     version: u32,
@@ -385,6 +435,10 @@ struct StoredSeriesRules {
 pub struct DvrStore {
     dir: PathBuf,
     files_dir: PathBuf,
+    /// Extra places a new recording may go, from `recording_dirs`.
+    places: Vec<PathBuf>,
+    /// The most each place may hold, from `recording_max_gb` (None: no limit but the disk).
+    max_mb: Option<u64>,
     recordings: Mutex<HashMap<String, RecordingEntry>>,
     series_rules: Mutex<HashMap<String, SeriesRecordingRule>>,
     gate: tokio::sync::Mutex<()>,
@@ -401,6 +455,10 @@ fn generate_id() -> String {
 
 impl DvrStore {
     pub fn open(data_dir: &Path, wall: WallClock) -> Arc<DvrStore> {
+        Self::open_with_places(data_dir, Vec::new(), None, wall)
+    }
+
+    pub fn open_with_places(data_dir: &Path, places: Vec<PathBuf>, max_mb: Option<u64>, wall: WallClock) -> Arc<DvrStore> {
         let dir = data_dir.join(DIR_NAME);
         let files_dir = dir.join(FILES_DIR);
         let _ = std::fs::create_dir_all(&files_dir);
@@ -412,7 +470,7 @@ impl DvrStore {
         if let Ok(content) = std::fs::read_to_string(&index_path) {
             if let Ok(stored) = serde_json::from_str::<StoredRecordings>(&content) {
                 for mut entry in stored.recordings {
-                    let file = files_dir.join(format!("{}.ts", entry.id));
+                    let file = entry.location.as_deref().map(PathBuf::from).unwrap_or_else(|| files_dir.clone()).join(format!("{}.ts", entry.id));
                     if let Ok(meta) = std::fs::metadata(&file) {
                         let actual_len = meta.len();
                         entry.bytes_written = actual_len;
@@ -437,6 +495,8 @@ impl DvrStore {
         Arc::new(DvrStore {
             dir,
             files_dir,
+            places,
+            max_mb,
             recordings: Mutex::new(recordings),
             series_rules: Mutex::new(series_rules),
             gate: tokio::sync::Mutex::new(()),
@@ -498,13 +558,15 @@ impl DvrStore {
         if req.end_ms <= now {
             return Err((StatusCode::BAD_REQUEST, "recording is already in the past".to_string()));
         }
-        if free_disk_mb < crate::host::MIN_FREE_DISK_MB {
+        if free_disk_mb < crate::host::MIN_FREE_DISK_MB && self.places.is_empty() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("Companion free disk ({free_disk_mb} MB) is below 2048 MB floor"),
             ));
         }
 
+        // Chosen before the lock: describing the places reads the recordings too.
+        let location = self.pick_place(0).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
         let mut lock = self.lock();
 
         // Check for conflicting overlap on the same channel
@@ -555,6 +617,7 @@ impl DvrStore {
             episode_number: None,
             episode_title: None,
             programme_year: None,
+            location: location.clone(),
         };
 
         lock.insert(id, entry.clone());
@@ -579,7 +642,7 @@ impl DvrStore {
         free_disk_mb: u64,
     ) -> Result<RecordingEntry, (StatusCode, String)> {
         let now = (self.wall)();
-        if free_disk_mb < crate::host::MIN_FREE_DISK_MB {
+        if free_disk_mb < crate::host::MIN_FREE_DISK_MB && self.places.is_empty() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("Companion free disk ({free_disk_mb} MB) is below 2048 MB floor"),
@@ -601,6 +664,8 @@ impl DvrStore {
         let padded_end = end_ms.saturating_add(padding_after_ms);
 
         // Check for conflicts
+        // Chosen before the lock: describing the places reads the recordings too.
+        let location = self.pick_place(0).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
         let mut lock = self.lock();
         for existing in lock.values() {
             if existing.channel_id == channel_id
@@ -652,6 +717,7 @@ impl DvrStore {
             episode_number: None,
             episode_title: None,
             programme_year: None,
+            location: location.clone(),
         };
 
         lock.insert(id, entry.clone());
@@ -666,7 +732,7 @@ impl DvrStore {
     /// This creates a rule that will match future EPG programmes and schedule recordings.
     pub fn schedule_series(&self, req: SeriesScheduleRequest, free_disk_mb: u64) -> Result<SeriesRecordingRule, (StatusCode, String)> {
         let now = (self.wall)();
-        if free_disk_mb < crate::host::MIN_FREE_DISK_MB {
+        if free_disk_mb < crate::host::MIN_FREE_DISK_MB && self.places.is_empty() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("Companion free disk ({free_disk_mb} MB) is below 2048 MB floor"),
@@ -930,11 +996,11 @@ impl DvrStore {
         }
 
         // Remove from memory
-        lock.remove(id);
+        let location = lock.remove(id).and_then(|e| e.location);
         let _ = self.persist_locked(&lock);
 
         // Delete underlying file
-        let path = self.files_dir.join(format!("{id}.ts"));
+        let path = self.path_in(location.as_deref(), id);
         if let Ok(meta) = std::fs::metadata(&path) {
             self.total_bytes.fetch_sub(meta.len(), Ordering::Relaxed);
             let _ = std::fs::remove_file(path);
@@ -979,8 +1045,8 @@ impl DvrStore {
                 if freed_bytes >= needed_bytes {
                     break;
                 }
-                lock.remove(&id);
-                let path = self.files_dir.join(format!("{id}.ts"));
+                let location = lock.remove(&id).and_then(|e| e.location);
+                let path = self.path_in(location.as_deref(), &id);
                 if let Ok(meta) = std::fs::metadata(&path) {
                     let file_len = meta.len();
                     self.total_bytes.fetch_sub(file_len, Ordering::Relaxed);
@@ -1080,8 +1146,8 @@ impl DvrStore {
                     continue;
                 }
 
-                lock.remove(&id);
-                let path = self.files_dir.join(format!("{id}.ts"));
+                let location = lock.remove(&id).and_then(|e| e.location);
+                let path = self.path_in(location.as_deref(), &id);
                 if let Ok(meta) = std::fs::metadata(&path) {
                     let file_len = meta.len();
                     self.total_bytes.fetch_sub(file_len, Ordering::Relaxed);
@@ -1266,7 +1332,119 @@ impl DvrStore {
     }
 
     pub fn file_path(&self, id: &str) -> PathBuf {
-        self.files_dir.join(format!("{id}.ts"))
+        let location = self.lock().get(id).and_then(|e| e.location.clone());
+        self.path_in(location.as_deref(), id)
+    }
+
+    fn path_in(&self, location: Option<&str>, id: &str) -> PathBuf {
+        location.map(PathBuf::from).unwrap_or_else(|| self.files_dir.clone()).join(format!("{id}.ts"))
+    }
+
+    /// Every place a recording may be written, with what can be said about it now: the Companion's
+    /// own folder first, then each of `recording_dirs`.
+    pub fn places(&self) -> Vec<RecordingPlace> {
+        let mut out = vec![describe_place(&self.files_dir, true)];
+        out.extend(self.places.iter().map(|p| describe_place(p, false)));
+        let lock = self.lock();
+        for place in &mut out {
+            let here: Vec<&RecordingEntry> = lock
+                .values()
+                .filter(|e| match (&e.location, place.own) {
+                    (None, true) => true,
+                    (Some(l), false) => Path::new(l) == Path::new(&place.path),
+                    _ => false,
+                })
+                .collect();
+            place.recordings = here.len();
+            place.used_mb = here.iter().map(|e| e.bytes_written).sum::<u64>().div_ceil(1024 * 1024);
+            if let Some(max) = self.max_mb {
+                // The limit is room as much as the disk is: free is whichever runs out first.
+                let room = max.saturating_sub(place.used_mb);
+                place.free_mb = Some(place.free_mb.map_or(room, |f| f.min(room)));
+                place.limit_mb = Some(max);
+                if room == 0 && place.problem.is_none() {
+                    place.problem = Some(format!("full: holds {} MB of its {} MB limit", place.used_mb, max));
+                }
+            }
+        }
+        out
+    }
+
+    /// Where a new recording goes: the usable place with the most free space. `None` is the
+    /// Companion's own folder; a place that cannot be written to is passed over.
+    /// When no place can take it, the reason names each place and why.
+    ///
+    /// `need_mb` is what the recording is expected to take: a place with that much room is
+    /// preferred, and with none, the place with the most room (a recording that runs short there
+    /// moves on while it records).
+    fn pick_place(&self, need_mb: u64) -> Result<Option<String>, String> {
+        let places = self.places();
+        let usable = || places.iter().filter(|p| p.problem.is_none());
+        let roomy = usable().filter(|p| p.free_mb.unwrap_or(0) >= need_mb).max_by_key(|p| p.free_mb.unwrap_or(0));
+        match roomy.or_else(|| usable().max_by_key(|p| p.free_mb.unwrap_or(0))) {
+            Some(p) => Ok((!p.own).then(|| p.path.clone())),
+            None => Err(format!(
+                "no recording place has room: {}",
+                places.iter().map(|p| format!("{} {}", p.path, p.problem.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("; "),
+            )),
+        }
+    }
+
+    /// Before a recording starts: keep its place if that place can take `need_mb`, else move it to
+    /// one that can. A place that is merely tight is kept when nowhere is better. `Err` when no
+    /// place can be written to at all.
+    pub fn prepare_place(&self, id: &str, need_mb: u64) -> Result<(), String> {
+        let current = self.lock().get(id).and_then(|e| e.location.clone());
+        let places = self.places();
+        let here = places.iter().find(|p| match (&current, p.own) {
+            (None, true) => true,
+            (Some(l), false) => Path::new(l) == Path::new(&p.path),
+            _ => false,
+        });
+        if here.is_some_and(|p| p.problem.is_none() && p.free_mb.unwrap_or(0) >= need_mb) {
+            return Ok(());
+        }
+        let chosen = self.pick_place(need_mb)?;
+        if chosen != current {
+            let mut lock = self.lock();
+            if let Some(e) = lock.get_mut(id) {
+                eprintln!("dvr {id}: moved from {} to {} before it started (needs about {need_mb} MB)", current.as_deref().unwrap_or("the Companion's folder"), chosen.as_deref().unwrap_or("the Companion's folder"));
+                e.location = chosen;
+                let _ = self.persist_locked(&lock);
+            }
+        }
+        Ok(())
+    }
+
+    /// While recording into `dir`: `Some(why)` when that place has run low or reached its limit.
+    pub fn place_low(&self, dir: &Path) -> Option<String> {
+        self.places().into_iter().find(|p| Path::new(&p.path) == dir).and_then(|p| p.problem)
+    }
+
+    /// A place other than `dir` with room for `need_mb` (or the most room), for a recording that
+    /// has to move on. `None` is the Companion's own folder.
+    pub fn place_other_than(&self, dir: &Path, need_mb: u64) -> Option<PathBuf> {
+        let places = self.places();
+        let others = || places.iter().filter(|p| p.problem.is_none() && Path::new(&p.path) != dir);
+        others()
+            .filter(|p| p.free_mb.unwrap_or(0) >= need_mb)
+            .max_by_key(|p| p.free_mb.unwrap_or(0))
+            .or_else(|| others().max_by_key(|p| p.free_mb.unwrap_or(0)))
+            .map(|p| PathBuf::from(&p.path))
+    }
+
+    /// The folder a recording's file is in now.
+    pub fn place_dir(&self, id: &str) -> PathBuf {
+        self.file_path(id).parent().map(Path::to_path_buf).unwrap_or_else(|| self.files_dir.clone())
+    }
+
+    /// After a recording was joined into `dir`: record that its file now lives there.
+    pub fn set_place(&self, id: &str, dir: &Path) {
+        let mut lock = self.lock();
+        if let Some(e) = lock.get_mut(id) {
+            e.location = (dir != self.files_dir).then(|| dir.display().to_string());
+            let _ = self.persist_locked(&lock);
+        }
     }
 
     #[cfg(test)]
@@ -1286,6 +1464,12 @@ impl DvrStore {
         let _guard = self.gate.lock().await;
         {
             let mut lock = self.lock();
+            // Files kept on another drive are not under this store's own folder.
+            for e in lock.values() {
+                if let Some(l) = &e.location {
+                    let _ = std::fs::remove_file(Path::new(l).join(format!("{}.ts", e.id)));
+                }
+            }
             lock.clear();
         }
         self.total_bytes.store(0, Ordering::Relaxed);
@@ -1330,13 +1514,15 @@ impl DvrStore {
         if req.end_ms <= now {
             return Err((StatusCode::BAD_REQUEST, "recording is already in the past".to_string()));
         }
-        if free_disk_mb < crate::host::MIN_FREE_DISK_MB {
+        if free_disk_mb < crate::host::MIN_FREE_DISK_MB && self.places.is_empty() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("Companion free disk ({free_disk_mb} MB) is below 2048 MB floor"),
             ));
         }
 
+        // Chosen before the lock: describing the places reads the recordings too.
+        let location = self.pick_place(0).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
         let mut lock = self.lock();
         
         // Check for conflicts
@@ -1389,6 +1575,7 @@ impl DvrStore {
             episode_number: req.episode_number,
             episode_title: req.episode_title,
             programme_year: req.programme_year,
+            location: location.clone(),
         };
 
         lock.insert(id, entry.clone());
@@ -1455,10 +1642,10 @@ impl DvrStore {
     /// External Scheduler API: Delete a recording (removes file and entry)
     pub fn external_delete(&self, id: &str) -> Result<(), (StatusCode, String)> {
         let mut lock = self.lock();
-        if lock.remove(id).is_none() {
+        let Some(removed) = lock.remove(id) else {
             return Err((StatusCode::NOT_FOUND, "recording not found".to_string()));
-        }
-        let path = self.files_dir.join(format!("{id}.ts"));
+        };
+        let path = self.path_in(removed.location.as_deref(), id);
         if let Ok(meta) = std::fs::metadata(&path) {
             self.total_bytes.fetch_sub(meta.len(), Ordering::Relaxed);
             let _ = std::fs::remove_file(path);
@@ -1521,13 +1708,11 @@ pub async fn run_dvr_scheduler(state: Arc<AppState>) {
 
                 // If due to start (within 30s before start or currently in progress)
                 if entry.scheduled_start_ms <= now + 30_000 {
-                    if free_disk_mb < crate::host::MIN_FREE_DISK_MB {
-                        state.dvr.update_status(
-                            &entry.id,
-                            RecordingStatus::Failed,
-                            Some(0),
-                            Some(format!("cancelled: free disk ({free_disk_mb} MB) below 2048 MB floor")),
-                        );
+                    // A place that is low, full or too small for this recording gives way to one
+                    // that has room; with nowhere to write at all, it fails and says why.
+                    let need = expected_mb(now.max(entry.scheduled_start_ms), entry.scheduled_end_ms);
+                    if let Err(why) = state.dvr.prepare_place(&entry.id, need) {
+                        state.dvr.update_status(&entry.id, RecordingStatus::Failed, Some(0), Some(format!("cancelled: {why}")));
                         continue;
                     }
 
@@ -1540,6 +1725,14 @@ pub async fn run_dvr_scheduler(state: Arc<AppState>) {
             }
         }
     }
+}
+
+/// What a recording is expected to take, for choosing where it goes: 4 GB an hour, a high-bitrate
+/// HD channel. An estimate, so a place is checked again while the recording runs.
+const ESTIMATE_MB_PER_HOUR: i64 = 4096;
+
+fn expected_mb(from_ms: i64, to_ms: i64) -> u64 {
+    ((to_ms - from_ms).max(0) * ESTIMATE_MB_PER_HOUR / 3_600_000) as u64
 }
 
 /// How long a connect may take, and how long a live stream may go silent, before the capture
@@ -1561,6 +1754,10 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry) {
     state.dvr.update_status(&entry.id, RecordingStatus::Recording, None, None);
 
     let file_path = state.dvr.file_path(&entry.id);
+    // Where the capture is writing now, and the earlier pieces when it has had to move on.
+    let mut place_dir = state.dvr.place_dir(&entry.id);
+    let mut current_path = file_path.clone();
+    let mut pieces: Vec<PathBuf> = Vec::new();
     let file = match tokio::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&file_path).await {
         Ok(f) => f,
         Err(e) => {
@@ -1614,10 +1811,34 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry) {
                         break 'connect;
                     }
                     if written % (8 * 1024 * 1024) < 65536 {
-                        if let Ok(free) = crate::host::free_disk_bytes(&state.config.data_dir) {
-                            if free < crate::store::FREE_DISK_FLOOR_BYTES {
-                                fatal = Some("disk floor reached during capture".into());
-                                break 'connect;
+                        // The place has run low or reached its limit: carry on in another place
+                        // with room, and join the pieces when the recording ends.
+                        if let Some(why) = state.dvr.place_low(&place_dir) {
+                            let need = written / (1024 * 1024) + expected_mb(state.wall_ms(), entry.scheduled_end_ms);
+                            match state.dvr.place_other_than(&place_dir, need) {
+                                Some(next) => {
+                                    let _ = writer.flush().await;
+                                    let next_path = next.join(format!("{}.part{}.ts", entry.id, pieces.len() + 1));
+                                    match tokio::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&next_path).await {
+                                        Ok(f) => {
+                                            eprintln!("dvr {}: {} {why}; continuing in {}", entry.id, place_dir.display(), next.display());
+                                            pieces.push(std::mem::replace(&mut current_path, next_path));
+                                            writer = tokio::io::BufWriter::new(f);
+                                            place_dir = next;
+                                        }
+                                        Err(e) => {
+                                            fatal = Some(format!("{} {why}, and {} could not be opened: {e}", place_dir.display(), next.display()));
+                                            break 'connect;
+                                        }
+                                    }
+                                }
+                                // Only past its own limit, and nowhere better: the limit is a
+                                // preference, so keep recording. Low on disk is not.
+                                None if why.starts_with("full") => {}
+                                None => {
+                                    fatal = Some(format!("{} {why}; no other recording place has room", place_dir.display()));
+                                    break 'connect;
+                                }
                             }
                         }
                     }
@@ -1674,9 +1895,50 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry) {
     }
 
     let _ = writer.flush().await;
+    drop(writer);
 
-    let (final_status, reason) = capture_outcome(fatal, written, drops, gap_ms, last_error);
+    let (final_status, mut reason) = capture_outcome(fatal, written, drops, gap_ms, last_error);
+    if !pieces.is_empty() {
+        // Recorded in more than one place: one file again, in the last place.
+        pieces.push(current_path);
+        let dest = place_dir.join(format!("{}.ts", entry.id));
+        match join_pieces(&pieces, &dest).await {
+            Ok(()) => {
+                state.dvr.set_place(&entry.id, &place_dir);
+                eprintln!("dvr {}: joined {} pieces into {}", entry.id, pieces.len(), dest.display());
+            }
+            Err(e) => {
+                let note = format!("recorded in {} pieces ({}), which could not be joined: {e}", pieces.len(), pieces.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
+                reason = Some(match reason { Some(r) => format!("{r}; {note}"), None => note });
+            }
+        }
+    }
     state.dvr.finish_recording(&entry.id, final_status, written, reason);
+}
+
+/// Joins `pieces`, in order, into `dest`, then removes them. The first piece may be `dest` itself's
+/// name in another folder; the join is written beside `dest` and renamed, so a failed join leaves
+/// every piece where it was.
+async fn join_pieces(pieces: &[PathBuf], dest: &Path) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let joining = dest.with_extension("joining");
+    let mut out = tokio::fs::File::create(&joining).await.map_err(|e| format!("{}: {e}", joining.display()))?;
+    for piece in pieces {
+        let mut input = tokio::fs::File::open(piece).await.map_err(|e| format!("{}: {e}", piece.display()))?;
+        if let Err(e) = tokio::io::copy(&mut input, &mut out).await {
+            let _ = tokio::fs::remove_file(&joining).await;
+            return Err(format!("copying {}: {e}", piece.display()));
+        }
+    }
+    out.flush().await.map_err(|e| e.to_string())?;
+    drop(out);
+    tokio::fs::rename(&joining, dest).await.map_err(|e| format!("{}: {e}", dest.display()))?;
+    for piece in pieces {
+        if piece != dest {
+            let _ = tokio::fs::remove_file(piece).await;
+        }
+    }
+    Ok(())
 }
 
 /// The status and printable reason a capture ends with.
@@ -1856,6 +2118,15 @@ pub async fn list_route(
     }
 
     session.sealed_json(StatusCode::OK, &serde_json::to_value(&list).unwrap_or_default())
+}
+
+/// Every recording place, for a television's Recordings screen.
+pub async fn places_route(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<crate::auth::Session>,
+) -> Response {
+    let places = state.dvr.places();
+    session.sealed_json(StatusCode::OK, &serde_json::to_value(&places).unwrap_or_default())
 }
 
 pub async fn delete_route(
@@ -2062,6 +2333,102 @@ mod tests {
     fn test_store(dir: &Path) -> Arc<DvrStore> {
         let wall: WallClock = Arc::new(|| 1_000_000);
         DvrStore::open(dir, wall)
+    }
+
+    fn later_request(title: &str) -> ScheduleRequest {
+        ScheduleRequest {
+            channel_id: "bbc1".into(), channel_name: "BBC One".into(), title: title.into(), description: None,
+            stream_url: "http://iptv/bbc1.ts".into(), start_ms: 2_000_000, end_ms: 3_000_000,
+            device_name: "Living Room TV".into(), epg_programme_id: None, padding_before_ms: 0, padding_after_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_recording_goes_to_an_extra_place_and_is_found_and_deleted_there() {
+        let tmp = temp_dir();
+        let usb = temp_dir();
+        let wall: WallClock = Arc::new(|| 1_000_000);
+        let store = DvrStore::open_with_places(&tmp.0, vec![usb.0.clone()], None, wall);
+        let places = store.places();
+        assert_eq!(places.len(), 2);
+        assert!(places.iter().all(|p| p.problem.is_none()), "{places:?}");
+        let rec = store.schedule(later_request("News"), 10_000).unwrap();
+        // Same disk in the test, so free space ties; either way the file is where the entry says.
+        let path = store.file_path(&rec.id);
+        let expected_dir = rec.location.clone().map(PathBuf::from).unwrap_or_else(|| tmp.0.join(DIR_NAME).join(FILES_DIR));
+        assert_eq!(path, expected_dir.join(format!("{}.ts", rec.id)));
+        std::fs::write(&path, b"video").unwrap();
+        assert_eq!(store.places().iter().map(|p| p.recordings).sum::<usize>(), 1);
+        store.delete(&rec.id).unwrap();
+        assert!(!path.exists(), "the file is deleted from the place it was in");
+    }
+
+    #[test]
+    fn a_place_at_its_size_limit_is_full_and_says_so() {
+        let tmp = temp_dir();
+        let wall: WallClock = Arc::new(|| 1_000_000);
+        let store = DvrStore::open_with_places(&tmp.0, Vec::new(), Some(1), wall);
+        let first = store.schedule(later_request("News"), 10_000).unwrap();
+        std::fs::write(store.file_path(&first.id), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        store.update_bytes(&first.id, 2 * 1024 * 1024);
+        let own = store.places().remove(0);
+        assert!(own.problem.as_deref().unwrap_or("").starts_with("full"), "{own:?}");
+        let mut req = later_request("Film");
+        req.start_ms = 4_000_000;
+        req.end_ms = 5_000_000;
+        let err = store.schedule(req, 10_000).unwrap_err();
+        assert_eq!(err.0, StatusCode::INSUFFICIENT_STORAGE);
+        assert!(err.1.contains("full"), "{}", err.1);
+    }
+
+    #[test]
+    fn a_recording_moves_before_it_starts_when_its_place_is_full() {
+        let tmp = temp_dir();
+        let usb = temp_dir();
+        let wall: WallClock = Arc::new(|| 1_000_000);
+        // A 1 MB limit; the first recording is set while both places are empty.
+        let store = DvrStore::open_with_places(&tmp.0, vec![usb.0.clone()], Some(1), wall);
+        let filler = store.schedule(later_request("Filler"), 10_000).unwrap();
+        std::fs::write(store.file_path(&filler.id), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        store.update_bytes(&filler.id, 2 * 1024 * 1024);
+        let full_dir = store.place_dir(&filler.id);
+        let mut req = later_request("News");
+        req.start_ms = 4_000_000;
+        req.end_ms = 5_000_000;
+        let rec = store.schedule(req, 10_000).unwrap();
+        assert_ne!(store.place_dir(&rec.id), full_dir, "set in the place that still had room");
+        // Fill the second place too, then the first frees up: the recording moves back at its start.
+        std::fs::write(store.file_path(&rec.id), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        store.update_bytes(&rec.id, 2 * 1024 * 1024);
+        store.delete(&filler.id).unwrap();
+        store.prepare_place(&rec.id, 0).unwrap();
+        assert_eq!(store.place_dir(&rec.id), full_dir, "moved to the place with room before starting");
+    }
+
+    #[tokio::test]
+    async fn pieces_recorded_in_two_places_are_joined_in_order() {
+        let a = temp_dir();
+        let b = temp_dir();
+        let first = a.0.join("rec.ts");
+        let second = b.0.join("rec.part1.ts");
+        std::fs::write(&first, b"head-").unwrap();
+        std::fs::write(&second, b"tail").unwrap();
+        let dest = b.0.join("rec.ts");
+        join_pieces(&[first.clone(), second.clone()], &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"head-tail");
+        assert!(!first.exists() && !second.exists(), "the pieces are removed once joined");
+    }
+
+    #[test]
+    fn a_missing_place_says_why_and_is_passed_over() {
+        let tmp = temp_dir();
+        let gone = tmp.0.join("not-mounted");
+        let wall: WallClock = Arc::new(|| 1_000_000);
+        let store = DvrStore::open_with_places(&tmp.0, vec![gone.clone()], None, wall);
+        let missing = store.places().into_iter().find(|p| !p.own).unwrap();
+        assert!(missing.problem.as_deref().unwrap_or("").contains("not found"));
+        let rec = store.schedule(later_request("News"), 10_000).unwrap();
+        assert_eq!(rec.location, None, "an unmounted place is never chosen");
     }
 
     #[test]

@@ -143,6 +143,7 @@ pub struct PageView {
     pub guides: Vec<(String, String, String)>,
     /// Household DVR recordings.
     pub dvr_recordings: Vec<crate::dvr::RecordingEntry>,
+    pub dvr_places: Vec<crate::dvr::RecordingPlace>,
     /// Active live stream relays.
     pub active_relays: Vec<crate::stream_relay::RelaySummary>,
     pub notifications_enabled: bool,
@@ -177,7 +178,7 @@ impl AppState {
             bundle: crate::bundle_store::BundleStore::open(&config.data_dir),
             ai_jobs: crate::ai_jobs::JobStore::open(&config.data_dir, wall.clone()),
             betfair: crate::betfair_relay::Relay::new(),
-            dvr: crate::dvr::DvrStore::open(&config.data_dir, wall.clone()),
+            dvr: crate::dvr::DvrStore::open_with_places(&config.data_dir, config.recording_dirs.clone(), config.recording_max_gb.map(|g| g * 1024), wall.clone()),
             stage: crate::stage::StageStore::open(&config.data_dir, wall.clone()),
             tuner: crate::tuner::TunerStore::new(wall.clone()),
             ha: crate::homeassistant::HaManager::with_data_dir(
@@ -323,6 +324,7 @@ impl AppState {
             betfair_last: self.betfair.last_call(),
             guides: self.guides.parse_rows(&self.stores.guide),
             dvr_recordings: self.dvr.list(),
+            dvr_places: self.dvr.places(),
             active_relays: self.stream_relay.active_summaries(),
             notifications_enabled: self.ha.notifications_enabled(),
             suppress_cctv_duplicates: self.ha.suppress_cctv_duplicates(),
@@ -834,7 +836,7 @@ pub fn test_state_with(mut config: Config, clock: Clock) -> AppState {
 
 #[cfg(test)]
 pub fn test_config() -> Config {
-    Config { data_dir: "/data".into(), picture_dir: None, port: 8765, disk_budget_mb: None, picture_store_enabled: false, ai_runner: true, betfair_relay: true, dvr_enabled: true, stream_relay: true, timeshift_enabled: true, timeshift_minutes: 60, transcode_enabled: true, stage_enabled: true, tuner_enabled: true, homeassistant_enabled: true, guides_enabled: true, hass_url: None, hass_token: None }
+    Config { data_dir: "/data".into(), picture_dir: None, recording_dirs: Vec::new(), recording_max_gb: None, port: 8765, disk_budget_mb: None, picture_store_enabled: false, ai_runner: true, betfair_relay: true, dvr_enabled: true, stream_relay: true, timeshift_enabled: true, timeshift_minutes: 60, transcode_enabled: true, stage_enabled: true, tuner_enabled: true, homeassistant_enabled: true, guides_enabled: true, hass_url: None, hass_token: None }
 }
 
 #[cfg(test)]

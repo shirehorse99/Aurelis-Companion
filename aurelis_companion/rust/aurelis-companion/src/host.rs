@@ -222,6 +222,12 @@ pub fn free_disk_bytes(path: &Path) -> Result<u64, String> {
     Ok(disk_entry(&disks, path)?.available_space())
 }
 
+/// Size of the disk holding `path`, in bytes.
+pub fn total_disk_bytes(path: &Path) -> Result<u64, String> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    Ok(disk_entry(&disks, path)?.total_space())
+}
+
 /// Memory a new allocation could use. Linux: the kernel's MemAvailable, which sysinfo reports as
 /// `available_memory`. Elsewhere (a native run on a Mac) sysinfo's figure subtracts the compressor
 /// and reads 0 on a machine that is merely using it, which would leave the card "busy" for ever; so

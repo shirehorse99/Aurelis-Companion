@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub data_dir: PathBuf,
     pub picture_dir: Option<PathBuf>,
+    /// Extra places recordings may be written to (a USB drive or network folder Home Assistant
+    /// has mounted, under `/media` or `/share`). The Companion's own folder is always one place.
+    pub recording_dirs: Vec<PathBuf>,
+    /// The most each recordings place may hold, in GB (None or 0: no limit but the disk).
+    pub recording_max_gb: Option<u64>,
     pub port: u16,
     pub disk_budget_mb: Option<u64>,
     pub picture_store_enabled: bool,
@@ -95,6 +100,27 @@ impl Config {
             None => opt_str("picture_dir")?,
         }
         .map(PathBuf::from);
+        // Comma-separated in the environment, a list in options.json.
+        let recording_dirs: Vec<PathBuf> = match env_str("AURELIS_RECORDING_DIRS") {
+            Some(list) => list.split(',').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect(),
+            None => match opt("recording_dirs") {
+                None => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|v| v.as_str().map(|s| s.trim().to_string()).ok_or_else(|| format!("options.json 'recording_dirs' must list folders as text, found {v}")))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect(),
+                Some(other) => return Err(format!("options.json 'recording_dirs' must be a list of folders, found {other}")),
+            },
+        };
+        let recording_max_gb = match env_str("AURELIS_RECORDING_MAX_GB") {
+            Some(g) => Some(g.parse::<u64>().map_err(|_| format!("AURELIS_RECORDING_MAX_GB '{g}' is not a number"))?),
+            None => opt_u64("recording_max_gb")?,
+        }
+        .filter(|g| *g > 0);
         let disk_budget_mb = match env_str("AURELIS_DISK_BUDGET_MB") {
             Some(b) => Some(b.parse::<u64>().map_err(|_| format!("AURELIS_DISK_BUDGET_MB '{b}' is not a number"))?),
             None => opt_u64("disk_budget_mb")?,
@@ -138,7 +164,7 @@ impl Config {
             .or_else(|| if env_str("SUPERVISOR_TOKEN").is_some() { Some("http://supervisor/core/api".to_string()) } else { None });
         let hass_token = env_str("HASS_TOKEN").or_else(|| env_str("SUPERVISOR_TOKEN"))
             .or_else(|| opt("hass_token").and_then(|v| v.as_str().map(String::from)));
-        Ok(Config { data_dir, picture_dir, port, disk_budget_mb, picture_store_enabled, ai_runner, betfair_relay, dvr_enabled, stream_relay, timeshift_enabled, timeshift_minutes, transcode_enabled, stage_enabled, tuner_enabled, homeassistant_enabled, guides_enabled, hass_url, hass_token })
+        Ok(Config { data_dir, picture_dir, recording_dirs, recording_max_gb, port, disk_budget_mb, picture_store_enabled, ai_runner, betfair_relay, dvr_enabled, stream_relay, timeshift_enabled, timeshift_minutes, transcode_enabled, stage_enabled, tuner_enabled, homeassistant_enabled, guides_enabled, hass_url, hass_token })
     }
 }
 
@@ -225,6 +251,18 @@ mod tests {
         assert!(!Config::from_sources(&env_of(&[("AURELIS_BETFAIR_RELAY", "OFF")]), None).unwrap().betfair_relay);
         assert!(Config::from_sources(&env_of(&[("AURELIS_BETFAIR_RELAY", "maybe")]), None).unwrap_err().contains("AURELIS_BETFAIR_RELAY"));
         assert!(Config::from_sources(&env_of(&[]), Some(r#"{"betfair_relay":3}"#)).unwrap_err().contains("'betfair_relay'"));
+    }
+
+    #[test]
+    fn recording_dirs_come_from_options_or_env() {
+        assert!(Config::from_sources(&env_of(&[]), None).unwrap().recording_dirs.is_empty());
+        let c = Config::from_sources(&env_of(&[]), Some(r#"{"recording_dirs":["/media/usb", " ", "/share/nas"]}"#)).unwrap();
+        assert_eq!(c.recording_dirs, vec![PathBuf::from("/media/usb"), PathBuf::from("/share/nas")]);
+        let e = Config::from_sources(&env_of(&[("AURELIS_RECORDING_DIRS", "/a, /b")]), Some(r#"{"recording_dirs":["/c"]}"#)).unwrap();
+        assert_eq!(e.recording_dirs, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert!(Config::from_sources(&env_of(&[]), Some(r#"{"recording_dirs":"/x"}"#)).unwrap_err().contains("'recording_dirs'"));
+        assert_eq!(Config::from_sources(&env_of(&[]), Some(r#"{"recording_max_gb":500}"#)).unwrap().recording_max_gb, Some(500));
+        assert_eq!(Config::from_sources(&env_of(&[]), Some(r#"{"recording_max_gb":0}"#)).unwrap().recording_max_gb, None);
     }
 
     #[test]

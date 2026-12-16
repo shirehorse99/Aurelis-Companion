@@ -1223,6 +1223,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/dvr/series-rules", get(dvr::list_series_rules_route))
         .route("/v1/dvr/series-rules/:id", axum::routing::delete(dvr::delete_series_rule_route))
         .route("/v1/dvr/recordings", get(dvr::list_route))
+        .route("/v1/dvr/places", get(dvr::places_route))
         .route("/v1/dvr/recordings/:id", axum::routing::delete(dvr::delete_route))
         .route("/v1/dvr/recordings/:id/protect", post(dvr::protect_route))
         .route("/v1/stage/schedule", post(stage::schedule_route))

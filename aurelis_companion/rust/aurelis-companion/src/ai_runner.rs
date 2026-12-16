@@ -550,6 +550,15 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
                 report.note(clock, log_line(&a.provider, &label, "busy", out.http_code));
                 record(AttemptOutcome::Retry, out.http_code, Some(said.clone()));
                 last_reason = Some(format!("{}: {said}", a.provider));
+                // Rate-limited with a free provider still below: go down to it now rather than
+                // wait the block out, as `AiChatClient` does (owner, 16 Dec 2026). Moving to a
+                // free provider costs nothing; waiting is kept for when only paid is left.
+                let free_below = attempts[index + 1..].iter().any(|b| b.free && memory.parked(&park_key(b), now).is_none());
+                if out.http_code == Some(429) && free_below {
+                    memory.clear_reask(&id, index);
+                    retry_pending = Some(retry_pending.flatten().or(out.retry_after_ms));
+                    continue;
+                }
                 if memory.take_reask(&id, index) {
                     // Asked again before anything else: this pass ends for the job.
                     retry_pending = Some(out.retry_after_ms);
@@ -816,6 +825,19 @@ mod tests {
         assert_eq!(r.sender.calls_to(GROQ), 2);
         assert_eq!(r.sender.calls_to(PAID), 0, "paid is never sent while a free provider may still answer");
         assert_eq!(outcomes(&r.store, &id), vec![("groq".into(), AttemptOutcome::Retry, Some(503)), ("groq".into(), AttemptOutcome::Answered, Some(200))]);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_free_provider_goes_straight_down_to_the_next_free_one() {
+        let r = rig();
+        const OTHER: &str = "https://free-two.example/v1/chat/completions";
+        let id = r.submit(&job(false, vec![attempt("groq", GROQ, true, "bearer", FREE_KEY), attempt("other", OTHER, true, "bearer", FREE_KEY)]));
+        r.sender.reply(GROQ, 429, "rate limit");
+        r.sender.reply(OTHER, 200, "{\"ok\":1}");
+        let first = r.pass().await;
+        assert_eq!(first.answered, 1, "answered in the same pass, no wait");
+        assert_eq!(r.sender.calls_to(GROQ), 1);
+        assert_eq!(r.store.get(&id).unwrap().state, JobState::Done);
     }
 
     #[tokio::test]

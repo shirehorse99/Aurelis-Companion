@@ -221,6 +221,19 @@ pub fn render(view: &PageView, operator: bool) -> String {
     h.push_str(&row("DVR", size_mb(c.disk.used_mb.dvr)));
     h.push_str("</table>");
 
+    // Where recordings are kept: the Companion's own folder, then each folder in recording_dirs.
+    h.push_str("</section><section><h2>Recording storage</h2>");
+    h.push_str("<p>A new recording goes to the place with the most free space. Add a USB drive or network folder in Home Assistant (Settings → System → Storage), then list its folder under <code>recording_dirs</code> in this add-on's settings.</p>");
+    h.push_str("<table><tr><th>Place</th><th>Free</th><th>Recordings</th><th>State</th></tr>");
+    for p in &view.dvr_places {
+        let name = if p.own { format!("{} (the Companion's own)", escape(&p.path)) } else { escape(&p.path) };
+        let free = p.free_mb.map(size_mb).unwrap_or_else(|| "unknown".to_string());
+        let free = match p.limit_mb { Some(l) => format!("{free} (limit {})", size_mb(l)), None => free };
+        let state = match &p.problem { Some(why) => escape(why), None => "ready".to_string() };
+        h.push_str(&format!("<tr><td>{name}</td><td>{free}</td><td>{} ({})</td><td>{state}</td></tr>", p.recordings, size_mb(p.used_mb)));
+    }
+    h.push_str("</table>");
+
     h.push_str("</section><section><h2>DVR Recordings</h2>");
     if view.dvr_recordings.is_empty() {
         h.push_str("<p>No recordings scheduled or saved.</p>");

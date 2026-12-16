@@ -1,6 +1,6 @@
 name: "Aurelis Companion"
 slug: aurelis_companion
-version: "0.2.44"
+version: "0.2.49"
 description: "A helper server for Aurelis TV boxes: shares AI answers and guide downloads across your household."
 # {arch} is amd64 or aarch64. The image is published by CI under the repository owner.
 arch:
@@ -24,7 +24,7 @@ host_network: true
 backup_exclude:
   - "household/*"
   - "guide_sources.json"
-# So picture_dir can point at /share/... or /media/...
+# So picture_dir and recording_dirs can point at /share/... or /media/...
 map:
   - share:rw
   - media:rw
@@ -33,6 +33,8 @@ map:
 options:
   pictures: false
   picture_dir: ""
+  recording_dirs: []
+  recording_max_gb: 0
   disk_budget_mb: 0
   ai_runner: true
   betfair_relay: true
@@ -50,6 +52,9 @@ options:
 schema:
   pictures: bool
   picture_dir: str?
+  recording_dirs:
+    - str
+  recording_max_gb: int(0,)
   disk_budget_mb: int(0,)
   ai_runner: bool
   betfair_relay: bool

@@ -2,6 +2,33 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.49 — 16 Dec 2026
+- Televisions can show where recordings are kept: a new `/v1/dvr/places` route lists each place with
+  its folder, disk size, space used and free, limit and recordings, and why a place cannot be used.
+
+## 0.2.48 — 16 Dec 2026
+- Recordings switch place when one runs short. A place is chosen with room for the whole recording
+  (about 4 GB an hour), and checked again just before it starts. If a place runs low or reaches its
+  limit while recording, the rest goes to another place with room, and the pieces are joined into one
+  file when the recording ends. With extra places set, a full Companion disk no longer refuses new
+  recordings that another place can take.
+
+## 0.2.47 — 16 Dec 2026
+- A size limit for recordings: set `recording_max_gb` to cap how much each recordings place may hold
+  (`0` = no limit). A full place is passed over, and when every place is full a new recording is refused
+  and says why. The Recording storage table shows each place's limit.
+
+## 0.2.46 — 16 Dec 2026
+- Recordings can be kept in more than one place. Add a USB drive or network folder in Home Assistant
+  (Settings → System → Storage), then list its folder under `recording_dirs`. Each new recording goes to
+  the place with the most free space. The status page has a new Recording storage table showing every
+  place, its free space and recordings, and why a place cannot be used.
+
+## 0.2.45 — 16 Dec 2026
+- A free AI provider that answers "rate limited" now hands the job straight to the next free provider
+  in the television's order, in the same pass, instead of waiting 30 seconds or more to ask it again.
+  Waiting is kept for when only a paid provider is left.
+
 ## 0.2.44 — 16 Dec 2026
 - The AI models tab follows the app's providers: Mistral is gone, and NVIDIA NIM, Cohere and Cloudflare
   Workers AI are listed with the model each television asks by default. NVIDIA's list is read by the main

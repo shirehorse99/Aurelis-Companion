@@ -113,6 +113,28 @@ options. Pictures are kept in the Companion's own data folder unless you set **p
 a folder under `/share` or `/media`. On a machine whose storage is an SD card, pictures stay
 off unless you set a picture folder somewhere that is not the SD card.
 
+## Recording storage
+
+Recordings are kept in the Companion's own data folder. To record onto more places, add each
+place in Home Assistant first (**Settings → System → Storage**: a network folder such as a NAS
+share, or a USB drive plugged into the Home Assistant machine). A drive plugged into a TV box
+works the same way, as long as the box shares it on the network and you add that share here.
+Then list each place's folder under **recording_dirs** in the add-on options, for example
+`/media/usb-drive` or `/share/nas-recordings`.
+
+To cap how much each place may hold, set **recording_max_gb** (`0` means no limit but the
+disk). A place at its limit is shown as full and passed over; when every place is full, a new
+recording is refused with the reason. The limit is checked when a recording is set, so one
+already running may finish a little over it.
+
+Each new recording goes to a place with room for it (reckoned at about 4 GB an hour),
+preferring the one with the most free space. A place that is missing, cannot be written to, has
+under 2 GB left on its disk, or is at its limit is passed over. Just before a recording starts,
+its place is checked again, and it moves to another place if this one can no longer take it.
+If a place runs low while recording, the rest is written to another place with room; when the
+recording ends the pieces are joined into one file there. The status page's **Recording storage** table lists every
+place with its free space and recordings, and says why a place cannot be used.
+
 ## Disk use
 
 **disk_budget_mb** is how much space the Companion may use. `0` means automatic: 10% of the free
