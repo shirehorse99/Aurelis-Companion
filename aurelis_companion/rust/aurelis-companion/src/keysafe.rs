@@ -63,12 +63,39 @@ impl Keysafe {
         if data.entries.is_empty() {
             Self::seed_defaults(&mut data);
         }
+        Self::migrate_legacy_keys(&mut data);
 
         Self {
             dir,
             data: Mutex::new(data),
             household,
             wall,
+        }
+    }
+
+    /// Renames keys written by an earlier build under a different name.
+    ///
+    /// `google_ai_key` became `gemini_api_key` (16 Dec 2026). An old vault keeps the name it
+    /// saved until this runs; if the new name already holds a value, that one wins and the old
+    /// entry is dropped. Idempotent: once renamed there is nothing left to move.
+    fn migrate_legacy_keys(data: &mut KeysafeData) {
+        const LEGACY: [(&str, &str); 1] = [("google_ai_key", "gemini_api_key")];
+        for (old_key, new_key) in LEGACY {
+            let Some(old) = data.entries.remove(old_key) else { continue };
+            match data.entries.get_mut(new_key) {
+                Some(current) if !current.value.trim().is_empty() => { /* keep the newer value */ }
+                Some(current) => {
+                    current.value = old.value;
+                    current.is_placeholder = old.is_placeholder;
+                    current.updated_at_ms = old.updated_at_ms;
+                }
+                None => {
+                    data.entries.insert(
+                        new_key.to_string(),
+                        KeysafeEntry { key: new_key.to_string(), ..old },
+                    );
+                }
+            }
         }
     }
 
@@ -86,7 +113,7 @@ impl Keysafe {
             ("tmdb_api_key", "api_key", "TMDB API Key for artwork/metadata", ""),
             ("tvdb_api_key", "api_key", "TVDB API Key for metadata", ""),
             ("fanart_api_key", "api_key", "Fanart.tv API Key", ""),
-            ("google_ai_key", "api_key", "Google AI (Gemini) API Key", ""),
+            ("gemini_api_key", "api_key", "Gemini API Key (Google AI Studio)", ""),
             ("openai_api_key", "api_key", "OpenAI API Key", ""),
             ("anthropic_api_key", "api_key", "Anthropic API Key", ""),
             ("weather_api_key", "api_key", "Weather API Key", ""),
@@ -119,6 +146,8 @@ impl Keysafe {
         
         let data: KeysafeData = serde_json::from_slice(&plain)
             .map_err(|e| format!("keysafe JSON invalid: {e}"))?;
+        let mut data = data;
+        Self::migrate_legacy_keys(&mut data);
 
         Ok(Self {
             dir: dir.join("keysafe"),
@@ -513,5 +542,42 @@ mod tests {
         let entry = ks.get_entry("test_key").unwrap();
         assert_eq!(entry.value, "");
         assert!(entry.is_placeholder);
+    }
+
+    #[test]
+    fn legacy_google_ai_key_is_renamed_to_gemini_api_key_on_load() {
+        let dir = TempDir::new();
+        let household = Household::create(&dir.0, [1u8; 32]).unwrap();
+        let clock: crate::state::WallClock = Arc::new(|| 1000);
+
+        // An old vault that stored the Gemini key under the pre-16-Dec name.
+        let ks = Keysafe::new(&dir.0, Some(household.clone()), clock.clone());
+        ks.unlock();
+        ks.set("google_ai_key", "AIza-legacy-key".into(), true).unwrap();
+        ks.lock();
+        ks.save().unwrap();
+
+        let ks2 = Keysafe::load(&dir.0, &household).unwrap();
+        assert_eq!(ks2.get("gemini_api_key"), Some("AIza-legacy-key".into()));
+        assert!(ks2.get("google_ai_key").is_none());
+        assert!(!ks2.get_entry("gemini_api_key").unwrap().is_placeholder);
+    }
+
+    #[test]
+    fn an_existing_gemini_api_key_wins_over_the_legacy_name() {
+        let dir = TempDir::new();
+        let household = Household::create(&dir.0, [1u8; 32]).unwrap();
+        let clock: crate::state::WallClock = Arc::new(|| 1000);
+
+        let ks = Keysafe::new(&dir.0, Some(household.clone()), clock);
+        ks.unlock();
+        ks.set("google_ai_key", "AIza-old".into(), true).unwrap();
+        ks.set("gemini_api_key", "AIza-new".into(), true).unwrap();
+        ks.lock();
+        ks.save().unwrap();
+
+        let ks2 = Keysafe::load(&dir.0, &household).unwrap();
+        assert_eq!(ks2.get("gemini_api_key"), Some("AIza-new".into()));
+        assert!(ks2.get("google_ai_key").is_none());
     }
 }
