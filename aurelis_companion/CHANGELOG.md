@@ -2,6 +2,14 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.44 — 16 Dec 2026
+- The AI models tab follows the app's providers: Mistral is gone, and NVIDIA NIM, Cohere and Cloudflare
+  Workers AI are listed with the model each television asks by default. NVIDIA's list is read by the main
+  television; Cohere's and Cloudflare's are not read, and the tab says so. A list Mistral left behind is
+  dropped.
+- The key vault names the Gemini key `gemini_api_key`. A vault that saved it as `google_ai_key` is
+  renamed when it is read; if both names hold a value, the new one is kept.
+
 ## 0.2.43 — 12 Dec 2026
 - Categories made before 0.2.42 no longer show in every country: each shows only in the countries where
   it has channels. To list one in a country where it has none yet, add a category of the same name there.

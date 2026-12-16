@@ -42,11 +42,19 @@ pub const PREFERENCE: &[(&str, &[&str])] = &[
     ("groq", &["openai/gpt-oss-120b", "openai/gpt-oss-20b"]),
     // Flash-Lite carries the larger free daily allowance of the two.
     ("gemini", &["gemini-2.5-flash-lite", "gemini-2.5-flash"]),
-    ("mistral", &["mistral-small-latest"]),
     ("glm", &["glm-4.7-flash"]),
     // The free router picks among OpenRouter's free models itself.
     ("openrouter", &["openrouter/free"]),
+    // The television's defaults (AiEnrichmentConfig.defaultModelFor, 16 Dec 2026). Mistral was
+    // removed from the app that day (owner); its list is no longer asked for.
+    ("nvidia", &["z-ai/glm-5.3-flash"]),
+    ("cohere", &["command-a-03-2025"]),
+    ("cloudflare", &["@cf/zai-org/glm-4.7-flash"]),
 ];
+
+/// Providers whose model list nobody reads: Cohere's is not in the OpenAI shape, and
+/// Cloudflare's address needs the account. The tab says so instead of "no list yet".
+const UNLISTED: &[&str] = &["cohere", "cloudflare"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -102,7 +110,9 @@ pub struct ModelBoard {
 impl ModelBoard {
     pub fn open(dir: &Path) -> ModelBoard {
         let path = dir.join(FILE);
-        let board = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut board: Board = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // A provider taken out of the app (Mistral, 16 Dec 2026) leaves its last list behind.
+        board.lists.retain(|p, _| PREFERENCE.iter().any(|(k, _)| k == p));
         ModelBoard { path, board: Mutex::new(board) }
     }
 
@@ -250,7 +260,7 @@ pub async fn post_route(State(state): State<Arc<AppState>>, Extension(session): 
         return session.sealed_reason(StatusCode::BAD_REQUEST, "the body is not JSON");
     };
     let Some(provider) = v.get("provider").and_then(Value::as_str).map(str::trim).filter(|p| PREFERENCE.iter().any(|(k, _)| k == p) && *p != "openrouter") else {
-        return session.sealed_reason(StatusCode::BAD_REQUEST, "'provider' must be groq, gemini, mistral or glm");
+        return session.sealed_reason(StatusCode::BAD_REQUEST, "'provider' must be groq, gemini, glm or nvidia");
     };
     let models: Vec<ModelRow> = v.get("models").and_then(Value::as_array).map(|a| {
         a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() < 200)
@@ -302,6 +312,7 @@ pub fn render(board: &ModelBoard, now: i64) -> String {
         let list = lists.get(*provider);
         let (model, why) = match (recs.get(*provider), list) {
             (Some(r), _) => (escape(&r.model), escape(&r.why)),
+            (None, None) if UNLISTED.contains(provider) => ("—".into(), "its model list is not read; the television keeps its own default".into()),
             (None, None) => ("—".into(), "no list yet: the television keeps its own default".into()),
             (None, Some(l)) => ("—".into(), escape(&match &l.error {
                 Some(e) => format!("list not read ({e}); the television keeps its own default"),
@@ -369,7 +380,7 @@ mod tests {
         failed.error = Some("HTTP 401".into());
         lists.insert("gemini".into(), failed);
         lists.insert("groq".into(), list("groq", &["openai/gpt-oss-120b"], 0));
-        lists.insert("mistral".into(), list("mistral", &["codestral-latest"], 0));
+        lists.insert("nvidia".into(), list("nvidia", &["some/other-model"], 0));
         let r = recommend(&lists, STALE_AFTER_MS + 1);
         assert!(r.is_empty(), "{r:?}");
         let r = recommend(&lists, 1000);
