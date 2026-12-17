@@ -2,6 +2,13 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.51 — 17 Dec 2026
+- Cohere is asked for no more than it can write (8,000 tokens). Asking for more made it refuse
+  every request with HTTP 400.
+- The status page lists each AI provider's latest refusal, in the provider's own words, so a
+  provider that keeps refusing says why.
+- A provider that does not reply is logged with the reason (timed out, could not connect).
+
 ## 0.2.50 — 17 Dec 2026
 - Every free AI provider gets asked. A free provider that is busy or does not reply now hands the
   question to the next free one straight away, instead of being asked again first. OpenRouter

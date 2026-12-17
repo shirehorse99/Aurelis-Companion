@@ -105,6 +105,19 @@ pub fn render(view: &PageView, operator: bool) -> String {
     }
     h.push_str("</section>");
 
+    if !view.ai_refusals.is_empty() {
+        h.push_str("<section aria-labelledby=\"ai-refusals\"><h2 id=\"ai-refusals\">Latest refusal by each AI provider</h2><ul class=\"jobs\">");
+        for a in &view.ai_refusals {
+            let code = a.http_code.map(|c| format!("HTTP {c}")).unwrap_or_else(|| "no reply".to_string());
+            let words: String = a.detail.as_deref().unwrap_or("").chars().take(400).collect();
+            h.push_str(&format!(
+                "<li><div class=\"job-heading\"><strong>{}</strong></div><div class=\"job-meta\">{} · {} ago</div><p class=\"job-reason\">{}</p></li>",
+                escape(&a.provider), code, age(view.now_ms, a.at_ms), escape(&words),
+            ));
+        }
+        h.push_str("</ul></section>");
+    }
+
     h.push_str("<section aria-labelledby=\"activity\"><h2 id=\"activity\">Recent activity</h2>");
     if view.jobs.is_empty() {
         h.push_str("<p>No activity recorded yet.</p>");

@@ -682,6 +682,28 @@ impl JobStore {
     }
 
     /// The newest `n` jobs, live ones and those removed unread, newest first.
+    /// Each provider's latest refusal across the held jobs (failed or parked), newest first: the
+    /// provider's own words with keys already removed when recorded. Shown on the status page so a
+    /// provider that refuses every request says why (17 Dec 2026: Cohere's HTTP 400 had no reason
+    /// anywhere a person could read).
+    pub fn last_refusals(&self) -> Vec<AttemptRecord> {
+        let inner = self.lock();
+        let mut latest: std::collections::HashMap<String, AttemptRecord> = std::collections::HashMap::new();
+        for r in inner.jobs.values() {
+            for a in &r.attempts {
+                if !matches!(a.outcome, AttemptOutcome::Failed | AttemptOutcome::Parked) {
+                    continue;
+                }
+                if latest.get(&a.provider).map_or(true, |b| a.at_ms > b.at_ms) {
+                    latest.insert(a.provider.clone(), a.clone());
+                }
+            }
+        }
+        let mut all: Vec<AttemptRecord> = latest.into_values().collect();
+        all.sort_by(|x, y| y.at_ms.cmp(&x.at_ms));
+        all
+    }
+
     pub fn recent(&self, n: usize) -> Vec<JobSummary> {
         let now = self.now();
         let mut inner = self.lock();

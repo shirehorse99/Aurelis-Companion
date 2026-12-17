@@ -383,6 +383,32 @@ fn log_line(provider: &str, label: &str, outcome: &str, code: Option<u16>) -> St
     format!("ai runner: {provider} for '{label}': {outcome} (HTTP {code})")
 }
 
+/// The most output a provider accepts in `max_tokens`. The television builds each attempt with
+/// 8,192 tokens of headroom on top of its own budget (`AiChatClient.companionBudget`), and a
+/// provider with a smaller limit refuses the whole request rather than writing less. Cohere's
+/// Command A writes at most 8,000 (17 Dec 2026: every Cohere attempt came back HTTP 400).
+const MAX_OUTPUT_TOKENS: &[(&str, u64)] = &[("cohere", 8_000)];
+
+/// The request body as this provider will take it: `max_tokens` lowered to its limit, nothing
+/// else touched. A body that is not JSON, or has no `max_tokens`, is sent as it came.
+fn fit_to_provider(provider: &str, body: &str) -> String {
+    let Some(&(_, limit)) = MAX_OUTPUT_TOKENS.iter().find(|(p, _)| *p == provider) else { return body.to_string() };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(body) else { return body.to_string() };
+    match v.get("max_tokens").and_then(|m| m.as_u64()) {
+        Some(asked) if asked > limit => {
+            v["max_tokens"] = serde_json::json!(limit);
+            v.to_string()
+        }
+        _ => body.to_string(),
+    }
+}
+
+/// The first 200 characters of the runner's own no-reply reason (timeout, DNS, connect), on one
+/// line. Never a provider's words: those stay on the status page and in the job's record.
+fn short_reason(said: &str) -> String {
+    said.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
+}
+
 /// Every line the runner prints goes through here: provider, label, outcome and HTTP code, or a
 /// fixed sentence of the runner's own — never a provider's words. Tests read what was printed.
 fn log(line: String) {
@@ -516,7 +542,8 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
         let headers = headers_for(a, now);
         let mut call_secrets = secrets.clone();
         call_secrets.extend(headers.iter().filter(|(k, _)| k == "Authorization").map(|(_, v)| v.trim_start_matches("Bearer ").to_string()));
-        let out = sender.send(&a.url, &headers, &a.body, CALL_TIMEOUT).await;
+        let body = fit_to_provider(&a.provider, &a.body);
+        let out = sender.send(&a.url, &headers, &body, CALL_TIMEOUT).await;
         drop(headers);
         report.sent += 1;
         let at = now_of(clock);
@@ -548,6 +575,10 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
         match class {
             FailureClass::Retry => {
                 report.note(clock, log_line(&a.provider, &label, "busy", out.http_code));
+                if out.http_code.is_none() {
+                    // No reply: these are the runner's own words (timeout, DNS, connect), so print them.
+                    report.note(clock, format!("ai runner: {} gave no reply: {}", a.provider, short_reason(&said)));
+                }
                 record(AttemptOutcome::Retry, out.http_code, Some(said.clone()));
                 last_reason = Some(format!("{}: {said}", a.provider));
                 // Busy with a free provider still below: go down to it now rather than wait, as
@@ -851,6 +882,17 @@ mod tests {
         r.sender.reply(OTHER, 200, "{\"ok\":1}");
         assert_eq!(r.pass().await.answered, 1, "answered in the same pass by the free provider below");
         assert_eq!(r.store.get(&id).unwrap().state, JobState::Done);
+    }
+
+    #[test]
+    fn cohere_is_asked_for_no_more_than_it_can_write() {
+        let fitted: serde_json::Value = serde_json::from_str(&fit_to_provider("cohere", r#"{"model":"command-a-03-2025","max_tokens":12288}"#)).unwrap();
+        assert_eq!(fitted["max_tokens"], 8_000);
+        assert_eq!(fitted["model"], "command-a-03-2025");
+        let small = r#"{"max_tokens":4000}"#;
+        assert_eq!(fit_to_provider("cohere", small), small, "a budget under the limit is left alone");
+        let other = r#"{"max_tokens":12288}"#;
+        assert_eq!(fit_to_provider("groq", other), other, "other providers are untouched");
     }
 
     #[tokio::test]
