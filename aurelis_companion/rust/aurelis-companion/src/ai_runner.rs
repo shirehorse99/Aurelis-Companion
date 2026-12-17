@@ -550,11 +550,13 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
                 report.note(clock, log_line(&a.provider, &label, "busy", out.http_code));
                 record(AttemptOutcome::Retry, out.http_code, Some(said.clone()));
                 last_reason = Some(format!("{}: {said}", a.provider));
-                // Rate-limited with a free provider still below: go down to it now rather than
-                // wait the block out, as `AiChatClient` does (owner, 16 Dec 2026). Moving to a
-                // free provider costs nothing; waiting is kept for when only paid is left.
+                // Busy with a free provider still below: go down to it now rather than wait, as
+                // `AiChatClient` does (owner, 16 Dec 2026). Moving to a free provider costs nothing;
+                // waiting is kept for when only paid is left. Any busy answer, not only a 429: an
+                // OpenRouter that did not reply at all ended every pass here, so GLM, Cohere and
+                // Cloudflare below it were reached once in a day (17 Dec 2026).
                 let free_below = attempts[index + 1..].iter().any(|b| b.free && memory.parked(&park_key(b), now).is_none());
-                if out.http_code == Some(429) && free_below {
+                if free_below {
                     memory.clear_reask(&id, index);
                     retry_pending = Some(retry_pending.flatten().or(out.retry_after_ms));
                     continue;
@@ -841,6 +843,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_free_provider_that_does_not_reply_hands_down_to_the_next_free_one() {
+        let r = rig();
+        const OTHER: &str = "https://free-two.example/v1/chat/completions";
+        let id = r.submit(&job(false, vec![attempt("openrouter", GROQ, true, "bearer", FREE_KEY), attempt("glm", OTHER, true, "bearer", FREE_KEY)]));
+        r.sender.replies.lock().unwrap().entry(GROQ.into()).or_default().push_back(SendOutcome { http_code: None, body: "no reply".into(), timed_out: true, ..Default::default() });
+        r.sender.reply(OTHER, 200, "{\"ok\":1}");
+        assert_eq!(r.pass().await.answered, 1, "answered in the same pass by the free provider below");
+        assert_eq!(r.store.get(&id).unwrap().state, JobState::Done);
+    }
+
+    #[tokio::test]
     async fn back_off_climbs_and_honours_retry_after() {
         let r = rig();
         let id = r.submit(&job(false, vec![attempt("groq", GROQ, true, "bearer", FREE_KEY)]));
@@ -1031,14 +1044,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_provider_busy_twice_in_a_row_gives_way_to_the_next() {
+    async fn a_busy_provider_gives_way_to_the_next_free_one_at_once() {
+        // Owner, 16-17 Dec 2026: a busy free provider hands over to the next free one in the same
+        // pass. Asking it again first is kept for when nothing free is left below.
         let r = rig();
         let id = r.submit(&job(false, vec![attempt("groq", GROQ, true, "bearer", FREE_KEY), attempt("openrouter", ROUTER, true, "bearer", OTHER_FREE_KEY)]));
         r.sender.reply(GROQ, 503, "busy");
-        r.pass().await;
-        assert_eq!(r.sender.calls_to(ROUTER), 0, "the busy provider is asked again first");
-        r.advance(30_000);
-        r.sender.reply(GROQ, 503, "still busy");
         r.sender.reply(ROUTER, 200, "{}");
         r.pass().await;
         let s = r.store.get(&id).unwrap();
@@ -1071,7 +1082,7 @@ mod tests {
         assert_eq!(s.state, JobState::Queued, "no reply is asked again, not failed");
         assert_eq!(s.attempts[0].outcome, AttemptOutcome::Retry);
         assert!(s.reason.as_deref().unwrap().contains("waiting to ask again"), "{:?}", s.reason);
-        assert_eq!(r.sender.calls_to(ROUTER), 0);
+        assert_eq!(r.sender.calls_to(ROUTER), 1, "the free provider below was asked in the same pass");
         r.advance(30_000);
         r.sender.reply(GROQ, 200, "{}");
         r.pass().await;

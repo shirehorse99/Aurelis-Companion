@@ -2,6 +2,12 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.50 — 17 Dec 2026
+- Every free AI provider gets asked. A free provider that is busy or does not reply now hands the
+  question to the next free one straight away, instead of being asked again first. OpenRouter
+  timing out had been ending each round, so GLM, Cohere and Cloudflare were tried once in a day.
+  Waiting and asking again is kept for when only paid providers are left.
+
 ## 0.2.49 — 16 Dec 2026
 - Televisions can show where recordings are kept: a new `/v1/dvr/places` route lists each place with
   its folder, disk size, space used and free, limit and recordings, and why a place cannot be used.
