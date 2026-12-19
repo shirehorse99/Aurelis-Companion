@@ -183,6 +183,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn week_ahead_round_trip_through_paired_companion() {
+        let r = rig();
+        let now = r.state.wall_ms();
+        let key = "weekly-press:v1:art:v1:week-ahead-v1:2026-XMAS:GB";
+        let draft = json!({"key":key,"issue":{"weekStartMs":now-100,"weekEndMs":now+86400000,
+            "pressKey":"2026-XMAS:GB","cover":{"title":"Cover"},"sections":[{"kind":"MOVIES",
+            "items":[{"title":"A"},{"title":"B","review":"Review"},{"title":"A"}]}]}});
+        let (status, result) = r.authed("/v1/week-ahead/press", &draft).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let (status, served) = r.authed("/v1/ai/get", &json!({"key":key})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(served["value"], result["value"]);
+        let issue: Value = serde_json::from_str(served["value"].as_str().unwrap()).unwrap();
+        assert_eq!(issue["sections"][0]["items"][0]["title"], "B");
+        assert_eq!(issue["sections"][0]["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     #[allow(non_snake_case)]
     async fn ai_get_returns_value_and_original_storedAtMs() {
         let r = rig();

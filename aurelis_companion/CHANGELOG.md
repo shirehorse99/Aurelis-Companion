@@ -2,6 +2,10 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.52 — 19 Dec 2026
+
+- Companion 0.2.52 compiles The Week Ahead from eligible listings supplied by a paired TV. It sorts listings, removes duplicate times, prioritises films with reviews and serves the finished issue to the household. Requires a TV build with magazine handoff.
+
 ## 0.2.51 — 17 Dec 2026
 - Cohere is asked for no more than it can write (8,000 tokens). Asking for more made it refuse
   every request with HTTP 400.
