@@ -39,17 +39,23 @@ const OPENROUTER_MODELS: &str = "https://openrouter.ai/api/v1/models";
 /// and note the date beside it, as `AiModelNameGuardTest` does on the television.
 pub const PREFERENCE: &[(&str, &[&str])] = &[
     // console.groq.com/docs/models (3 and 10 Oct 2026): gpt-oss-120b replaced llama-3.3-70b.
-    ("groq", &["openai/gpt-oss-120b", "openai/gpt-oss-20b"]),
-    // Flash-Lite carries the larger free daily allowance of the two.
-    ("gemini", &["gemini-2.5-flash-lite", "gemini-2.5-flash"]),
+    // 20 Dec 2026: qwen/qwen3.8-27b is the stronger free model (AA 20.1 against 3.8) but is a
+    // Preview model, so gpt-oss-120b stays second as the production fallback.
+    ("groq", &["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]),
+    // 2.5 was shut to new users on 1 Dec 2026. 3.5 Flash-Lite is the free workhorse (~500/day);
+    // Gemini 4 Hydrogen is stronger (AA 51) but observed at 20 requests a day.
+    ("gemini", &["gemini-3.5-flash-lite", "gemini-4-hydrogen"]),
     ("glm", &["glm-4.7-flash"]),
     // The free router picks among OpenRouter's free models itself.
     ("openrouter", &["openrouter/free"]),
-    // The television's defaults (AiEnrichmentConfig.defaultModelFor, 16 Dec 2026). Mistral was
-    // removed from the app that day (owner); its list is no longer asked for.
-    ("nvidia", &["z-ai/glm-5.3-flash"]),
+    // The television's defaults (AiEnrichmentConfig.defaultModelFor, 20 Dec 2026). Mistral was
+    // removed from the app that day (owner); its list is no longer asked for. NIM's first
+    // choice is Kimi K3.1 Pro, the strongest free model there; MiniMax M3.1 Flash (AA 29.1)
+    // and GLM 5.3 Flash (AA 25.9) follow if the free catalogue rotates before the next check.
+    ("nvidia", &["moonshotai/kimi-k3.1-pro", "minimaxai/minimax-m3.1-flash", "z-ai/glm-5.3-flash"]),
     ("cohere", &["command-a-03-2025"]),
-    ("cloudflare", &["@cf/zai-org/glm-4.7-flash"]),
+    // 20 Dec 2026: Qwen 3.8 27B (AA 20.1, 262K) is the strongest free Workers AI model.
+    ("cloudflare", &["@cf/qwen/qwen3.8-27b", "@cf/zai-org/glm-4.7-flash"]),
 ];
 
 /// Providers whose model list nobody reads: Cohere's is not in the OpenAI shape, and
@@ -376,7 +382,7 @@ mod tests {
     #[test]
     fn a_failed_stale_or_empty_list_recommends_nothing() {
         let mut lists = BTreeMap::new();
-        let mut failed = list("gemini", &["gemini-2.5-flash-lite"], 0);
+        let mut failed = list("gemini", &["gemini-3.5-flash-lite"], 0);
         failed.error = Some("HTTP 401".into());
         lists.insert("gemini".into(), failed);
         lists.insert("groq".into(), list("groq", &["openai/gpt-oss-120b"], 0));
