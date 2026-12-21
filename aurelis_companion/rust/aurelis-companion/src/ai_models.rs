@@ -42,9 +42,10 @@ pub const PREFERENCE: &[(&str, &[&str])] = &[
     // 20 Dec 2026: qwen/qwen3.8-27b is the stronger free model (AA 20.1 against 3.8) but is a
     // Preview model, so gpt-oss-120b stays second as the production fallback.
     ("groq", &["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]),
-    // 2.5 was shut to new users on 1 Dec 2026. 3.5 Flash-Lite is the free workhorse (~500/day);
-    // Gemini 4 Hydrogen is stronger (AA 51) but observed at 20 requests a day.
-    ("gemini", &["gemini-3.5-flash-lite", "gemini-4-hydrogen"]),
+    // 21 Dec 2026: 3.8 Flash is the free default (AA 40.9, ~500 requests a day shared with
+    // the Flash and Flash-Lite models). 3.5 Flash-Lite is the lighter fallback; 4 Hydrogen
+    // (AA 51) and Helium (AA 55) are stronger but observed at 20 requests a day.
+    ("gemini", &["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-helium"]),
     ("glm", &["glm-4.7-flash"]),
     // The free router picks among OpenRouter's free models itself.
     ("openrouter", &["openrouter/free"]),
@@ -404,6 +405,19 @@ mod tests {
         let mut lists = BTreeMap::new();
         lists.insert("openrouter".into(), ProviderList { provider: "openrouter".into(), read_by: "companion".into(), checked_at_ms: 0, models, error: None });
         assert_eq!(recommend(&lists, 1)["openrouter"].model, "openrouter/free");
+    }
+
+    #[test]
+    fn gemini_order_starts_with_3_8_and_keeps_lite_as_fallback() {
+        let gemini = PREFERENCE
+            .iter()
+            .find(|(provider, _)| *provider == "gemini")
+            .map(|(_, order)| *order)
+            .expect("gemini must be on the board");
+        assert_eq!(gemini[0], "gemini-3.8-flash");
+        assert_eq!(gemini[1], "gemini-3.5-flash-lite");
+        assert!(gemini.contains(&"gemini-4-hydrogen"));
+        assert!(gemini.contains(&"gemini-helium"));
     }
 
     #[test]
