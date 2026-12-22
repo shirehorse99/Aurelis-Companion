@@ -608,18 +608,18 @@ impl JobStore {
     /// sealed file read (not opened).
     #[cfg(test)]
     pub fn next_runnable(&self, now_ms: u64) -> Option<RunnableJob> {
-        self.next_runnable_where(now_ms, |_| true)
+        self.next_runnable_where(now_ms, |_, _| true)
     }
 
-    /// As [`next_runnable`](Self::next_runnable), among the queued jobs `wanted` accepts by id (the
+    /// As [`next_runnable`](Self::next_runnable), among the queued jobs `wanted` accepts (the
     /// runner passes over a job waiting out its back-off, or one it already took this pass).
-    pub fn next_runnable_where(&self, now_ms: u64, wanted: impl Fn(&str) -> bool) -> Option<RunnableJob> {
+    pub fn next_runnable_where(&self, now_ms: u64, wanted: impl Fn(&str, &JobHeader) -> bool) -> Option<RunnableJob> {
         let mut inner = self.lock();
         self.sweep(&mut inner, now_ms);
         let id = inner
             .jobs
             .values()
-            .filter(|r| r.state == JobState::Queued && r.header.due_at_ms <= now_ms && wanted(&r.id))
+            .filter(|r| r.state == JobState::Queued && r.header.due_at_ms <= now_ms && wanted(&r.id, &r.header))
             // A page is waiting for a piece at its press; the rest of the queue is not in a hurry.
             .min_by_key(|r| (!r.header.pay_now, r.header.due_at_ms, r.queued_at_ms, r.id.clone()))
             .map(|r| r.id.clone())?;

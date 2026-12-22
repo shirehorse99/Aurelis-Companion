@@ -2,6 +2,13 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.54 — 22 Dec 2026
+
+- Fact checks no longer wait behind the writing. The Companion ran one AI job at a time, so a check that
+  takes a second stood in line behind columns that take up to a minute each, and most answers reached
+  the televisions after the page had printed. Checks now have a queue of their own, looked at every two
+  seconds.
+
 ## 0.2.53 — 22 Dec 2026
 
 - The Companion now writes the paid pieces of the Sports Edition too. The free AI providers are asked

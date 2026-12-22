@@ -30,6 +30,31 @@ use std::time::Duration;
 
 /// How often the runner looks for work.
 pub const PASS_EVERY: Duration = Duration::from_secs(15);
+/// Jev answers in under a second and a page waits 45 s for it, so its checks have a queue of their
+/// own. In one queue with the writing they stood behind up to a minute a column, and on 22 Dec 2026
+/// nearly every check came back after its page had printed.
+pub const CHECKS_EVERY: Duration = Duration::from_secs(2);
+
+/// The two queues: fact checks, and everything that is written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lane {
+    Checks,
+    Writing,
+    /// Both in one pass, for tests of a single job.
+    #[cfg(test)]
+    All,
+}
+
+impl Lane {
+    fn takes(self, header: &JobHeader) -> bool {
+        match self {
+            Lane::Checks => header.decision_only,
+            Lane::Writing => !header.decision_only,
+            #[cfg(test)]
+            Lane::All => true,
+        }
+    }
+}
 /// The limit on one provider call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a provider out of credit, or refusing its key, is left alone.
@@ -428,18 +453,21 @@ fn log(line: String) {
 /// passes go through [`run_once_while`], which also stops for a pause.)
 #[cfg(test)]
 pub async fn run_once<S: Sender>(memory: &RunnerMemory, store: &JobStore, secret: &[u8; 32], sender: &S, clock: &WallClock) -> RunReport {
-    run_once_while(memory, store, secret, sender, &NoHouse, clock, || true).await
+    run_once_while(memory, store, secret, sender, &NoHouse, clock, Lane::All, || true).await
 }
 
-/// As [`run_once`], asking `go` before each job: a pause (or the runner switched off) stops the
+/// As [`run_once`], over the jobs of one `lane`, asking `go` before each job: a pause (or the runner switched off) stops the
 /// pass between jobs rather than at the next one.
-pub async fn run_once_while<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobStore, secret: &[u8; 32], sender: &S, house: &H, clock: &WallClock, go: impl Fn() -> bool) -> RunReport {
+#[allow(clippy::too_many_arguments)]
+pub async fn run_once_while<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobStore, secret: &[u8; 32], sender: &S, house: &H, clock: &WallClock, lane: Lane, go: impl Fn() -> bool) -> RunReport {
     let mut report = RunReport::default();
     let mut taken: HashSet<String> = HashSet::new();
     while go() {
         let now = now_of(clock);
-        store.take_hurried().iter().for_each(|id| memory.hurry(id));
-        let Some(job) = store.next_runnable_where(now, |id| !taken.contains(id) && memory.ready(id, now)) else { break };
+        if lane != Lane::Checks {
+            store.take_hurried().iter().for_each(|id| memory.hurry(id));
+        }
+        let Some(job) = store.next_runnable_where(now, |id, header| lane.takes(header) && !taken.contains(id) && memory.ready(id, now)) else { break };
         taken.insert(job.id.clone());
         report.taken += 1;
         run_job(memory, store, secret, sender, house, clock, job, &mut report).await;
@@ -652,9 +680,16 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
     fail(report, why, logged);
 }
 
-/// Starts the runner: a pass every 15 s while the card offers the runner, the household is paired
-/// and the operator has not paused the Companion (asked again between jobs).
+/// Starts the runner's two queues. Each keeps its own back-offs and parks; Jev shares no provider
+/// with the writing.
 pub fn spawn(state: Arc<AppState>) {
+    spawn_lane(state.clone(), Lane::Writing, PASS_EVERY);
+    spawn_lane(state, Lane::Checks, CHECKS_EVERY);
+}
+
+/// One queue: a pass every `every` while the card offers the runner, the household is paired
+/// and the operator has not paused the Companion (asked again between jobs).
+fn spawn_lane(state: Arc<AppState>, lane: Lane, every: Duration) {
     tokio::spawn(async move {
         let sender = match ReqwestSender::new() {
             Ok(s) => s,
@@ -671,7 +706,7 @@ pub fn spawn(state: Arc<AppState>) {
         };
         let allowed = |s: &AppState| s.card().capabilities.ai_runner && !s.is_paused();
         let mut household: Option<String> = None;
-        let mut tick = tokio::time::interval(PASS_EVERY);
+        let mut tick = tokio::time::interval(every);
         // A pass that ran long (a minute per slow provider) is followed by a full interval, not a burst.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -687,7 +722,7 @@ pub fn spawn(state: Arc<AppState>) {
                 memory.clear();
                 household = Some(fingerprint);
             }
-            let report = run_once_while(&memory, &state.ai_jobs, &secret, &sender, &state.stores.ai, &clock, || allowed(&state)).await;
+            let report = run_once_while(&memory, &state.ai_jobs, &secret, &sender, &state.stores.ai, &clock, lane, || allowed(&state)).await;
             for (at, line) in report.activity {
                 state.push_job_at(at, &line);
             }
@@ -822,6 +857,27 @@ mod tests {
 
     fn header<'a>(call: &'a Call, name: &str) -> Option<&'a str> {
         call.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    /// A check used to wait for every column ahead of it.
+    #[tokio::test]
+    async fn a_fact_check_does_not_stand_in_the_writers_queue() {
+        let r = rig();
+        let column = r.submit(&job(false, vec![attempt("groq", GROQ, true, "bearer", "k")]));
+        let mut check = job(true, vec![attempt("jev", "https://api.typesafe.ai/v1/systemone", false, "bearer", "k")]);
+        check["cacheKey"] = json!("jev:press:1");
+        check["freeSlotWaitMs"] = json!(0);
+        check["attempts"][0]["kind"] = json!("jev");
+        let check = r.submit(&check);
+        r.sender.reply("https://api.typesafe.ai/v1/systemone", 200, r#"{"answers":{"s1":{"type":"noul","noul":0.9}}}"#);
+        r.sender.reply(GROQ, 200, r#"{"choices":[{"message":{"content":"A column."}}]}"#);
+
+        let pass = |lane| run_once_while(&r.memory, &r.store, &SECRET, &r.sender, &NoHouse, &r.clock, lane, || true);
+        assert_eq!(pass(Lane::Checks).await.taken, 1);
+        assert_eq!(r.store.get(&check).unwrap().state, JobState::Done);
+        assert_eq!(r.store.get(&column).unwrap().state, JobState::Queued, "the writing is the other queue's");
+        assert_eq!(pass(Lane::Writing).await.taken, 1);
+        assert_eq!(r.store.get(&column).unwrap().state, JobState::Done);
     }
 
     #[tokio::test]
@@ -1202,7 +1258,7 @@ mod tests {
             r.submit(&j);
         }
         let asked = std::sync::atomic::AtomicUsize::new(0);
-        let report = run_once_while(&r.memory, &r.store, &SECRET, &r.sender, &NoHouse, &r.clock, || asked.fetch_add(1, Ordering::SeqCst) < 1).await;
+        let report = run_once_while(&r.memory, &r.store, &SECRET, &r.sender, &NoHouse, &r.clock, Lane::All, || asked.fetch_add(1, Ordering::SeqCst) < 1).await;
         assert_eq!(report.taken, 1, "paused after the first job");
     }
 
@@ -1324,7 +1380,7 @@ mod tests {
         r.advance(3 * HOUR);
         r.sender.reply(GROQ, 400, "model not found");
         let house = HeldKeys(["out:v2:week-ahead:2026-11-18".to_string()].into_iter().collect());
-        let report = run_once_while(&r.memory, &r.store, &SECRET, &r.sender, &house, &r.clock, || true).await;
+        let report = run_once_while(&r.memory, &r.store, &SECRET, &r.sender, &house, &r.clock, Lane::All, || true).await;
         assert_eq!(r.sender.calls_to(PAID), 0, "the house holds the answer: nothing is bought");
         assert_eq!(r.sender.calls_to(GROQ), 1, "free providers are still asked first");
         assert_eq!(report.failed, 1);
@@ -1343,7 +1399,7 @@ mod tests {
         r.sender.reply(GROQ, 400, "model not found");
         r.sender.reply(PAID, 200, "{\"paid\":true}");
         let house = HeldKeys(["out:v2:week-ahead:2026-11-17".to_string()].into_iter().collect());
-        run_once_while(&r.memory, &r.store, &SECRET, &r.sender, &house, &r.clock, || true).await;
+        run_once_while(&r.memory, &r.store, &SECRET, &r.sender, &house, &r.clock, Lane::All, || true).await;
         assert_eq!(r.sender.calls_to(PAID), 1);
         assert_eq!(r.store.get(&id).unwrap().state, JobState::Done);
     }
