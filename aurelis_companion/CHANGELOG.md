@@ -2,6 +2,13 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.53 — 22 Dec 2026
+
+- The Companion now writes the paid pieces of the Sports Edition too. The free AI providers are asked
+  first and given time to answer; only when a piece is at its press and none has, a paid provider
+  writes it, here instead of on a television. The limit of 10 paid pieces an edition is unchanged, and
+  every other job still waits three hours for a free answer before it may pay.
+
 ## 0.2.52 — 19 Dec 2026
 
 - Companion 0.2.52 compiles The Week Ahead from eligible listings supplied by a paired TV. It sorts listings, removes duplicate times, prioritises films with reviews and serves the finished issue to the household. Requires a TV build with magazine handoff.

@@ -34,7 +34,10 @@ pub const MAX_OPEN_JOBS: usize = 200;
 pub const MAX_KEPT_JOBS: usize = 1000;
 /// How long a finished job waits for its television to collect it.
 pub const RESULT_KEPT_MS: u64 = 48 * 3_600_000;
-/// The Companion never shortens the free-slot wait below this (the owner's rule, `FREE_SLOT_WAIT_MS`).
+/// The Companion never shortens the free-slot wait below this (the owner's rule, `FREE_SLOT_WAIT_MS`),
+/// except for a job that says `payNow` outright: a newspaper piece at its press, which the free
+/// providers have already had time to answer (owner, 22 Dec 2026). A short `freeSlotWaitMs` alone
+/// never does it.
 pub const MIN_FREE_SLOT_WAIT_MS: u64 = 3 * 3_600_000;
 pub const DEFAULT_LIFE_MS: u64 = 24 * 3_600_000;
 const TOMBSTONES_KEPT: usize = 50;
@@ -72,6 +75,10 @@ pub struct JobHeader {
     /// Every attempt is a Jev check: sent at once, with no free-slot wait (see [KIND_JEV]).
     #[serde(default)]
     pub decision_only: bool,
+    /// A paid provider may answer in the first pass that finds no free one. The television keeps the
+    /// count of such pieces and stops asking for them at its own limit.
+    #[serde(default)]
+    pub pay_now: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -197,6 +204,8 @@ pub struct Submitted {
     /// Whether the job now held for the key may pay: for an existing job, ITS rule, not the
     /// newcomer's (a television holds its own paid providers back only for a job that may pay).
     pub paid_allowed: bool,
+    /// Whether the job now held for the key pays without the free-slot wait.
+    pub pay_now: bool,
 }
 
 /// A job ready to run. The keys stay sealed until the runner calls [`RunnableJob::open`].
@@ -217,6 +226,8 @@ struct Inner {
     jobs: HashMap<String, Record>,
     /// Jobs removed unread or on schedule, newest last, so the status page can say what became of them.
     tombstones: VecDeque<JobSummary>,
+    /// Jobs just told to pay now, whose back-off the runner has still to drop.
+    hurried: Vec<String>,
 }
 
 pub struct JobStore {
@@ -284,6 +295,14 @@ pub fn parse_job(plain: &[u8]) -> Result<JobHeader, Refusal> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return bad("'paidAllowed' must be true or false".into()),
     };
+    let pay_now = match obj.get("payNow") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return bad("'payNow' must be true or false".into()),
+    };
+    if pay_now && !paid_allowed {
+        return bad("'payNow' needs 'paidAllowed': a job that may never pay cannot pay now".into());
+    }
     let attempts = match obj.get("attempts") {
         Some(Value::Array(a)) if !a.is_empty() => a,
         Some(Value::Array(_)) | None | Some(Value::Null) => return bad("'attempts' is required and must hold at least one provider attempt".into()),
@@ -321,6 +340,7 @@ pub fn parse_job(plain: &[u8]) -> Result<JobHeader, Refusal> {
     }
     Ok(JobHeader {
         decision_only,
+        pay_now,
         cache_key: cache_key.to_string(),
         label: one_line(text("label").unwrap_or(""), 80),
         due_at_ms,
@@ -403,7 +423,7 @@ impl JobStore {
                 }
             }
         }
-        JobStore { dir, clock: Mutex::new(clock), inner: Mutex::new(Inner { jobs, tombstones: VecDeque::new() }) }
+        JobStore { dir, clock: Mutex::new(clock), inner: Mutex::new(Inner { jobs, tombstones: VecDeque::new(), hurried: Vec::new() }) }
     }
 
     pub fn set_clock(&self, clock: WallClock) {
@@ -477,7 +497,9 @@ impl JobStore {
             header.due_at_ms = now;
         }
         // Jev is not a chat provider waiting on a free slot: the household switched it on to be asked.
-        if !header.decision_only {
+        if header.pay_now {
+            header.free_slot_wait_ms = 0;
+        } else if !header.decision_only {
             header.free_slot_wait_ms = header.free_slot_wait_ms.max(MIN_FREE_SLOT_WAIT_MS);
         }
         if header.expires_at_ms == 0 {
@@ -497,8 +519,21 @@ impl JobStore {
         }
         self.sweep(&mut inner, now);
         // A job already waiting, running or answered for this key is the answer: one call serves every television.
-        if let Some(existing) = inner.jobs.values().find(|r| r.header.cache_key == job.cache_key && matches!(r.state, JobState::Queued | JobState::Running | JobState::Done)) {
-            return Ok(Submitted { id: existing.id.clone(), queued_at_ms: existing.queued_at_ms, existing: true, paid_allowed: existing.header.paid_allowed });
+        let held = inner.jobs.values().find(|r| r.header.cache_key == job.cache_key && matches!(r.state, JobState::Queued | JobState::Running | JobState::Done)).map(|r| r.id.clone());
+        if let Some(id) = held {
+            let rec = inner.jobs.get_mut(&id).expect("found above, under the same lock");
+            // The same question, now at its press: the job already waiting stops waiting. One that may
+            // never pay holds no paid provider to ask, so it stays as it is and the reply says so.
+            if header.pay_now && rec.header.paid_allowed && !rec.header.pay_now && rec.state != JobState::Done {
+                rec.header.pay_now = true;
+                rec.header.free_slot_wait_ms = 0;
+                if let Err(why) = write_record(&self.dir, rec) {
+                    eprintln!("ai jobs: job {id} pays now, but that was not kept for a restart: {why}");
+                }
+                inner.hurried.push(id.clone());
+            }
+            let rec = &inner.jobs[&id];
+            return Ok(Submitted { id, queued_at_ms: rec.queued_at_ms, existing: true, paid_allowed: rec.header.paid_allowed, pay_now: rec.header.pay_now });
         }
         let open = inner.jobs.values().filter(|r| matches!(r.state, JobState::Queued | JobState::Running)).count();
         if open >= MAX_OPEN_JOBS {
@@ -516,7 +551,7 @@ impl JobStore {
             remove_file(&self.dir, &json_name(&id));
         }
         let id = new_id();
-        let paid_allowed = header.paid_allowed;
+        let (paid_allowed, pay_now) = (header.paid_allowed, header.pay_now);
         let rec = Record { id: id.clone(), state: JobState::Queued, header, queued_at_ms: now, finished_at_ms: None, attempts: Vec::new(), result: None, reason: None };
         let written = std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))
@@ -529,7 +564,12 @@ impl JobStore {
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("the job could not be kept: {why}"));
         }
         inner.jobs.insert(id.clone(), rec);
-        Ok(Submitted { id, queued_at_ms: now, existing: false, paid_allowed })
+        Ok(Submitted { id, queued_at_ms: now, existing: false, paid_allowed, pay_now })
+    }
+
+    /// Jobs told to pay now since the last call, for the runner to look at again at once.
+    pub fn take_hurried(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().hurried)
     }
 
     pub fn get(&self, id: &str) -> Option<JobStatus> {
@@ -580,7 +620,8 @@ impl JobStore {
             .jobs
             .values()
             .filter(|r| r.state == JobState::Queued && r.header.due_at_ms <= now_ms && wanted(&r.id))
-            .min_by_key(|r| (r.header.due_at_ms, r.queued_at_ms, r.id.clone()))
+            // A page is waiting for a piece at its press; the rest of the queue is not in a hurry.
+            .min_by_key(|r| (!r.header.pay_now, r.header.due_at_ms, r.queued_at_ms, r.id.clone()))
             .map(|r| r.id.clone())?;
         let sealed = match std::fs::read(self.dir.join(sealed_name(&id))) {
             Ok(b) => b,
@@ -773,7 +814,7 @@ pub async fn submit_route(State(state): State<Arc<AppState>>, Extension(session)
                 state.push_job(&format!("AI job queued: {}", if header.label.is_empty() { "(no label)" } else { &header.label }));
             }
             let status = if s.existing { StatusCode::OK } else { StatusCode::ACCEPTED };
-            let mut v = serde_json::json!({ "id": s.id, "queuedAtMs": s.queued_at_ms, "paidAllowed": s.paid_allowed });
+            let mut v = serde_json::json!({ "id": s.id, "queuedAtMs": s.queued_at_ms, "paidAllowed": s.paid_allowed, "payNow": s.pay_now });
             if s.existing {
                 v["existing"] = Value::Bool(true);
             }
@@ -1032,6 +1073,48 @@ mod tests {
         let (s, fresh) = r.submit(&job("same")).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{fresh}");
         assert_ne!(fresh["id"], first["id"]);
+    }
+
+    #[tokio::test]
+    async fn pay_now_is_said_outright_and_never_by_a_short_wait() {
+        let r = rig();
+        let mut short = job("short");
+        short["freeSlotWaitMs"] = json!(0);
+        let (_, v) = r.submit(&short).await;
+        assert_eq!(v["payNow"], json!(false), "{v}");
+        assert_eq!(r.state.ai_jobs.header(v["id"].as_str().unwrap()).unwrap().free_slot_wait_ms, MIN_FREE_SLOT_WAIT_MS);
+
+        let mut press = job("press");
+        press["payNow"] = json!(true);
+        let (_, v) = r.submit(&press).await;
+        assert_eq!(v["payNow"], json!(true), "{v}");
+        assert_eq!(r.state.ai_jobs.header(v["id"].as_str().unwrap()).unwrap().free_slot_wait_ms, 0);
+
+        press["cacheKey"] = json!("press-free");
+        press["paidAllowed"] = json!(false);
+        let (s, v) = r.submit(&press).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(v["reason"].as_str().unwrap().contains("payNow"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_job_is_hurried_unless_it_may_never_pay() {
+        let r = rig();
+        let (_, first) = r.submit(&job("piece")).await;
+        let mut now = job("piece");
+        now["payNow"] = json!(true);
+        let (_, again) = r.submit(&now).await;
+        assert_eq!((&again["id"], &again["existing"], &again["payNow"]), (&first["id"], &json!(true), &json!(true)));
+        assert_eq!(r.state.ai_jobs.take_hurried(), vec![first["id"].as_str().unwrap().to_string()]);
+        assert!(r.state.ai_jobs.take_hurried().is_empty());
+
+        let mut free_only = job("free-only");
+        free_only["paidAllowed"] = json!(false);
+        r.submit(&free_only).await;
+        let mut now = job("free-only");
+        now["payNow"] = json!(true);
+        let (_, kept) = r.submit(&now).await;
+        assert_eq!((&kept["paidAllowed"], &kept["payNow"]), (&json!(false), &json!(false)));
     }
 
     #[tokio::test]

@@ -344,6 +344,13 @@ impl RunnerMemory {
         self.waits().entry(id.to_string()).or_default().next_try_ms = at_ms;
     }
 
+    /// The job is at its press: looked at in this pass, whatever it was waiting for.
+    fn hurry(&self, id: &str) {
+        if let Some(w) = self.waits().get_mut(id) {
+            w.next_try_ms = 0;
+        }
+    }
+
     fn forget(&self, id: &str) {
         self.waits().remove(id);
     }
@@ -431,6 +438,7 @@ pub async fn run_once_while<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, s
     let mut taken: HashSet<String> = HashSet::new();
     while go() {
         let now = now_of(clock);
+        store.take_hurried().iter().for_each(|id| memory.hurry(id));
         let Some(job) = store.next_runnable_where(now, |id| !taken.contains(id) && memory.ready(id, now)) else { break };
         taken.insert(job.id.clone());
         report.taken += 1;
@@ -592,7 +600,8 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
                     retry_pending = Some(retry_pending.flatten().or(out.retry_after_ms));
                     continue;
                 }
-                if memory.take_reask(&id, index) {
+                // At its press the free providers have had their turn, so it goes straight on.
+                if !header.pay_now && memory.take_reask(&id, index) {
                     // Asked again before anything else: this pass ends for the job.
                     retry_pending = Some(out.retry_after_ms);
                     break;
@@ -837,6 +846,24 @@ mod tests {
         assert_eq!(header(&calls[0], "Accept-Language"), Some("en-US,en"));
         // A finished job is not taken again.
         assert_eq!(r.pass().await.taken, 0);
+    }
+
+    #[tokio::test]
+    async fn a_piece_at_its_press_pays_once_the_free_ones_are_busy() {
+        let r = rig();
+        let mut j = job(true, vec![attempt("groq", GROQ, true, "bearer", FREE_KEY), attempt("paid", PAID, false, "bearer", PAID_KEY)]);
+        let id = r.submit(&j);
+        r.sender.reply(GROQ, 503, "overloaded");
+        r.pass().await;
+        assert_eq!(r.pass().await.taken, 0, "backing off, as an ordinary job does");
+        // The television says it is the press.
+        j["payNow"] = json!(true);
+        assert_eq!(r.submit(&j), id);
+        r.sender.reply(GROQ, 503, "overloaded");
+        r.sender.reply(PAID, 200, "{\"ok\":1}");
+        let report = r.pass().await;
+        assert_eq!((report.sent, report.answered), (2, 1), "free first, then paid, in one pass");
+        assert_eq!(r.store.get(&id).unwrap().result.unwrap().provider, "paid");
     }
 
     #[tokio::test]
