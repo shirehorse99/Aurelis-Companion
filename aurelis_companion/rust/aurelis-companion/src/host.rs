@@ -156,7 +156,7 @@ pub fn assess(facts: &HostFacts, history: &LoadHistory, paused: bool, pictures: 
     Assessment {
         state: if busy_reason.is_some() { "busy" } else { "available" }.to_string(),
         busy_reason,
-        capabilities: Capabilities { ai_store: stores, guide_store, picture_store, ai_runner: false, heavy_pass, dvr: false, stream_relay: true, timeshift: true, transcode: true, stage: false, tuner: true, homeassistant: true, notifications: true, lineup: true, picture_sizes: picture_store, broadcasters: stores },
+        capabilities: Capabilities { ai_store: stores, guide_store, picture_store, ai_runner: false, heavy_pass, dvr: false, dvr_download: false, stream_relay: true, timeshift: true, transcode: true, stage: false, tuner: true, homeassistant: true, notifications: true, lineup: true, picture_sizes: picture_store, broadcasters: stores },
         declined,
     }
 }

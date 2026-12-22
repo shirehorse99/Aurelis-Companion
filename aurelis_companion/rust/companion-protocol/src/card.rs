@@ -67,6 +67,9 @@ pub struct Capabilities {
     /// `/v1/broadcasters`: the broadcasters' own pictures and Radio Times' choices, read once for the house (0.2.56).
     #[serde(default)]
     pub broadcasters: bool,
+    /// `/v1/dvr/download`: a finished programme fetched whole from the provider's archive (0.2.58).
+    #[serde(default)]
+    pub dvr_download: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,7 +96,7 @@ mod tests {
 
     const EXAMPLE: &str = r#"{"protocol":[1],"version":"0.1.0","host":{"arch":"amd64","ramMb":3870,"freeRamMb":1410,"diskFreeMb":402000,"onSdCard":false,"benchScore":812,"label":"Intel NUC (HA OS)"},
  "state":"available","busyReason":null,"paired":true,"householdFingerprint":"a1b2c3",
- "capabilities":{"aiStore":true,"guideStore":true,"pictureStore":false,"aiRunner":false,"heavyPass":false,"dvr":false,"streamRelay":false,"timeshift":false,"transcode":false,"stage":false,"tuner":false,"homeassistant":false,"notifications":false,"lineup":false,"pictureSizes":false,"broadcasters":false},
+ "capabilities":{"aiStore":true,"guideStore":true,"pictureStore":false,"aiRunner":false,"heavyPass":false,"dvr":false,"streamRelay":false,"timeshift":false,"transcode":false,"stage":false,"tuner":false,"homeassistant":false,"notifications":false,"lineup":false,"pictureSizes":false,"broadcasters":false,"dvrDownload":false},
  "declined":{"pictureStore":"turned off until the household enables it","aiRunner":"stage 2","heavyPass":"stage 3"},
  "disk":{"budgetMb":20480,"usedMb":{"ai":3,"guide":180,"picture":0,"dvr":0,"stage":0}},"assessedAtMs":0,"householdBundleAtMs":null}"#;
 

@@ -89,6 +89,11 @@ pub struct RecordingEntry {
     /// folder from `recording_dirs`). Absent for every recording made before places existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Set when this is a finished programme being fetched from the provider's archive rather than
+    /// recorded as it goes out (`downloads.rs`). Its times are the programme's own, long past, so
+    /// nothing that goes by the clock may act on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<crate::downloads::Download>,
 }
 
 /// Conflict resolution strategy for overlapping recordings
@@ -572,6 +577,7 @@ impl DvrStore {
         // Check for conflicting overlap on the same channel
         for existing in lock.values() {
             if existing.channel_id == req.channel_id
+                && existing.download.is_none()
                 && matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording)
             {
                 let overlap = !(req.end_ms <= existing.scheduled_start_ms || req.start_ms >= existing.scheduled_end_ms);
@@ -618,6 +624,7 @@ impl DvrStore {
             episode_title: None,
             programme_year: None,
             location: location.clone(),
+            download: None,
         };
 
         lock.insert(id, entry.clone());
@@ -718,6 +725,7 @@ impl DvrStore {
             episode_title: None,
             programme_year: None,
             location: location.clone(),
+            download: None,
         };
 
         lock.insert(id, entry.clone());
@@ -805,7 +813,7 @@ impl DvrStore {
             if existing.channel_id != req.channel_id {
                 continue;
             }
-            if !matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording) {
+            if existing.download.is_some() || !matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording) {
                 continue;
             }
             if let Some(exclude_id) = &req.exclude_recording_id {
@@ -1417,6 +1425,133 @@ impl DvrStore {
         Ok(())
     }
 
+    /// Puts a finished programme in the queue to be fetched. Asking twice for one that is waiting,
+    /// under way or already here gives back that one; one that failed or came short starts afresh.
+    pub fn queue_download(&self, req: crate::downloads::DownloadRequest) -> Result<RecordingEntry, (StatusCode, String)> {
+        let now = (self.wall)();
+        if req.end_ms <= req.start_ms {
+            return Err((StatusCode::BAD_REQUEST, "the programme's end must be after its start".into()));
+        }
+        if req.end_ms > now {
+            return Err((StatusCode::BAD_REQUEST, "the programme has not finished yet".into()));
+        }
+        if req.sources.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "no provider was named that has it".into()));
+        }
+        let before: Vec<RecordingEntry> = self.lock().values()
+            .filter(|e| e.download.is_some() && e.channel_id == req.channel_id && e.scheduled_start_ms == req.start_ms)
+            .cloned().collect();
+        if let Some(e) = before.iter().find(|e| matches!(e.status, RecordingStatus::Scheduled | RecordingStatus::Recording | RecordingStatus::Finished)) {
+            return Ok(e.clone());
+        }
+        let need_mb = expected_mb(req.start_ms, req.end_ms);
+        let location = self.download_place(need_mb).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
+        // One that brought nothing gives way to this one. A part that did arrive is somebody's, and stays.
+        for e in before.iter().filter(|e| e.status == RecordingStatus::Failed) {
+            let _ = self.delete(&e.id);
+        }
+        let id = generate_id();
+        let entry = RecordingEntry {
+            id: id.clone(),
+            channel_id: req.channel_id,
+            channel_name: req.channel_name,
+            title: req.title,
+            description: req.description,
+            stream_url: String::new(),
+            scheduled_start_ms: req.start_ms,
+            scheduled_end_ms: req.end_ms,
+            actual_start_ms: Some(req.start_ms),
+            actual_end_ms: None,
+            status: RecordingStatus::Scheduled,
+            file_name: Some(format!("{id}.ts")),
+            bytes_written: 0,
+            scheduled_by_device: req.device_name,
+            failure_reason: None,
+            created_at_ms: now,
+            playback_url: None,
+            protected: false,
+            padding_before_ms: 0,
+            padding_after_ms: 0,
+            catchup_url: None,
+            series_title: None,
+            episode_number: None,
+            episode_title: None,
+            programme_year: None,
+            location,
+            download: Some(crate::downloads::Download {
+                sources: req.sources, got_ms: 0, note: None, retry_at_ms: 0, attempts: 0, source: 0, url: 0,
+            }),
+        };
+        let mut lock = self.lock();
+        lock.insert(id, entry.clone());
+        self.persist_locked(&lock).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist the download: {e}")))?;
+        Ok(entry)
+    }
+
+    /// Where a download of `need_mb` may go. Its own folder has to keep `DOWNLOAD_SPARE_MB` over:
+    /// below that the scheduler deletes the oldest recordings, and nobody asked for that.
+    fn download_place(&self, need_mb: u64) -> Result<Option<String>, String> {
+        let places = self.places();
+        let room = |p: &RecordingPlace| p.free_mb.unwrap_or(0).saturating_sub(if p.own { DOWNLOAD_SPARE_MB } else { 0 });
+        let best = places.iter().filter(|p| p.problem.is_none()).max_by_key(|p| room(p));
+        match best {
+            Some(p) if room(p) >= need_mb => Ok((!p.own).then(|| p.path.clone())),
+            _ => Err(format!(
+                "not enough room on the Companion: it may need {:.1} GB and there is {:.1} GB to spare",
+                need_mb as f64 / 1024.0, best.map_or(0, room) as f64 / 1024.0,
+            )),
+        }
+    }
+
+    /// Asked again as a download starts: hours may have passed in the queue. What has already come
+    /// stays where it is.
+    pub fn room_for_download(&self, id: &str, programme_ms: i64) -> Result<(), String> {
+        let Some(entry) = self.get(id) else { return Ok(()) };
+        if entry.bytes_written > 0 {
+            return Ok(());
+        }
+        let location = self.download_place(expected_mb(0, programme_ms))?;
+        if let Some(e) = self.lock().get_mut(id) {
+            e.location = location;
+        }
+        Ok(())
+    }
+
+    /// Changes what is known of a download, writing it down only when it changed.
+    pub fn note_download(&self, id: &str, change: impl FnOnce(&mut crate::downloads::Download)) {
+        let mut lock = self.lock();
+        let Some(d) = lock.get_mut(id).and_then(|e| e.download.as_mut()) else { return };
+        let before = d.clone();
+        change(d);
+        if *d != before {
+            let _ = self.persist_locked(&lock);
+        }
+    }
+
+    pub fn download_progress(&self, id: &str, bytes: u64, got_ms: i64) {
+        let mut lock = self.lock();
+        let Some(e) = lock.get_mut(id) else { return };
+        if bytes >= e.bytes_written {
+            self.total_bytes.fetch_add(bytes - e.bytes_written, Ordering::Relaxed);
+        } else {
+            self.total_bytes.fetch_sub(e.bytes_written - bytes, Ordering::Relaxed);
+        }
+        e.bytes_written = bytes;
+        if let Some(d) = e.download.as_mut() {
+            d.got_ms = got_ms;
+        }
+        let _ = self.persist_locked(&lock);
+    }
+
+    pub fn finish_download(&self, id: &str, status: RecordingStatus, why: Option<String>) {
+        let Some(entry) = self.get(id) else { return };
+        self.note_download(id, |d| {
+            d.note = None;
+            d.sources.clear();
+        });
+        self.finish_recording(id, status, entry.bytes_written, why);
+    }
+
     /// While recording into `dir`: `Some(why)` when that place has run low or reached its limit.
     pub fn place_low(&self, dir: &Path) -> Option<String> {
         self.places().into_iter().find(|p| Path::new(&p.path) == dir).and_then(|p| p.problem)
@@ -1550,6 +1685,7 @@ impl DvrStore {
         
         for existing in lock.values() {
             if existing.channel_id == req.channel_id
+                && existing.download.is_none()
                 && matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording)
             {
                 let overlap = !(padded_end <= existing.scheduled_start_ms || padded_start >= existing.scheduled_end_ms);
@@ -1595,6 +1731,7 @@ impl DvrStore {
             episode_title: req.episode_title,
             programme_year: req.programme_year,
             location: location.clone(),
+            download: None,
         };
 
         lock.insert(id, entry.clone());
@@ -1718,7 +1855,7 @@ pub async fn run_dvr_scheduler(state: Arc<AppState>) {
         let recordings = state.dvr.list();
 
         for entry in recordings {
-            if entry.status == RecordingStatus::Scheduled {
+            if entry.status == RecordingStatus::Scheduled && entry.download.is_none() {
                 // If past scheduled end, mark missed/failed
                 if entry.scheduled_end_ms <= now {
                     state.dvr.update_status(
@@ -1765,7 +1902,7 @@ struct CutOff {
 /// 0.2.57 nothing did this: an update at 21:47 on 22 Dec 2026 ended a recording that ran until
 /// later, and it said "Recording" from then on.
 fn pick_up_cut_off(state: &Arc<AppState>) {
-    for entry in state.dvr.list().into_iter().filter(|e| e.status == RecordingStatus::Recording) {
+    for entry in state.dvr.list().into_iter().filter(|e| e.status == RecordingStatus::Recording && e.download.is_none()) {
         let pieces = state.dvr.pieces_on_disk(&entry.id);
         let wrote = pieces.last().and_then(|p| std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
         let at_ms = wrote.map(|d| d.as_millis() as i64).or(entry.actual_start_ms).unwrap_or(entry.scheduled_start_ms).min(state.wall_ms());
@@ -1777,6 +1914,10 @@ fn pick_up_cut_off(state: &Arc<AppState>) {
 /// What a recording is expected to take, for choosing where it goes: 4 GB an hour, a high-bitrate
 /// HD channel. An estimate, so a place is checked again while the recording runs.
 const ESTIMATE_MB_PER_HOUR: i64 = 4096;
+
+/// What a download leaves free in the Companion's own folder, over the 2 GB floor already taken off:
+/// together they are the 5 GB below which the oldest recordings are deleted.
+const DOWNLOAD_SPARE_MB: u64 = 3072;
 
 fn expected_mb(from_ms: i64, to_ms: i64) -> u64 {
     ((to_ms - from_ms).max(0) * ESTIMATE_MB_PER_HOUR / 3_600_000) as u64
@@ -2164,6 +2305,10 @@ pub async fn list_route(
     let secret = session.secret;
 
     for entry in &mut list {
+        // The provider's addresses carry the account; a television has no use for them here.
+        if let Some(d) = &mut entry.download {
+            d.sources.clear();
+        }
         if matches!(entry.status, RecordingStatus::Recording | RecordingStatus::Finished | RecordingStatus::Partial) {
             let token = state.dvr.generate_stream_token(&secret, &entry.id, expires);
             let encoded_token = urlencoding_simple(&token);
@@ -2860,7 +3005,7 @@ mod tests {
 
 /// A provider's refusal in words a viewer can read: "the provider refused the stream (HTTP 454)",
 /// never reqwest's "<unknown status code>" for a code outside the standard list.
-fn stream_refusal(status: reqwest::StatusCode) -> String {
+pub(crate) fn stream_refusal(status: reqwest::StatusCode) -> String {
     match status.canonical_reason() {
         Some(reason) => format!("the provider refused the stream (HTTP {} {reason})", status.as_u16()),
         None => format!("the provider refused the stream (HTTP {})", status.as_u16()),

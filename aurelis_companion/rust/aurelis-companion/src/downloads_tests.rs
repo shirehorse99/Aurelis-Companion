@@ -1,0 +1,347 @@
+use super::*;
+use crate::dvr::ScheduleRequest;
+use crate::state::{test_config, test_state};
+use axum::response::IntoResponse;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const MIN: i64 = 60_000;
+
+/// Television with a clock in every packet, a tenth of a second apart.
+fn television(ms: i64) -> Vec<u8> {
+    television_from(ms, 0)
+}
+
+fn television_from(ms: i64, start_ticks: u64) -> Vec<u8> {
+    (0..=ms / 100).flat_map(|i| {
+        let t = (start_ticks + i as u64 * 9_000) % (1 << 33);
+        let mut p = [0xffu8; TS_PACKET];
+        p[..12].copy_from_slice(&[
+            0x47, 0x01, 0x00, 0x20, 183, 0x10,
+            (t >> 25) as u8, (t >> 17) as u8, (t >> 9) as u8, (t >> 1) as u8, ((t & 1) << 7) as u8 | 0x7e, 0,
+        ]);
+        // Something of its own in each packet, so that a wrong join shows.
+        p[20..28].copy_from_slice(&(i as u64).to_be_bytes().map(|b| if b == 0x47 { 0 } else { b }));
+        p
+    }).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Manner {
+    /// Sends it all, with its length, and any part of it that is asked for.
+    Well,
+    /// The first reply stops half-way; parts may be asked for.
+    DropsOnce,
+    /// The first reply stops half-way, and it always starts from the beginning.
+    DropsOnceNoParts,
+    /// Slowly, so that there is time to interrupt it.
+    Slowly,
+    Page,
+    Gone,
+    Refuses,
+}
+
+struct Provider {
+    host: String,
+    asked: Arc<AtomicU32>,
+}
+
+async fn provider(programme: Vec<u8>, manner: Manner) -> Provider {
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = asked.clone();
+    let programme = Arc::new(programme);
+    let app = axum::Router::new().route("/timeshift.ts", axum::routing::get(move |headers: axum::http::HeaderMap| {
+        let n = count.fetch_add(1, Ordering::SeqCst);
+        let programme = programme.clone();
+        async move {
+            let from: usize = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok()).unwrap_or(0);
+            match manner {
+                Manner::Page => return axum::response::Html("<html>".repeat(200)).into_response(),
+                Manner::Gone => return StatusCode::NOT_FOUND.into_response(),
+                Manner::Refuses => return StatusCode::FORBIDDEN.into_response(),
+                _ => {}
+            }
+            let parts = manner != Manner::DropsOnceNoParts;
+            if parts && from >= programme.len() {
+                return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            }
+            let from = if parts { from } else { 0 };
+            let drops = n == 0 && matches!(manner, Manner::DropsOnce | Manner::DropsOnceNoParts);
+            let upto = if drops { programme.len() / 2 + 77 } else { programme.len() };
+            let piece = if manner == Manner::Slowly { 20_000 } else { 60_000 };
+            let body = futures_util::stream::unfold(from, move |at| {
+                let programme = programme.clone();
+                async move {
+                    if at >= upto { return None; }
+                    if manner == Manner::Slowly { tokio::time::sleep(Duration::from_millis(20)).await; }
+                    let to = (at + piece).min(upto);
+                    Some((Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(&programme[at..to])), to))
+                }
+            });
+            let status = if from > 0 { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+            let range = format!("bytes {from}-");
+            (status, [(header::CONTENT_TYPE, "video/mp2t".to_string()), (header::CONTENT_RANGE, range)], axum::body::Body::from_stream(body)).into_response()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Provider { host, asked }
+}
+
+struct House {
+    state: Arc<AppState>,
+    dir: PathBuf,
+}
+
+impl Drop for House {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn house() -> House {
+    let dir = std::env::temp_dir().join(format!("aurelis-downloads-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = test_config();
+    config.data_dir = dir.clone();
+    House { state: Arc::new(test_state(config)), dir }
+}
+
+fn source(id: &str, p: &Provider, connections: u32) -> Source {
+    Source { provider_id: id.into(), max_connections: connections, headers: BTreeMap::from([("User-Agent".into(), "Aurelis".into())]), urls: vec![format!("{}/timeshift.ts", p.host)] }
+}
+
+impl House {
+    /// A ten-minute programme that finished an hour ago.
+    fn ask(&self, sources: Vec<Source>) -> Result<RecordingEntry, (StatusCode, String)> {
+        let start = (self.state.wall_ms() / MIN - 70) * MIN;
+        self.state.dvr.queue_download(DownloadRequest {
+            channel_id: "itv1".into(), channel_name: "ITV1".into(), title: "Midsomer Murders".into(), description: None,
+            start_ms: start, end_ms: start + 10 * MIN, device_name: "Living Room".into(), sources,
+        })
+    }
+
+    fn now(&self, id: &str) -> RecordingEntry {
+        self.state.dvr.get(id).unwrap()
+    }
+
+    /// Waits until some of it is being written.
+    async fn under_way(&self, id: &str) {
+        for _ in 0..200 {
+            if self.state.dvr.file_path(id).exists() {
+                return tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("nothing came");
+    }
+
+    fn file(&self, id: &str) -> Vec<u8> {
+        std::fs::read(self.state.dvr.file_path(id)).unwrap()
+    }
+
+    async fn watch(&self, provider: &str, max: u32) -> crate::tuner::TunerLeaseResponse {
+        self.state.tuner.acquire(crate::tuner::TunerLeaseRequest {
+            device_id: "tv".into(), device_name: "Bedroom".into(), provider_id: provider.into(),
+            stream_url: "http://elsewhere/live.ts".into(), channel_name: "BBC One".into(), max_connections: max,
+        }, &[0; 32], None).await
+    }
+}
+
+#[test]
+fn the_streams_own_clock_is_read_across_uneven_pieces_a_wrap_and_a_join() {
+    let mut clock = TsClock::default();
+    for piece in television(5 * MIN).chunks(1_001) {
+        clock.feed(piece);
+    }
+    assert_eq!(clock.ms(), 5 * MIN);
+
+    let mut wrapping = TsClock::default();
+    wrapping.feed(&television_from(2 * MIN, (1 << 33) - 90_000));
+    assert_eq!(wrapping.ms(), 2 * MIN);
+
+    // The next piece of an archive starts its clock again: the jump is not time that passed.
+    let mut joined = TsClock::default();
+    joined.feed(&television_from(MIN, 900_000_000));
+    joined.feed(&television_from(MIN, 5));
+    assert_eq!(joined.ms(), 2 * MIN);
+}
+
+#[tokio::test]
+async fn a_finished_programme_arrives_whole() {
+    let (house, whole) = (house(), television(10 * MIN));
+    let p = provider(whole.clone(), Manner::Well).await;
+    let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+    step(&house.state).await;
+    let done = house.now(&asked.id);
+    assert_eq!((done.status, done.failure_reason.as_deref()), (RecordingStatus::Finished, None));
+    assert_eq!(house.file(&asked.id), whole);
+    assert_eq!((done.actual_start_ms, done.actual_end_ms), (Some(asked.scheduled_start_ms), Some(asked.scheduled_end_ms)));
+    let job = done.download.unwrap();
+    assert_eq!(job.got_ms, 10 * MIN);
+    assert!(job.sources.is_empty(), "the account's addresses are not kept once it is here");
+    assert!(house.state.tuner.watching(None).await.is_empty() && house.state.tuner.status().await.total_active == 0, "the connection went back");
+}
+
+#[tokio::test]
+async fn a_page_is_not_a_programme_and_the_next_address_and_provider_are_asked() {
+    let (house, whole) = (house(), television(10 * MIN));
+    let (page, gone, good) = (provider(vec![], Manner::Page).await, provider(vec![], Manner::Gone).await, provider(whole.clone(), Manner::Well).await);
+    let mut first = source("a", &page, 1);
+    first.urls.push(format!("{}/timeshift.ts", gone.host));
+    let asked = house.ask(vec![first, source("b", &good, 1)]).unwrap();
+    step(&house.state).await;
+    assert_eq!(house.now(&asked.id).download.unwrap().note.as_deref(), Some("trying another provider"));
+    step(&house.state).await;
+    assert_eq!(house.now(&asked.id).status, RecordingStatus::Finished);
+    assert_eq!(house.file(&asked.id), whole);
+}
+
+#[tokio::test]
+async fn a_drop_is_carried_on_from_where_it_was() {
+    let (house, whole) = (house(), television(10 * MIN));
+    let p = provider(whole.clone(), Manner::DropsOnce).await;
+    let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+    step(&house.state).await;
+    let done = house.now(&asked.id);
+    assert_eq!(done.status, RecordingStatus::Finished, "{:?}", done.failure_reason);
+    assert_eq!(p.asked.load(Ordering::SeqCst), 2);
+    assert!(house.file(&asked.id) == whole, "joined without a gap or a repeat");
+}
+
+#[tokio::test]
+async fn a_provider_that_will_not_send_parts_is_read_from_the_start_again() {
+    let (house, whole) = (house(), television(10 * MIN));
+    let p = provider(whole.clone(), Manner::DropsOnceNoParts).await;
+    let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+    step(&house.state).await;
+    let done = house.now(&asked.id);
+    assert_eq!(done.status, RecordingStatus::Finished, "{:?}", done.failure_reason);
+    assert!(house.file(&asked.id) == whole);
+    assert_eq!(done.download.unwrap().got_ms, 10 * MIN, "what was thrown away is not counted twice");
+}
+
+#[tokio::test]
+async fn an_archive_that_holds_part_of_it_is_never_called_finished() {
+    let house = house();
+    let p = provider(television(4 * MIN), Manner::Well).await;
+    let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+    step(&house.state).await;
+    let done = house.now(&asked.id);
+    assert_eq!(done.status, RecordingStatus::Partial);
+    assert_eq!(done.failure_reason.as_deref(), Some("the provider has only 4 of its 10 minutes"));
+}
+
+#[tokio::test]
+async fn a_viewer_takes_the_connection_and_the_download_carries_on_later() {
+    let (house, whole) = (house(), television(10 * MIN));
+    let p = provider(whole.clone(), Manner::Slowly).await;
+    let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+    let running = tokio::spawn({ let s = house.state.clone(); async move { step(&s).await } });
+    house.under_way(&asked.id).await;
+    assert_eq!(house.now(&asked.id).status, RecordingStatus::Recording);
+
+    let lease = house.watch("a", 1).await;
+    assert!(lease.granted, "the only line went to the viewer: {:?}", lease.conflict);
+    running.await.unwrap();
+    let waiting = house.now(&asked.id);
+    assert_eq!(waiting.status, RecordingStatus::Scheduled);
+    let part = house.file(&asked.id).len();
+    assert!(part > 0 && part < whole.len(), "{part}");
+
+    // Still watching: it waits, and says for whom.
+    step(&house.state).await;
+    assert_eq!(house.now(&asked.id).download.unwrap().note.as_deref(), Some("waiting for a free connection (Bedroom)"));
+    assert_eq!(p.asked.load(Ordering::SeqCst), 1, "the provider was not asked while the line was in use");
+
+    house.state.tuner.give_back(&lease.lease_id.unwrap()).await;
+    step(&house.state).await;
+    assert_eq!(house.now(&asked.id).status, RecordingStatus::Finished);
+    assert!(house.file(&asked.id) == whole);
+}
+
+#[tokio::test]
+async fn a_recording_that_is_due_comes_first() {
+    let house = house();
+    let p = provider(television(10 * MIN), Manner::Well).await;
+    let now = house.state.wall_ms();
+    house.state.dvr.schedule(ScheduleRequest {
+        channel_id: "bbc2".into(), channel_name: "BBC Two".into(), title: "Uncanny".into(), description: None,
+        stream_url: format!("{}/live.ts", p.host), start_ms: now + 60_000, end_ms: now + 3_600_000, device_name: "tv".into(),
+        epg_programme_id: None, padding_before_ms: 0, padding_after_ms: 0,
+    }, 100_000).unwrap();
+    let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+    step(&house.state).await;
+    assert_eq!(house.now(&asked.id).download.unwrap().note.as_deref(), Some("waiting for a free connection (recording Uncanny)"));
+    assert_eq!(p.asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_refusal_is_tried_again_later_and_not_for_ever() {
+    let house = house();
+    let p = provider(vec![], Manner::Refuses).await;
+    let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+    step(&house.state).await;
+    let waiting = house.now(&asked.id);
+    assert_eq!(waiting.status, RecordingStatus::Scheduled);
+    let job = waiting.download.unwrap();
+    assert_eq!(job.note.as_deref(), Some("the provider refused the stream (HTTP 403 Forbidden)"));
+    assert!(job.retry_at_ms > house.state.wall_ms());
+    for _ in 0..RETRY_WAITS_MS.len() {
+        house.state.dvr.note_download(&asked.id, |d| d.retry_at_ms = 0);
+        step(&house.state).await;
+    }
+    let gave_up = house.now(&asked.id);
+    assert_eq!((gave_up.status, gave_up.failure_reason.as_deref()), (RecordingStatus::Failed, Some("the provider refused the stream (HTTP 403 Forbidden)")));
+}
+
+#[tokio::test]
+async fn cancelling_takes_the_file_away() {
+    let house = house();
+    let p = provider(television(10 * MIN), Manner::Slowly).await;
+    let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+    let running = tokio::spawn({ let s = house.state.clone(); async move { step(&s).await } });
+    house.under_way(&asked.id).await;
+    house.state.dvr.delete(&asked.id).unwrap();
+    running.await.unwrap();
+    assert!(house.state.dvr.get(&asked.id).is_none());
+    assert!(!house.state.dvr.file_path(&asked.id).exists());
+}
+
+#[tokio::test]
+async fn what_may_be_asked_for() {
+    let house = house();
+    let p = provider(vec![], Manner::Gone).await;
+    let now = house.state.wall_ms();
+    let on_air = DownloadRequest {
+        channel_id: "c".into(), channel_name: "C".into(), title: "News".into(), description: None,
+        start_ms: now - MIN, end_ms: now + MIN, device_name: "tv".into(), sources: vec![source("a", &p, 1)],
+    };
+    assert_eq!(house.state.dvr.queue_download(on_air).unwrap_err().1, "the programme has not finished yet");
+    assert_eq!(house.ask(vec![]).unwrap_err().1, "no provider was named that has it");
+
+    let first = house.ask(vec![source("a", &p, 1)]).unwrap();
+    assert_eq!(house.ask(vec![source("a", &p, 1)]).unwrap().id, first.id, "asking twice is asking once");
+    house.state.dvr.finish_download(&first.id, RecordingStatus::Failed, Some("no".into()));
+    let again = house.ask(vec![source("a", &p, 1)]).unwrap();
+    assert_ne!(again.id, first.id, "one that failed may be asked for again");
+    assert!(house.state.dvr.get(&first.id).is_none());
+
+    house.state.dvr.finish_download(&again.id, RecordingStatus::Partial, Some("the provider has only 4 of its 10 minutes".into()));
+    assert_ne!(house.ask(vec![source("a", &p, 1)]).unwrap().id, again.id);
+    assert!(house.state.dvr.get(&again.id).is_some(), "the part that did arrive is kept");
+}
+
+#[test]
+fn it_reads_what_a_television_sends() {
+    // Word for word what CompanionClientTest holds the television to.
+    let req: DownloadRequest = serde_json::from_str(concat!(
+        r#"{"channelId":"itv1","channelName":"ITV1","title":"Vera","startMs":1,"endMs":2,"deviceName":"Living Room","#,
+        r#""sources":[{"providerId":"a","maxConnections":1,"headers":{"User-Agent":"x"},"urls":["http://a/1.ts","http://a/2.ts"]}]}"#,
+    )).unwrap();
+    assert_eq!((req.channel_id.as_str(), req.end_ms, req.device_name.as_str(), req.description), ("itv1", 2, "Living Room", None));
+    assert_eq!(req.sources[0].urls.len(), 2);
+    assert_eq!(req.sources[0].headers["User-Agent"], "x");
+}

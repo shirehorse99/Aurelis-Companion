@@ -22,6 +22,11 @@ use crate::state::{AppState, WallClock};
 use crate::stream_relay::StreamRelayManager;
 
 pub const DEFAULT_LEASE_EXPIRY_SEC: u32 = 30;
+/// What a download calls itself in the pool. Its connection is only ever a spare one.
+pub const DOWNLOAD_DEVICE: &str = "companion-download";
+/// How long a television is kept back after a download is told to let go, so that the provider sees
+/// one connection close before the next one opens.
+const LET_GO: std::time::Duration = std::time::Duration::from_millis(600);
 pub const HEARTBEAT_EXPIRY_MS: i64 = (DEFAULT_LEASE_EXPIRY_SEC as i64) * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -184,7 +189,7 @@ impl TunerStore {
         // 3. Multi-room same-stream check: is another TV already playing this exact stream?
         let mut matching_active_lease = None;
         for lease in inner.leases.values() {
-            if lease.device_id != req.device_id && normalize_stream_url(&lease.stream_url) == norm_stream_url {
+            if lease.device_id != req.device_id && lease.device_id != DOWNLOAD_DEVICE && normalize_stream_url(&lease.stream_url) == norm_stream_url {
                 matching_active_lease = Some(lease.clone());
                 break;
             }
@@ -245,6 +250,17 @@ impl TunerStore {
 
         let max_conn = if req.max_connections == 0 { 2 } else { req.max_connections };
 
+        // A download has the last connection: a viewer comes first, and it carries on later.
+        let mut told_to_let_go = false;
+        if active_for_provider.len() >= max_conn as usize {
+            let spare = inner.leases.values().find(|l| l.provider_id == req.provider_id && l.device_id == DOWNLOAD_DEVICE).map(|l| l.lease_id.clone());
+            if let Some(id) = spare {
+                inner.leases.remove(&id);
+                active_for_provider.retain(|v| v.device_id != DOWNLOAD_DEVICE);
+                told_to_let_go = true;
+            }
+        }
+
         if active_for_provider.len() >= (max_conn as usize) {
             // Max concurrent streams reached for this provider!
             return TunerLeaseResponse {
@@ -279,6 +295,10 @@ impl TunerStore {
             last_heartbeat_ms: now,
             shared: false,
         });
+        drop(inner);
+        if told_to_let_go {
+            tokio::time::sleep(LET_GO).await;
+        }
 
         TunerLeaseResponse {
             granted: true,
@@ -288,6 +308,53 @@ impl TunerStore {
             expires_in_sec: DEFAULT_LEASE_EXPIRY_SEC,
             conflict: None,
         }
+    }
+
+    /// Lends a download a connection nobody is using, or says who has them all. `others` is what is
+    /// being recorded on the same provider, which holds no lease.
+    pub async fn borrow(&self, provider_id: &str, max_connections: u32, others: usize, channel_name: &str) -> Result<String, Vec<String>> {
+        let watching = self.watching(Some(provider_id)).await;
+        if watching.len() + others >= max_connections.max(1) as usize {
+            return Err(watching);
+        }
+        let now = self.now_ms();
+        let lease_id = format!("lease_{DOWNLOAD_DEVICE}_{now}");
+        self.inner.lock().await.leases.insert(lease_id.clone(), TunerLease {
+            lease_id: lease_id.clone(),
+            device_id: DOWNLOAD_DEVICE.into(),
+            device_name: "a download".into(),
+            provider_id: provider_id.into(),
+            stream_url: String::new(),
+            channel_name: channel_name.into(),
+            max_connections: max_connections.max(1),
+            acquired_at_ms: now,
+            last_heartbeat_ms: now,
+            shared: false,
+        });
+        Ok(lease_id)
+    }
+
+    /// Whether a download still has its connection; asking keeps it.
+    pub async fn holds(&self, lease_id: &str) -> bool {
+        let now = self.now_ms();
+        match self.inner.lock().await.leases.get_mut(lease_id) {
+            Some(lease) => { lease.last_heartbeat_ms = now; true }
+            None => false,
+        }
+    }
+
+    pub async fn give_back(&self, lease_id: &str) {
+        self.inner.lock().await.leases.remove(lease_id);
+    }
+
+    /// The televisions playing something, on one provider or on any.
+    pub async fn watching(&self, provider_id: Option<&str>) -> Vec<String> {
+        let now = self.now_ms();
+        self.inner.lock().await.leases.values()
+            .filter(|l| l.device_id != DOWNLOAD_DEVICE && !l.shared && now - l.last_heartbeat_ms < HEARTBEAT_EXPIRY_MS)
+            .filter(|l| provider_id.is_none_or(|p| p == l.provider_id))
+            .map(|l| if l.device_name.trim().is_empty() { "a television".into() } else { l.device_name.clone() })
+            .collect()
     }
 
     pub async fn heartbeat(&self, req: TunerHeartbeatRequest) -> TunerHeartbeatResponse {

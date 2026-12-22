@@ -13,6 +13,7 @@ mod broadcasters;
 mod bundle_store;
 mod circuit_breaker;
 mod config;
+mod downloads;
 mod dvr;
 mod glm_jwt;
 mod guide_parse;
@@ -1224,6 +1225,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route(bundle_store::VERSION_PATH, get(bundle_store::version_route))
         .route(betfair_relay::PATH, post(betfair_relay::relay_route))
         .route("/v1/dvr/schedule", post(dvr::schedule_route))
+        .route("/v1/dvr/download", post(downloads::route))
         .route("/v1/dvr/schedule-from-epg", post(dvr::schedule_from_epg_route))
         .route("/v1/dvr/check-conflicts", post(dvr::check_conflicts_route))
         .route("/v1/dvr/resolve-conflict", post(dvr::resolve_conflict_route))
@@ -1530,6 +1532,7 @@ async fn main() {
 
     if state.config.dvr_enabled {
         tokio::spawn(dvr::run_dvr_scheduler(state.clone()));
+        tokio::spawn(downloads::run(state.clone()));
         println!("DVR scheduler on: captures saved to <data_dir>/dvr/files");
     } else {
         println!("DVR scheduler off: {}", state::DVR_OFF_REASON);

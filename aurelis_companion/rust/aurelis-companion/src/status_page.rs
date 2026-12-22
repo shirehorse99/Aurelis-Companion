@@ -272,13 +272,14 @@ pub fn render(view: &PageView, operator: bool) -> String {
             } else {
                 "-".to_string()
             };
-            let status_str = if r.protected {
-                format!("{:?} (protected)", r.status)
-            } else {
-                format!("{:?}", r.status)
+            let word = match (&r.download, r.status) {
+                (Some(d), crate::dvr::RecordingStatus::Recording) => format!("Downloading, {} of {} min", d.got_ms / 60_000, (r.scheduled_end_ms - r.scheduled_start_ms) / 60_000),
+                (Some(_), crate::dvr::RecordingStatus::Scheduled) => "Waiting to download".to_string(),
+                _ => format!("{:?}", r.status),
             };
+            let status_str = if r.protected { format!("{word} (protected)") } else { word };
             // Why a recording stopped, so a Partial or Failed one says what happened.
-            let why = r.failure_reason.as_deref().map(|w| format!("<div class=\"job-meta\">{}</div>", escape(w))).unwrap_or_default();
+            let why = r.failure_reason.as_deref().or(r.download.as_ref().and_then(|d| d.note.as_deref())).map(|w| format!("<div class=\"job-meta\">{}</div>", escape(w))).unwrap_or_default();
             let action = if !operator {
                 String::new()
             } else {

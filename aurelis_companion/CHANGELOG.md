@@ -2,6 +2,18 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.58 — 22 Dec 2026
+
+- **Downloads.** "Download" on a finished programme on a television fetches the whole of it from your
+  provider's catch-up into Recordings, with nothing playing. One at a time, as fast as the provider sends,
+  or at 5 MB a second while a television is watching something.
+- A download borrows a spare connection only. It hands it back as soon as a television asks for one or a
+  recording is about to start, and carries on from where it was. A restart does not lose it either.
+- What arrives is measured by the stream's own clock. If the provider holds only part of the programme it is
+  marked Partial, with how many minutes came.
+- A download never makes room for itself: it is refused, with the reason, if it would leave less than 3 GB
+  spare, so it cannot cause an older recording to be deleted.
+
 ## 0.2.57 — 22 Dec 2026
 
 - A recording that is under way when the Companion restarts, for an update or a power cut, now carries on

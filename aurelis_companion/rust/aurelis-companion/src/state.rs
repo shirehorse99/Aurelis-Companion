@@ -654,6 +654,11 @@ fn apply_betfair_relay(card: &mut Card, enabled: bool, paused: bool) {
 pub const DVR_OFF_REASON: &str = "switched off in the Companion's options (dvr)";
 
 fn apply_dvr(card: &mut Card, enabled: bool, paused: bool, facts: &HostFacts) {
+    apply_recorder(card, enabled, paused, facts);
+    card.capabilities.dvr_download = card.capabilities.dvr;
+}
+
+fn apply_recorder(card: &mut Card, enabled: bool, paused: bool, facts: &HostFacts) {
     if !enabled {
         card.capabilities.dvr = false;
         card.declined.insert("dvr".to_string(), DVR_OFF_REASON.to_string());
