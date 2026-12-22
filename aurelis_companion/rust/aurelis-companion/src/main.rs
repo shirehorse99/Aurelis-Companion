@@ -3,6 +3,7 @@ mod starter;
 mod guide_channels;
 mod ai_runner;
 mod ai_store;
+mod viewing;
 mod week_ahead;
 mod ai_failure;
 mod auth;
@@ -1207,6 +1208,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/ai/get", post(ai_store::get_route))
         .route("/v1/week-ahead/press", post(week_ahead::press))
         .route("/v1/ai/put", post(ai_store::put_route))
+        .route("/v1/viewing/report", post(viewing::report))
         .route(ai_models::PATH, get(ai_models::get_route).post(ai_models::post_route))
         .route("/v1/guide/register", post(guide_store::register_route))
         .route("/v1/guide/get", post(guide_store::get_route))

@@ -160,10 +160,13 @@ impl Config {
         let tuner_enabled = switch("AURELIS_TUNER", "tuner", true)?;
         let homeassistant_enabled = switch("AURELIS_HOMEASSISTANT", "homeassistant", true)?;
         let guides_enabled = switch("AURELIS_GUIDES", "guides", true)?;
-        let hass_url = env_str("HASS_URL").or_else(|| opt("hass_url").and_then(|v| v.as_str().map(String::from)))
+        // Home Assistant saves an unfilled option as "". Read as an address, it stood in the way of the
+        // Supervisor's own, and every status update failed.
+        let written = |k: &str| opt(k).and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+        let hass_url = env_str("HASS_URL").or_else(|| written("hass_url"))
             .or_else(|| if env_str("SUPERVISOR_TOKEN").is_some() { Some("http://supervisor/core/api".to_string()) } else { None });
         let hass_token = env_str("HASS_TOKEN").or_else(|| env_str("SUPERVISOR_TOKEN"))
-            .or_else(|| opt("hass_token").and_then(|v| v.as_str().map(String::from)));
+            .or_else(|| written("hass_token"));
         Ok(Config { data_dir, picture_dir, recording_dirs, recording_max_gb, port, disk_budget_mb, picture_store_enabled, ai_runner, betfair_relay, dvr_enabled, stream_relay, timeshift_enabled, timeshift_minutes, transcode_enabled, stage_enabled, tuner_enabled, homeassistant_enabled, guides_enabled, hass_url, hass_token })
     }
 }
@@ -183,6 +186,18 @@ mod tests {
         assert_eq!(c.port, 8765);
         assert!(!c.picture_store_enabled && c.picture_dir.is_none() && c.disk_budget_mb.is_none());
         assert!(c.dvr_enabled);
+    }
+
+    #[test]
+    fn a_blank_home_assistant_address_is_no_address() {
+        let blank = r#"{"hass_url": "", "hass_token": " "}"#;
+        let c = Config::from_sources(&env_of(&[("SUPERVISOR_TOKEN", "t")]), Some(blank)).unwrap();
+        assert_eq!(c.hass_url.as_deref(), Some("http://supervisor/core/api"));
+        assert_eq!(c.hass_token.as_deref(), Some("t"));
+        let c = Config::from_sources(&env_of(&[]), Some(blank)).unwrap();
+        assert!(c.hass_url.is_none() && c.hass_token.is_none());
+        let c = Config::from_sources(&env_of(&[]), Some(r#"{"hass_url": "http://ha:8123/api"}"#)).unwrap();
+        assert_eq!(c.hass_url.as_deref(), Some("http://ha:8123/api"));
     }
 
     #[test]

@@ -201,6 +201,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn viewing_is_shared_between_two_televisions() {
+        let r = rig();
+        let at = r.state.wall_ms() - 60_000;
+        let report = |tv: &str, title: &str| json!({"box": tv, "rows": [["p-one", title, "DRAMAS", null, 21, at, 3_600_000, at]]});
+        let (s, first) = r.authed("/v1/viewing/report", &report("tv-a", "Vera")).await;
+        assert_eq!((s, first["rows"].as_array().unwrap().len()), (StatusCode::OK, 0), "{first}");
+        let (_, second) = r.authed("/v1/viewing/report", &report("tv-b", "Silo")).await;
+        assert_eq!((second["rows"][0][1].as_str(), second["televisions"].as_i64()), (Some("Vera"), Some(2)), "{second}");
+        // Deleted on one television, a profile stays deleted when another still sends its rows.
+        let mut goodbye = report("tv-b", "Silo");
+        goodbye["forget"] = json!(["p-one"]);
+        assert_eq!(r.authed("/v1/viewing/report", &goodbye).await.1["televisions"], 0);
+        assert_eq!(r.authed("/v1/viewing/report", &report("tv-a", "Vera")).await.1["televisions"], 0);
+        let (s, v) = r.authed("/v1/viewing/report", &json!({"rows": []})).await;
+        assert!(s == StatusCode::BAD_REQUEST && v["reason"].as_str().unwrap().contains("box"), "{v}");
+    }
+
+    #[tokio::test]
     #[allow(non_snake_case)]
     async fn ai_get_returns_value_and_original_storedAtMs() {
         let r = rig();

@@ -2,6 +2,15 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.55 — 22 Dec 2026
+
+- What each person watches is now known on every television. Each one kept its own record, so somebody
+  who watches mostly in one room was a stranger in the others. The Companion keeps the last 90 days by
+  profile and gives each television what the others saw. It stays in your home, no AI is shown it,
+  deleting a profile takes its viewing out of every television, and unpairing empties it.
+- Fixed: with the Home Assistant address left blank in the options, the Companion used the blank instead
+  of finding Home Assistant itself, so what the televisions were playing never reached it.
+
 ## 0.2.54 — 22 Dec 2026
 
 - Fact checks no longer wait behind the writing. The Companion ran one AI job at a time, so a check that
