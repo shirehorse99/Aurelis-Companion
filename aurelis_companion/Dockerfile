@@ -1,6 +1,6 @@
 FROM rust:1.100-slim-bookworm AS build
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
-    CARGO_BUILD_JOBS=2
+    CARGO_BUILD_JOBS=4
 WORKDIR /src
 COPY rust/ ./rust/
 WORKDIR /src/rust

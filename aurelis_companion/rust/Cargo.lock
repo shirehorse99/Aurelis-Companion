@@ -120,7 +120,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "aurelis-companion"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "async-trait",
  "aurelis-heuristics",
@@ -129,17 +129,20 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "companion-protocol",
+ "fast_image_resize",
  "flate2",
  "futures-util",
  "governor",
  "hex",
  "hmac",
+ "image",
  "mdns-sd",
  "opentelemetry 0.29.1",
  "opentelemetry-otlp",
  "opentelemetry_sdk 0.29.0",
  "prometheus-client",
  "rand 0.8.8",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

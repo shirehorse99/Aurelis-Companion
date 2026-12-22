@@ -101,6 +101,8 @@ pub struct AppState {
     pub ha: Arc<crate::homeassistant::HaManager>,
     /// Channel lineup, custom overrides, and numbering manager.
     pub lineup: Arc<crate::lineup::LineupStore>,
+    /// The broadcasters' own pictures and Radio Times' choices, read once for the house.
+    pub broadcasters: crate::broadcasters::Desk,
     /// Circuit breaker registry for AI providers.
     pub circuit_breakers: Arc<CircuitBreakerRegistry>,
     /// Lineup editor websocket manager.
@@ -145,6 +147,8 @@ pub struct PageView {
     /// Household DVR recordings.
     pub dvr_recordings: Vec<crate::dvr::RecordingEntry>,
     pub dvr_places: Vec<crate::dvr::RecordingPlace>,
+    /// What has been read of broadcasters' schedules, and which sites are being left alone.
+    pub broadcasters: Vec<String>,
     /// Active live stream relays.
     pub active_relays: Vec<crate::stream_relay::RelaySummary>,
     pub notifications_enabled: bool,
@@ -190,6 +194,7 @@ impl AppState {
                 wall.clone(),
             ),
             lineup: Arc::new(crate::lineup::LineupStore::new(config.data_dir.clone(), wall.clone())),
+            broadcasters: crate::broadcasters::Desk::new(Default::default()),
             circuit_breakers: Arc::new(CircuitBreakerRegistry::new()),
             lineup_ws_manager: Arc::new(LineupWsManager::new()),
             keysafe: Arc::new(crate::keysafe::Keysafe::new(
@@ -227,6 +232,11 @@ impl AppState {
     }
 
     /// Wall time now, from the injected [`WallClock`].
+    #[cfg(test)]
+    pub fn set_wall(&mut self, wall: WallClock) {
+        self.wall = wall;
+    }
+
     pub fn wall_ms(&self) -> i64 {
         (self.wall)()
     }
@@ -327,6 +337,7 @@ impl AppState {
             guides: self.guides.parse_rows(&self.stores.guide),
             dvr_recordings: self.dvr.list(),
             dvr_places: self.dvr.places(),
+            broadcasters: self.broadcasters.summary(now_ms),
             active_relays: self.stream_relay.active_summaries(),
             notifications_enabled: self.ha.notifications_enabled(),
             suppress_cctv_duplicates: self.ha.suppress_cctv_duplicates(),
@@ -564,6 +575,7 @@ pub async fn unpair(state: &Arc<AppState>) -> Result<(), crate::auth::Refusal> {
         let result = s.auth.unpair().await;
         if result.is_ok() {
             s.stores.reset().await;
+            s.broadcasters.reset();
             s.bundle.reset().await;
             s.ai_jobs.reset();
             let _ = s.dvr.reset().await;

@@ -214,6 +214,8 @@ pub fn render(view: &PageView, operator: bool) -> String {
         ("aiStore", "AI answer store", c.capabilities.ai_store),
         ("guideStore", "Guide store", c.capabilities.guide_store),
         ("pictureStore", "Picture store", c.capabilities.picture_store),
+        ("pictureSizes", "Pictures made to size", c.capabilities.picture_sizes),
+        ("broadcasters", "Broadcasters' pictures", c.capabilities.broadcasters),
         ("aiRunner", "AI runner", c.capabilities.ai_runner),
         ("heavyPass", "Heavy passes", c.capabilities.heavy_pass),
         ("dvr", "Household DVR", c.capabilities.dvr),
@@ -233,6 +235,14 @@ pub fn render(view: &PageView, operator: bool) -> String {
     h.push_str(&row("Pictures", size_mb(c.disk.used_mb.picture)));
     h.push_str(&row("DVR", size_mb(c.disk.used_mb.dvr)));
     h.push_str("</table>");
+    let saved = crate::picture_store::saved_bytes().load(std::sync::atomic::Ordering::Relaxed);
+    h.push_str(&format!("<p>Pictures made to a card's size since the start are {} MB lighter than they came.</p>", saved / 1_000_000));
+
+    h.push_str("</section><section><h2>Broadcasters' pictures</h2><ul>");
+    for line in &view.broadcasters {
+        h.push_str(&format!("<li>{}</li>", escape(line)));
+    }
+    h.push_str("</ul>");
 
     // Where recordings are kept: the Companion's own folder, then each folder in recording_dirs.
     h.push_str("</section><section><h2>Recording storage</h2>");

@@ -6,8 +6,13 @@
 //! under `picture:<sha256(url)>` with its content type, and served from the store ever after.
 //! Only `image/*` replies up to 20 MB are kept. Logs name the host and 12 hex characters of the
 //! URL's hash, never the URL.
+//!
+//! A request that names the box the picture is drawn in (`width`, `height`, `fit`) gets a copy that size
+//! (`crate::picture_size`), made once and kept beside the original. Anything that cannot be made smaller
+//! goes out as it came, so a size never costs a television its picture.
 
 use crate::auth::Session;
+use crate::picture_size::{self, Want};
 use crate::guide_store::{check_fetchable, describe_err, fetch_allowed, one_line, picture_http_client, sealed_body, sha_hex, url_tag, UrlKind};
 use crate::state::{now_ms, AppState};
 use crate::store::{BlobStore, Meta};
@@ -32,14 +37,109 @@ pub const MAX_PICTURE_AGE_MS: i64 = 90 * 24 * 3600 * 1000;
 /// How often the held pictures are checked for age.
 pub const AGE_SWEEP_EVERY: Duration = Duration::from_secs(24 * 3600);
 const CONCURRENT_FETCHES: usize = 4;
+/// Shrinking is a tenth of a second's work and up to 200 MB each.
+const CONCURRENT_SHRINKS: usize = 4;
+/// Pictures known to be no better smaller, by their sized key; forgotten at a restart.
+const MAX_AS_THEY_ARE: usize = 20_000;
 
 fn gate() -> &'static tokio::sync::Semaphore {
     static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     GATE.get_or_init(|| tokio::sync::Semaphore::new(CONCURRENT_FETCHES))
 }
 
+fn shrinkers() -> &'static tokio::sync::Semaphore {
+    static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Semaphore::new(CONCURRENT_SHRINKS))
+}
+
+fn as_they_are() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static KNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    KNOWN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn picture_key(url: &str) -> String {
     format!("picture:{}", sha_hex(url))
+}
+
+pub fn sized_key(url: &str, want: Want) -> String {
+    format!("{}:{}", picture_key(url), want.tag())
+}
+
+/// Makes the copy of `url` for `want` out of the held original, and says which key to serve.
+async fn sized(store: &BlobStore, url: &str, want: Want) -> String {
+    let (original, key) = (picture_key(url), sized_key(url, want));
+    if as_they_are().contains(&key) {
+        return original;
+    }
+    let Some((meta, mut file)) = store.get(&original).await else { return original };
+    let mut bytes = Vec::new();
+    if let Err(e) = tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes).await {
+        eprintln!("picture store: {}: not shrunk, the held copy could not be read: {e}", url_tag(url));
+        return original;
+    }
+    let Ok(_permit) = shrinkers().acquire().await else { return original };
+    let before = bytes.len();
+    let made = match tokio::task::spawn_blocking(move || picture_size::fit(&bytes, want)).await {
+        Ok(made) => made,
+        Err(e) => Err(format!("the work stopped: {e}")),
+    };
+    match made {
+        Ok(Some((small, kind))) => {
+            // As old as its original, so both reach the age limit together.
+            let kept = Meta { stored_at_ms: meta.stored_at_ms, content_type: Some(kind.to_string()), ..Meta::default() };
+            match store.put_bytes(&key, &small, kept).await {
+                Ok(()) => {
+                    saved_bytes().fetch_add((before - small.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+                    return key;
+                }
+                Err(r) if r.reason.starts_with("stored, but") => return key,
+                Err(r) => eprintln!("picture store: {}: the smaller copy was not kept: {}", url_tag(url), r.reason),
+            }
+            return original;
+        }
+        Ok(None) => {}
+        Err(why) => eprintln!("picture store: {}: sent as it came, {why}", url_tag(url)),
+    }
+    let mut known = as_they_are();
+    if known.len() >= MAX_AS_THEY_ARE {
+        known.clear();
+    }
+    known.insert(key);
+    original
+}
+
+/// Bytes the smaller copies made since the start are lighter than their originals.
+pub fn saved_bytes() -> &'static std::sync::atomic::AtomicU64 {
+    static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &SAVED
+}
+
+/// Whether nothing is left to do for `url` at `want`'s size.
+pub fn ready(store: &BlobStore, url: &str, want: Option<Want>) -> bool {
+    let Some(want) = want else { return store.meta(&picture_key(url)).is_some() };
+    let key = sized_key(url, want);
+    store.meta(&key).is_some() || (as_they_are().contains(&key) && store.meta(&picture_key(url)).is_some())
+}
+
+/// Has the picture here, at `want`'s size if it names one. Gives the key to serve, or why there is none.
+pub async fn hold(state: &Arc<AppState>, store: &BlobStore, url: &str, want: Option<Want>) -> Result<String, String> {
+    let key = picture_key(url);
+    let old = |k: &str| store.meta(k).is_some_and(|m| now_ms().saturating_sub(m.stored_at_ms) > MAX_PICTURE_AGE_MS);
+    if old(&key) || want.is_some_and(|w| old(&sized_key(url, w))) {
+        // Past the age limit: never served; fetched again below.
+        store.expire_older_than(now_ms() - MAX_PICTURE_AGE_MS).await;
+    }
+    if let Some(ready) = want.map(|w| sized_key(url, w)).filter(|k| store.meta(k).is_some()) {
+        return Ok(ready);
+    }
+    if store.meta(&key).is_none() {
+        fetch_through(state, store, url, &key).await?;
+    }
+    match want {
+        // A paused or busy Companion hands over what it has and takes on no more work.
+        Some(want) if fetch_allowed(state, |c| c.picture_store, "pictureStore").is_ok() => Ok(sized(store, url, want).await),
+        _ => Ok(key),
+    }
 }
 
 /// Fails the read once more than `limit` bytes have passed, so the store aborts and says why.
@@ -117,6 +217,10 @@ pub async fn get_route(State(state): State<Arc<AppState>>, Extension(session): E
     let bad = |m: &str| refuse(&session, StatusCode::BAD_REQUEST, m);
     let Ok(v) = serde_json::from_slice::<Value>(&body) else { return bad("request body is not JSON") };
     let Some(url) = v.get("url").and_then(Value::as_str) else { return bad("'url' must be text") };
+    let want = match Want::of(&v) {
+        Ok(w) => w,
+        Err(why) => return bad(&why),
+    };
 
     let card = state.card();
     let store = match state.stores.picture.as_ref().filter(|_| card.capabilities.picture_store) {
@@ -135,17 +239,30 @@ pub async fn get_route(State(state): State<Arc<AppState>>, Extension(session): E
         }
         Err(_) => return bad("'url' must be an http or https address"),
     }
-    let key = picture_key(url);
-    if store.meta(&key).is_some_and(|m| now_ms().saturating_sub(m.stored_at_ms) > MAX_PICTURE_AGE_MS) {
-        // Past the age limit: never served; fetched again below.
-        store.expire_older_than(now_ms() - MAX_PICTURE_AGE_MS).await;
+    if let Some(want) = want {
+        state.broadcasters.asked_size(want);
     }
-    if store.meta(&key).is_none() {
-        if let Err(why) = fetch_through(&state, store, url, &key).await {
+    // The work carries on when the television has stopped waiting (it gives a picture under two seconds,
+    // and says how long in `waitMs`), so the copy is here for the next to ask.
+    let (s, u) = (state.clone(), url.to_string());
+    let work = tokio::spawn(async move {
+        let store = s.stores.picture.as_ref().ok_or("the picture store is not available")?;
+        hold(&s, store, &u, want).await
+    });
+    let patience = v.get("waitMs").and_then(Value::as_u64).map_or(PICTURE_TIMEOUT * 2, Duration::from_millis);
+    let held = match tokio::time::timeout(patience, work).await {
+        Ok(done) => done.unwrap_or_else(|e| Err(format!("the picture's work stopped: {e}"))),
+        // Held whole and still being shrunk: the whole one now is better than none.
+        Err(_) if store.meta(&picture_key(url)).is_some() => Ok(picture_key(url)),
+        Err(_) => return refuse(&session, StatusCode::GATEWAY_TIMEOUT, "the picture is still being fetched, and will be here for the next to ask"),
+    };
+    let key = match held {
+        Ok(key) => key,
+        Err(why) => {
             eprintln!("picture store: {}: {why}", url_tag(url));
             return refuse(&session, StatusCode::BAD_GATEWAY, &why);
         }
-    }
+    };
     match store.get(&key).await {
         Some((meta, file)) => {
             let mut res = Response::new(sealed_body(file, &session.secret));
@@ -182,6 +299,94 @@ mod tests {
         assert_eq!(origin.picture_hits.load(Ordering::SeqCst), 1, "the second ask is served from the store");
         let meta = r.state.stores.picture.as_ref().unwrap().meta(&picture_key(&url)).unwrap();
         assert_eq!(meta.content_type.as_deref(), Some("image/png"));
+    }
+
+    /// A photograph of 1280 by 720, as a site would send it.
+    fn photograph() -> Vec<u8> {
+        let img = image::RgbImage::from_fn(1280, 720, |x, y| image::Rgb([(x / 5) as u8, (y / 3) as u8, ((x * y) >> 11) as u8]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95).encode_image(&img).unwrap();
+        out.into_inner()
+    }
+
+    async fn gallery() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (h, photo) = (hits.clone(), photograph());
+        let app = axum::Router::new().route("/photo.jpg", axum::routing::get(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+            let photo = photo.clone();
+            async move { ([(header::CONTENT_TYPE, "image/jpeg")], photo) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (base, hits)
+    }
+
+    #[tokio::test]
+    async fn a_card_is_sent_a_copy_its_own_size_and_the_picture_is_fetched_once() {
+        let (base, hits) = gallery().await;
+        let r = on();
+        let url = format!("{base}/photo.jpg");
+        let size = |b: &[u8]| image::load_from_memory(b).map(|i| (i.width(), i.height())).unwrap();
+        let mut weights = Vec::new();
+        for (ask, expected) in [
+            (json!({"url": url, "width": 320, "height": 180, "fit": "cover"}), (320, 180)),
+            (json!({"url": url, "width": 320, "height": 180, "fit": "cover"}), (320, 180)),
+            (json!({"url": url, "width": 640, "height": 360, "fit": "cover"}), (640, 360)),
+            (json!({"url": url}), (1280, 720)),
+        ] {
+            let (s, headers, body) = r.authed_raw("/v1/picture/get", &ask).await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+            let bytes = open_stream(&body);
+            assert_eq!(size(&bytes), expected, "{ask}");
+            weights.push(bytes.len());
+        }
+        assert!(weights[0] < weights[2] && weights[2] < weights[3], "{weights:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "one fetch, however many sizes");
+    }
+
+    #[tokio::test]
+    async fn a_television_that_will_not_wait_is_told_so_and_the_picture_is_there_next_time() {
+        let photo = photograph();
+        let app = axum::Router::new().route("/slow.jpg", axum::routing::get(move || {
+            let photo = photo.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                ([(header::CONTENT_TYPE, "image/jpeg")], photo)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow.jpg", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let r = on();
+        let ask = json!({"url": url, "width": 320, "height": 180, "fit": "cover", "waitMs": 100});
+        let (s, v) = r.authed("/v1/picture/get", &ask).await;
+        assert_eq!(s, StatusCode::GATEWAY_TIMEOUT, "{v}");
+        assert!(v["reason"].as_str().unwrap().contains("still being fetched"), "{v}");
+        let want = Want { width: 320, height: 180, cover: true };
+        for _ in 0..100 {
+            if r.state.stores.picture.as_ref().unwrap().meta(&sized_key(&url, want)).is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (s, _, body) = r.authed_raw("/v1/picture/get", &ask).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(image::load_from_memory(&open_stream(&body)).unwrap().width(), 320);
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_cannot_be_shrunk_goes_out_as_it_came_and_a_nonsense_size_is_refused() {
+        let (base, _) = origin().await;
+        let r = on();
+        let url = format!("{base}/pic.png");
+        for _ in 0..2 {
+            let (s, _, body) = r.authed_raw("/v1/picture/get", &json!({"url": url, "width": 320, "height": 180, "fit": "cover"})).await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(open_stream(&body), vec![0x89u8, b'P', b'N', b'G', 1, 2, 3], "not a real picture, and still not a missing one");
+        }
+        let (s, v) = r.authed("/v1/picture/get", &json!({"url": url, "width": 0, "height": 180})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     }
 
     #[tokio::test]

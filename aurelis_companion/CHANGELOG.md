@@ -2,6 +2,19 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.56 — 22 Dec 2026
+
+- Pictures are made to the size of the card before they are sent. A television used to be handed the whole
+  photograph and shrink it itself. Four are made at once.
+- TNT Sports', Premier Sports' and Sky Sports' own pages are read here, once for the house, instead of by
+  each television. Radio Times is read as well, which gives BBC, ITV and most other channels a picture of
+  the very programme, and says which programmes it recommends tonight.
+- The evening's pictures are fetched ahead of time, for the channels your televisions show.
+- A picture that was slow to arrive was thrown away when the television stopped waiting for it, so it was
+  fetched from the start every time. It is now kept for whoever asks next.
+- A site that refuses is left alone for hours, and this page says which and why. The televisions still draw
+  the cards themselves.
+
 ## 0.2.55 — 22 Dec 2026
 
 - What each person watches is now known on every television. Each one kept its own record, so somebody

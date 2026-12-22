@@ -133,6 +133,12 @@ pub fn assess(facts: &HostFacts, history: &LoadHistory, paused: bool, pictures: 
     } else {
         true
     };
+    if let Some(why) = declined.get("pictureStore").cloned() {
+        declined.insert("pictureSizes".to_string(), why);
+    }
+    if !stores {
+        declined.insert("broadcasters".to_string(), "this machine is below the Companion's minimum".to_string());
+    }
     declined.insert("aiRunner".to_string(), "stage 2".to_string());
     let heavy_pass = if !stores {
         declined.insert("heavyPass".to_string(), "this machine is below the Companion's minimum".to_string());
@@ -150,7 +156,7 @@ pub fn assess(facts: &HostFacts, history: &LoadHistory, paused: bool, pictures: 
     Assessment {
         state: if busy_reason.is_some() { "busy" } else { "available" }.to_string(),
         busy_reason,
-        capabilities: Capabilities { ai_store: stores, guide_store, picture_store, ai_runner: false, heavy_pass, dvr: false, stream_relay: true, timeshift: true, transcode: true, stage: false, tuner: true, homeassistant: true, notifications: true, lineup: true },
+        capabilities: Capabilities { ai_store: stores, guide_store, picture_store, ai_runner: false, heavy_pass, dvr: false, stream_relay: true, timeshift: true, transcode: true, stage: false, tuner: true, homeassistant: true, notifications: true, lineup: true, picture_sizes: picture_store, broadcasters: stores },
         declined,
     }
 }
@@ -450,6 +456,7 @@ mod tests {
         let a = assess(&good(), &LoadHistory::default(), false, &off(), true);
         assert!(!a.capabilities.picture_store);
         assert_eq!(a.declined["pictureStore"], "switched off in the Companion's options (pictures)");
+        assert_eq!(a.declined["pictureSizes"], a.declined["pictureStore"]);
         assert!(assess(&good(), &LoadHistory::default(), false, &on(), true).capabilities.picture_store);
     }
 

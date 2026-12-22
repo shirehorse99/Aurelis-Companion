@@ -8,6 +8,8 @@ mod week_ahead;
 mod ai_failure;
 mod auth;
 mod betfair_relay;
+mod broadcaster_pages;
+mod broadcasters;
 mod bundle_store;
 mod circuit_breaker;
 mod config;
@@ -23,6 +25,7 @@ mod ai_models;
 mod mdns;
 mod metrics;
 mod pairing_routes;
+mod picture_size;
 mod picture_store;
 mod rate_limit;
 mod sources_ui;
@@ -1213,6 +1216,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/guide/register", post(guide_store::register_route))
         .route("/v1/guide/get", post(guide_store::get_route))
         .route("/v1/picture/get", post(picture_store::get_route))
+        .route("/v1/broadcasters", post(broadcasters::route))
         .route(ai_jobs::PATH, post(ai_jobs::submit_route))
         .route("/v1/ai/jobs/:id", get(ai_jobs::get_route).delete(ai_jobs::delete_route))
         .route(bundle_store::PATH, put(bundle_store::put_route).get(bundle_store::get_route))
@@ -1536,6 +1540,8 @@ async fn main() {
     // Once: clear a stale "parsing" and parse what is held but unparsed, out of date or missing its file.
     tokio::spawn(guide_store::startup_sweep(state.clone()));
     tokio::spawn(monitor_devices(state.clone()));
+    // Reads nothing until a television asks for it, and stops when they stop asking.
+    tokio::spawn(broadcasters::run(state.clone()));
     let ha_sync = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
