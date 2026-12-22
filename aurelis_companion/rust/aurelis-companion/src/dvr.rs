@@ -1276,7 +1276,8 @@ impl DvrStore {
                 let old_bytes = entry.bytes_written;
                 entry.status = status;
                 entry.bytes_written = bytes;
-                entry.actual_end_ms = Some((self.wall)());
+                // One cut off by a restart may be closed long after its programme ended.
+                entry.actual_end_ms = Some((self.wall)().min(entry.scheduled_end_ms));
                 if let Some(err) = error {
                     entry.failure_reason = Some(err);
                 }
@@ -1436,6 +1437,24 @@ impl DvrStore {
     /// The folder a recording's file is in now.
     pub fn place_dir(&self, id: &str) -> PathBuf {
         self.file_path(id).parent().map(Path::to_path_buf).unwrap_or_else(|| self.files_dir.clone())
+    }
+
+    /// What is on disk of a recording, in the order it was recorded: its own file, then the pieces
+    /// it went on in when a place ran short.
+    fn pieces_on_disk(&self, id: &str) -> Vec<PathBuf> {
+        let first = self.file_path(id);
+        let prefix = format!("{id}.part");
+        let mut parts: Vec<(u32, PathBuf)> = std::iter::once(&self.files_dir)
+            .chain(self.places.iter())
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flat_map(|files| files.flatten().map(|f| f.path()))
+            .filter_map(|path| {
+                let n = path.file_name()?.to_str()?.strip_prefix(&prefix)?.strip_suffix(".ts")?.parse().ok()?;
+                Some((n, path))
+            })
+            .collect();
+        parts.sort();
+        std::iter::once(first).filter(|p| p.exists()).chain(parts.into_iter().map(|(_, p)| p)).collect()
     }
 
     /// After a recording was joined into `dir`: record that its file now lives there.
@@ -1672,12 +1691,17 @@ impl DvrStore {
 pub async fn run_dvr_scheduler(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(15));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut picked_up = false;
 
     loop {
         interval.tick().await;
 
         if state.is_paused() {
             continue;
+        }
+
+        if !std::mem::replace(&mut picked_up, true) {
+            pick_up_cut_off(&state);
         }
 
         let now = state.wall_ms();
@@ -1719,11 +1743,34 @@ pub async fn run_dvr_scheduler(state: Arc<AppState>) {
                     let s = state.clone();
                     let e = entry.clone();
                     tokio::spawn(async move {
-                        capture_stream(s, e).await;
+                        capture_stream(s, e, None).await;
                     });
                 }
             }
         }
+    }
+}
+
+/// A recording this Companion was making when it stopped.
+struct CutOff {
+    /// What it had written, in order.
+    pieces: Vec<PathBuf>,
+    /// When it last wrote.
+    at_ms: i64,
+}
+
+/// Carries on with every recording a restart cut off, or closes it when its programme is over.
+///
+/// Called once, before anything is captured, so whatever still says it is recording is not. Until
+/// 0.2.57 nothing did this: an update at 21:47 on 22 Dec 2026 ended a recording that ran until
+/// later, and it said "Recording" from then on.
+fn pick_up_cut_off(state: &Arc<AppState>) {
+    for entry in state.dvr.list().into_iter().filter(|e| e.status == RecordingStatus::Recording) {
+        let pieces = state.dvr.pieces_on_disk(&entry.id);
+        let wrote = pieces.last().and_then(|p| std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+        let at_ms = wrote.map(|d| d.as_millis() as i64).or(entry.actual_start_ms).unwrap_or(entry.scheduled_start_ms).min(state.wall_ms());
+        eprintln!("dvr {}: cut off by a restart {} s ago; picking it up", entry.id, (state.wall_ms() - at_ms) / 1000);
+        tokio::spawn(capture_stream(state.clone(), entry, Some(CutOff { pieces, at_ms })));
     }
 }
 
@@ -1749,19 +1796,25 @@ const CAPTURE_GAP_PARTIAL_MS: i64 = 60_000;
 /// A live stream never ends, so the client has no total timeout: the old 15-second total
 /// timeout cut every recording 15 s in (25 Nov 2026: two Channel 4 recordings, 7 MB each, both
 /// "Partial: stream disconnected"). Instead a silent stream counts as dropped, and a drop is
-/// reconnected and appended to the same file until the end, as an MPEG-TS stream allows.
-async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry) {
+/// reconnected and appended to the same file until the end, as an MPEG-TS stream allows. One that
+/// was `cut` off by a restart is a drop like any other.
+async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option<CutOff>) {
     state.dvr.update_status(&entry.id, RecordingStatus::Recording, None, None);
 
     let file_path = state.dvr.file_path(&entry.id);
     // Where the capture is writing now, and the earlier pieces when it has had to move on.
-    let mut place_dir = state.dvr.place_dir(&entry.id);
-    let mut current_path = file_path.clone();
-    let mut pieces: Vec<PathBuf> = Vec::new();
-    let file = match tokio::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&file_path).await {
+    let resuming = cut.is_some();
+    let (mut pieces, cut_at) = cut.map(|c| (c.pieces, Some(c.at_ms))).unwrap_or_default();
+    let already: u64 = pieces.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let mut current_path = pieces.pop().unwrap_or(file_path);
+    let mut place_dir = current_path.parent().map(Path::to_path_buf).unwrap_or_else(|| state.dvr.place_dir(&entry.id));
+    let opened = tokio::fs::OpenOptions::new().create(true).write(true).append(resuming).truncate(!resuming).open(&current_path).await;
+    let file = match opened {
         Ok(f) => f,
         Err(e) => {
-            state.dvr.finish_recording(&entry.id, RecordingStatus::Failed, 0, Some(format!("failed to open file: {e}")));
+            // What an earlier run recorded is still there, whatever became of this one.
+            let status = if already > 0 { RecordingStatus::Partial } else { RecordingStatus::Failed };
+            state.dvr.finish_recording(&entry.id, status, already, Some(format!("failed to open file: {e}")));
             return;
         }
     };
@@ -1773,19 +1826,20 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry) {
     {
         Ok(c) => c,
         Err(e) => {
-            state.dvr.finish_recording(&entry.id, RecordingStatus::Failed, 0, Some(format!("HTTP client error: {e}")));
+            let status = if already > 0 { RecordingStatus::Partial } else { RecordingStatus::Failed };
+            state.dvr.finish_recording(&entry.id, status, already, Some(format!("HTTP client error: {e}")));
             return;
         }
     };
 
     let mut writer = tokio::io::BufWriter::new(file);
-    let mut written = 0u64;
+    let mut written = already;
     let mut last_progress = tokio::time::Instant::now();
     let mut fatal: Option<String> = None;
-    let mut drops = 0u32;
+    let mut drops = u32::from(resuming);
     let mut gap_ms = 0i64;
-    let mut last_error: Option<String> = None;
-    let mut dropped_at: Option<i64> = None;
+    let mut last_error = resuming.then(|| "the Companion restarted while recording".to_string());
+    let mut dropped_at = cut_at;
 
     'connect: loop {
         if state.wall_ms() >= entry.scheduled_end_ms {
@@ -2671,6 +2725,86 @@ mod tests {
     }
 
     /// The 25 Nov 2026 failure: a live stream was cut 15 s in by a total request timeout.
+    /// A recording marked as under way in a store nobody is writing to: what a restart leaves.
+    async fn cut_off_recording(end_in_ms: i64) -> (TestDir, Arc<AppState>, RecordingEntry) {
+        use crate::state::{test_config, test_state};
+        let app = axum::Router::new().route("/live.ts", axum::routing::get(|| async {
+            axum::body::Body::from_stream(futures_util::stream::unfold(0u32, |i| async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"new")), i + 1))
+            }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = temp_dir();
+        let mut config = test_config();
+        config.data_dir = dir.0.clone();
+        let state = Arc::new(test_state(config));
+        let now = state.wall_ms();
+        let mut request = later_request("Midsomer Murders");
+        (request.start_ms, request.end_ms) = (now, now + 60_000);
+        (request.padding_before_ms, request.padding_after_ms) = (0, 0);
+        request.stream_url = format!("http://{addr}/live.ts");
+        let entry = state.dvr.schedule(request, 100_000).unwrap();
+        state.dvr.update_status(&entry.id, RecordingStatus::Recording, None, None);
+        if let Some(e) = state.dvr.lock().get_mut(&entry.id) {
+            e.scheduled_start_ms = now - 3_600_000;
+            e.scheduled_end_ms = now + end_in_ms;
+        }
+        std::fs::write(state.dvr.file_path(&entry.id), b"before").unwrap();
+        let entry = state.dvr.get(&entry.id).unwrap();
+        (dir, state, entry)
+    }
+
+    async fn closed(state: &Arc<AppState>, id: &str) -> RecordingEntry {
+        for _ in 0..100 {
+            let e = state.dvr.get(id).unwrap();
+            if e.status != RecordingStatus::Recording { return e; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("still recording");
+    }
+
+    #[tokio::test]
+    async fn a_recording_a_restart_cut_off_carries_on_in_the_same_file() {
+        let (_dir, state, entry) = cut_off_recording(1_000).await;
+        pick_up_cut_off(&state);
+        let done = closed(&state, &entry.id).await;
+        let held = std::fs::read(state.dvr.file_path(&entry.id)).unwrap();
+        assert!(held.starts_with(b"beforenew") && held.len() as u64 == done.bytes_written, "{} bytes, said {}", held.len(), done.bytes_written);
+        assert_eq!(done.status, RecordingStatus::Finished, "{:?}", done.failure_reason);
+        assert!(done.failure_reason.as_deref().is_some_and(|r| r.contains("the Companion restarted while recording")), "{:?}", done.failure_reason);
+    }
+
+    #[tokio::test]
+    async fn a_recording_whose_programme_ended_while_the_companion_was_away_is_closed_as_partial() {
+        let (_dir, state, entry) = cut_off_recording(-60_000).await;
+        // It last wrote five minutes before the end.
+        let last = std::time::SystemTime::now() - Duration::from_secs(360);
+        std::fs::File::options().write(true).open(state.dvr.file_path(&entry.id)).unwrap().set_modified(last).unwrap();
+        pick_up_cut_off(&state);
+        let done = closed(&state, &entry.id).await;
+        assert_eq!(done.status, RecordingStatus::Partial);
+        assert_eq!(done.bytes_written, 6, "what it had is kept");
+        assert_eq!(done.actual_end_ms, Some(entry.scheduled_end_ms), "not the hour it was tidied up");
+        let why = done.failure_reason.unwrap();
+        assert!(why.starts_with("1 stream drop, 30") || why.starts_with("1 stream drop, 29"), "{why}");
+    }
+
+    #[test]
+    fn pieces_are_found_in_the_order_they_were_recorded() {
+        let (dir, more) = (temp_dir(), temp_dir());
+        let store = DvrStore::open_with_places(&dir.0, vec![more.0.clone()], None, Arc::new(|| 0));
+        for (folder, name) in [(&more.0, "x.part2.ts"), (&store.files_dir, "x.part10.ts"), (&store.files_dir, "x.ts"), (&more.0, "x.part1.ts"), (&more.0, "y.part1.ts")] {
+            std::fs::write(folder.join(name), b"1").unwrap();
+        }
+        let names: Vec<String> = store.pieces_on_disk("x").iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["x.ts", "x.part1.ts", "x.part2.ts", "x.part10.ts"]);
+        assert!(store.pieces_on_disk("z").is_empty());
+    }
+
     /// Streams for 18 s, drops once, then streams again; run with `--ignored` (it takes ~24 s).
     #[tokio::test]
     #[ignore]
@@ -2713,7 +2847,7 @@ mod tests {
             padding_before_ms: 0,
             padding_after_ms: 0,
         }, 100_000).unwrap();
-        capture_stream(state.clone(), entry.clone()).await;
+        capture_stream(state.clone(), entry.clone(), None).await;
         let done = state.dvr.get(&entry.id).unwrap();
         assert_eq!(done.status, RecordingStatus::Finished, "{:?}", done.failure_reason);
         assert!(served.load(Ordering::SeqCst) >= 2, "never reconnected");

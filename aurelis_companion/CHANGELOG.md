@@ -2,6 +2,15 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.57 — 22 Dec 2026
+
+- A recording that is under way when the Companion restarts, for an update or a power cut, now carries on
+  afterwards in the same file. Before this it stopped there, and said "Recording" from then on. If the
+  programme has ended by the time the Companion is back, the recording is kept and marked Partial, with
+  how much is missing.
+- TNT Sports' website turns the Companion away, so its pictures are not read here after all. The
+  "Broadcasters' pictures" section of this page says so.
+
 ## 0.2.56 — 22 Dec 2026
 
 - Pictures are made to the size of the card before they are sent. A television used to be handed the whole
