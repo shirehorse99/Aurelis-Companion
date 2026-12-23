@@ -2,6 +2,30 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.62 — 23 Dec 2026
+
+- **Every channel has a list to choose its TV guide from**, on the Channels page and in the Spreadsheet view. Type
+  part of a name to search every listing your guides hold; each one shows what is on now, so you can check it before
+  you choose. It takes the place of the small box you had to type a guide's code into.
+- **What you change on the Channels pages reaches the televisions straight away**, instead of at their next guide
+  update. Televisions need the app of 23 December 2026 or later for this and for the guide list.
+- **Adverts are taken out of downloaded programmes**, along with what came before the programme and after it. The
+  Overview says what was done with each: how many breaks went, how much came off either end and how long it runs now,
+  or why it was left as it came. Nothing is cut that is not certain, so a sponsor's clip or a trailer may stay. The
+  picture and sound are not touched. Downloads you already have are done too, once each, when nobody is watching them.
+- **The televisions' own recordings are on the Overview, and can be deleted from there.** Under Recordings you
+  now see what each television has recorded, on its own drives and on your network folder. One on a network
+  folder is shown once, however many televisions list it.
+- Delete asks you first. The television that keeps the recording then deletes it, at its next check-in: within a
+  minute or so while it is switched on, or when it is next on. Until then the row says "Being deleted" and has a
+  Don't delete button. If the television could not do it, the row says why.
+- The Companion does not open the drives or the network folder itself, and is never given the folder's login.
+  The televisions need the app of 23 December 2026 or later.
+- The Companion no longer asks TNT Sports for its schedule. TNT's website refuses it, and the televisions read
+  that one page themselves. It has gone from the list under Pictures.
+- **DAZN and HBO Max are read for their match pictures**, once for the house, when a television has a match to show.
+  Both are on the list under Pictures.
+
 ## 0.2.61 — 23 Dec 2026
 
 - **The Companion's pages are laid out afresh.** The first one is now the Overview: whether it is working and

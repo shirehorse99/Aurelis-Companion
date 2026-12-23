@@ -292,7 +292,7 @@ async fn a_recording_that_is_due_comes_first() {
     house.state.dvr.schedule(ScheduleRequest {
         channel_id: "bbc2".into(), channel_name: "BBC Two".into(), title: "Uncanny".into(), description: None,
         stream_url: format!("{}/live.ts", p.host), start_ms: now + 60_000, end_ms: now + 3_600_000, device_name: "tv".into(),
-        epg_programme_id: None, padding_before_ms: 0, padding_after_ms: 0,
+        epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, padding_before_ms: 0, padding_after_ms: 0,
     }, 100_000).unwrap();
     let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
     step(&house.state).await;
@@ -403,4 +403,90 @@ fn it_reads_what_a_television_sends() {
     assert_eq!((req.channel_id.as_str(), req.end_ms, req.device_name.as_str(), req.description), ("itv1", 2, "Living Room", None));
     assert_eq!(req.sources[0].urls.len(), 2);
     assert_eq!(req.sources[0].headers["User-Agent"], "x");
+}
+
+/// Nine and a half minutes with a break in them, as a provider sends a ten-minute programme.
+fn with_adverts() -> Vec<u8> {
+    crate::adverts::tests::made(570.0, &crate::adverts::tests::JOINS)
+}
+
+#[tokio::test]
+async fn a_download_is_finished_only_once_its_adverts_are_out() {
+    let (house, sent) = (house(), with_adverts());
+    let p = provider(sent.clone(), Manner::Well).await;
+    let id = house.ask(vec![source("a", &p, 1)]).unwrap().id;
+    step(&house.state).await;
+    let e = house.now(&id);
+    let done = e.download.clone().unwrap();
+    let adverts = done.adverts.unwrap();
+    assert_eq!((e.status, done.note, adverts.why.clone(), adverts.breaks), (RecordingStatus::Finished, None, None, 1));
+    assert!((adverts.removed_ms - 90_000).abs() < 1000 && (adverts.length_ms - 480_000).abs() < 1000, "{adverts:?}");
+    let kept = house.file(&id);
+    assert_eq!(e.bytes_written, kept.len() as u64);
+    assert!(kept.len() < sent.len() * 9 / 10);
+    assert!(!house.state.dvr.file_path(&id).with_extension(crate::dvr::CUT).exists());
+}
+
+#[tokio::test]
+async fn one_that_finished_before_is_seen_to_when_nobody_has_it_open() {
+    let (house, sent) = (house(), with_adverts());
+    let p = provider(sent.clone(), Manner::Well).await;
+    let id = house.ask(vec![source("a", &p, 1)]).unwrap().id;
+    step(&house.state).await;
+    let as_it_was = || {
+        std::fs::write(house.state.dvr.file_path(&id), &sent).unwrap();
+        house.state.dvr.note_download(&id, |d| d.adverts = None);
+    };
+    as_it_was();
+    assert!(!step(&house.state).await);
+    tidy_one(&house.state).await;
+    assert_eq!(house.now(&id).download.unwrap().adverts.unwrap().breaks, 1);
+    assert!(house.file(&id).len() < sent.len());
+
+    // Looked at once, it is not looked at again.
+    let (size, before) = (house.file(&id).len(), house.now(&id));
+    tidy_one(&house.state).await;
+    assert_eq!((house.file(&id).len(), house.now(&id)), (size, before));
+
+    as_it_was();
+    let held = house.state.dvr.reading(&id);
+    tidy_one(&house.state).await;
+    drop(held);
+    // A player that has just let go may only be paused.
+    tidy_one(&house.state).await;
+    assert_eq!(house.file(&id), sent);
+    assert_eq!(house.now(&id).download.unwrap().adverts, None);
+}
+
+#[tokio::test]
+async fn one_whose_adverts_cannot_be_found_is_whole_all_the_same_and_says_why() {
+    let house = house();
+    let sent = crate::adverts::tests::made(570.0, &[]);
+    let p = provider(sent.clone(), Manner::Well).await;
+    let id = house.ask(vec![source("a", &p, 1)]).unwrap().id;
+    step(&house.state).await;
+    let e = house.now(&id);
+    assert_eq!((e.status, e.failure_reason), (RecordingStatus::Finished, None));
+    let adverts = e.download.unwrap().adverts.unwrap();
+    assert_eq!((adverts.why.as_deref(), adverts.again_at_ms), (Some("no advert breaks were found"), 0));
+    assert_eq!(house.file(&id), sent);
+}
+
+#[tokio::test]
+async fn a_restart_while_the_adverts_were_coming_out_loses_nothing() {
+    let (house, sent) = (house(), with_adverts());
+    let p = provider(sent.clone(), Manner::Well).await;
+    let id = house.ask(vec![source("a", &p, 1)]).unwrap().id;
+    step(&house.state).await;
+    let half = house.state.dvr.file_path(&id).with_extension(crate::dvr::CUT);
+    std::fs::write(house.state.dvr.file_path(&id), &sent).unwrap();
+    std::fs::write(&half, b"half").unwrap();
+    house.state.dvr.note_download(&id, |d| (d.adverts, d.note) = (None, Some(TAKING_OUT.into())));
+    house.state.dvr.update_status(&id, RecordingStatus::Recording, None, None);
+    pick_up(&house.state);
+    assert_eq!(house.now(&id).status, RecordingStatus::Finished);
+    assert!(!half.exists());
+    assert_eq!(p.asked.load(Ordering::SeqCst), 1, "it was not fetched again");
+    tidy_one(&house.state).await;
+    assert_eq!(house.now(&id).download.unwrap().adverts.unwrap().breaks, 1);
 }

@@ -570,12 +570,13 @@
       el("label", {}, "Country ", countryIn),
       el("label", {}, "Group ", groupSel),
       el("label", { class: "wide" }, "Logo ", logoIn),
+      el("div", { class: "field wide" }, "TV guide ", GuidePick.button({ name: c.name, current: c.guide, automatic: c.ownGuide, save: (guide) => send({ guide }) })),
       el("div", { class: "edit-actions" },
         el("button", { type: "button", onclick: () => send({ hidden: !c.hidden }) }, c.hidden ? "Show on televisions" : "Hide from televisions"),
-        c.edited ? el("button", { type: "button", class: "quiet", onclick: () => { if (confirm("Undo the name, group, country, logo and hiding changes to " + c.name + "? Its place in the order stays.")) send({ reset: true }); } }, "Undo changes") : null,
+        c.edited ? el("button", { type: "button", class: "quiet", onclick: () => { if (confirm("Undo the name, group, country, logo, TV guide and hiding changes to " + c.name + "? Its place in the order stays.")) send({ reset: true }); } }, "Undo changes") : null,
         el("button", { type: "button", class: "quiet", onclick: () => toggleEdit(c.id) }, "Close"),
       ),
-      el("p", { class: "job-meta", text: "Each box saves when you press Enter or leave it. Provider category: " + (c.provider || "none")
+      el("p", { class: "job-meta", text: "Each box saves when you press Enter or leave it; the TV guide saves as you choose it. Provider category: " + (c.provider || "none")
         + (c.twins && c.twins.length ? ". Applies to all " + (c.twins.length + 1) + " ids of this channel." : "") }),
     );
   }

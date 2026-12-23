@@ -460,8 +460,64 @@ button.switch[aria-checked="true"] i::after { translate: 1.05rem; }
     color: var(--muted);
     font-size: .75rem;
 }
-.channel-logo, .channel-guide { margin: 0; border: 0; padding-top: .3rem; }
-.channel-logo summary, .channel-guide summary { font-size: .85rem; color: var(--muted); }
+.channel-logo { margin: 0; border: 0; padding-top: .3rem; }
+.channel-logo summary { font-size: .85rem; color: var(--muted); }
+.channel-guide { display: grid; gap: .15rem; padding-top: .35rem; max-width: 24rem; }
+.channel-guide > small.bad { color: var(--bad); }
+/* The TV guide list (guide_pick.js), on the Channels page and the Spreadsheet. */
+.guide-button {
+    position: relative;
+    display: grid;
+    gap: .1rem;
+    width: 100%;
+    padding: .4rem 1.9rem .4rem .55rem;
+    text-align: left;
+    font: inherit;
+    font-size: .9rem;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: .4rem;
+    background: var(--field);
+    cursor: pointer;
+}
+.guide-button::after {
+    content: "";
+    position: absolute;
+    right: .75rem;
+    top: calc(50% - .32rem);
+    width: .4rem;
+    height: .4rem;
+    border: solid var(--muted);
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+.guide-button > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guide-button small { color: var(--muted); font-size: .78rem; }
+.guide-button.none small { color: var(--warn); }
+.guide-panel {
+    position: fixed;
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: .6rem;
+    background: var(--card);
+    color: var(--text);
+    box-shadow: 0 .75rem 2.5rem rgb(0 0 0 / .45);
+}
+.guide-panel input { margin: .55rem; padding: .45rem .6rem; font: inherit; color: var(--text); background: var(--field); border: 1px solid var(--border); border-radius: .4rem; }
+.guide-options { overflow-y: auto; padding: 0 .35rem .4rem; }
+.guide-option { padding: .4rem .5rem; border-radius: .4rem; cursor: pointer; }
+.guide-option.at, .guide-option:hover { background: var(--hover); }
+.guide-option[aria-selected="true"] { box-shadow: inset 3px 0 0 var(--accent); }
+.guide-option-top { display: flex; justify-content: space-between; gap: .75rem; font-size: .9rem; }
+.guide-option-top span { color: var(--muted); font-size: .8rem; text-align: right; }
+.guide-option small { display: block; color: var(--muted); font-size: .78rem; }
+.guide-option.none strong { font-weight: 500; color: var(--muted); }
+.guide-option.none small { color: var(--warn); }
+.guide-head { padding: .55rem .5rem .2rem; font-size: .78rem; font-weight: 600; color: var(--muted); }
+.guide-note { padding: .5rem; font-size: .82rem; color: var(--muted); }
 .channel-logo input { margin-block: .25rem; }
 .channel-hidden { text-align: center; }
 .channel-actions { white-space: nowrap; }

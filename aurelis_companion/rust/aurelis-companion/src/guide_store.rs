@@ -983,6 +983,10 @@ async fn parse_after_store(state: Arc<AppState>, id: String, key: String, gen: u
         let summary = crate::guide_parse::write_parsed_hooked(&body2, &id2, &out2, &after_read)?;
         #[cfg(not(test))]
         let summary = crate::guide_parse::write_parsed(&body2, &id2, &out2)?;
+        // Now, not when a page is opened: what each channel holds is read out of the whole guide.
+        if let Err(why) = crate::guide_listings::held_in(&out2, now_ms()) {
+            eprintln!("guide store: what the guide holds could not be summed up: {why}");
+        }
         let held_sha = crate::guide_parse::file_sha256(&body2)?;
         Ok((summary, held_sha))
     })

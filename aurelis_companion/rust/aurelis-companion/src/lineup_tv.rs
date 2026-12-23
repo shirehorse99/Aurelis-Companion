@@ -38,7 +38,7 @@ fn guard(peer: Option<ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> Result<(
     crate::check_same_origin(headers)
 }
 
-fn channel_json(ch: &lineup::ChannelSummary, view: &TabView) -> Value {
+fn channel_json(ch: &lineup::ChannelSummary, view: &TabView, guide: Option<String>) -> Value {
     let twins = view.twins.get(&ch.id).map(Vec::as_slice).unwrap_or(&[]);
     // Kept apart by one television's own merge, rather than two televisions keying it differently.
     let same_box = ch.reported_by.is_some() && twins.iter().any(|t| t.reported_by == ch.reported_by);
@@ -57,6 +57,9 @@ fn channel_json(ch: &lineup::ChannelSummary, view: &TabView) -> Value {
         "edited": view.edited.contains(&ch.id),
         "provider": ch.original_genre.as_deref().or(ch.genre.as_deref()),
         "country": ch.country_code,
+        // The guide channel chosen for it ("" is automatic), and the one a television matched by itself.
+        "guide": guide.unwrap_or_default(),
+        "ownGuide": ch.epg_id,
     })
 }
 
@@ -69,7 +72,7 @@ fn tab_json(store: &LineupStore, tab: &TabRef) -> Value {
             "household": store.household_groups(),
             "countryOrder": store.country_order(),
             "tab": view.tab,
-            "channels": view.channels.iter().map(|ch| channel_json(ch, &view)).collect::<Vec<_>>(),
+            "channels": view.channels.iter().map(|ch| channel_json(ch, &view, store.get_override(&ch.id).and_then(|row| row.epg_id))).collect::<Vec<_>>(),
             "tabs": tabs,
         }),
         None => json!({ "ok": true, "household": store.household_groups(), "countryOrder": store.country_order(), "tab": null, "channels": [], "tabs": tabs }),
@@ -305,8 +308,56 @@ pub struct EditRequest {
     /// A dial number, or "" to clear it.
     #[serde(default)]
     number: Option<String>,
+    /// The guide channel to show, or "" for automatic.
+    #[serde(default)]
+    guide: Option<String>,
     #[serde(default)]
     reset: bool,
+}
+
+/// Which guide channel a channel shows, saved at once for every id it has. The answer says what the
+/// chosen guide holds, so an empty one is known before anybody goes to a television to look.
+async fn save_guide(state: &Arc<AppState>, id: &str, guide: &str) -> Result<String, String> {
+    let name = state.lineup.channel_display_name(id);
+    let guide = guide.trim().to_string();
+    let said = if guide.is_empty() {
+        format!("{name} is back on its automatic TV guide. Televisions change over straight away.")
+    } else {
+        let (guides, wanted, now) = (crate::guide_listings::guides(state), guide.clone(), state.wall_ms());
+        let about = tokio::task::spawn_blocking(move || crate::guide_listings::describe(&guides, &wanted, now))
+            .await.map_err(|e| format!("The TV guides could not be read ({e})."))??;
+        format!("{name} now shows {about}")
+    };
+    for each in std::iter::once(id.to_string()).chain(state.lineup.twin_ids_of(id)) {
+        state.lineup.save_override(SaveOverrideRequest { channel_id: each, epg_id: Some(guide.clone()), ..Default::default() })?;
+    }
+    state.push_job(&format!("TV guide for {name}: {}", if guide.is_empty() { "automatic" } else { &guide }));
+    Ok(said)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideRequest {
+    channel_id: String,
+    guide: String,
+}
+
+/// The Spreadsheet's TV guide list: `{channelId, guide}`, saved as soon as it is chosen.
+pub async fn post_channel_guide(
+    State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = guard(peer, &headers) { return resp; }
+    let req: GuideRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(e) => return refuse(format!("Unreadable request: {e}")),
+    };
+    match save_guide(&state, &req.channel_id, &req.guide).await {
+        Ok(said) => reply(StatusCode::OK, json!({ "ok": true, "message": said })),
+        Err(why) => refuse(why),
+    }
 }
 
 /// One field of one channel, saved at once.
@@ -321,6 +372,12 @@ pub async fn post_edit(
         Ok(req) => req,
         Err(e) => return refuse(format!("Unreadable request: {e}")),
     };
+    if let Some(guide) = &req.guide {
+        return match save_guide(&state, &req.channel_id, guide).await {
+            Ok(said) => saved(&state, &req.tab, said),
+            Err(why) => refuse(why),
+        };
+    }
     let name = state.lineup.channel_display_name(&req.channel_id);
     if req.reset {
         for twin in twins_of(&state.lineup, &req.tab, &req.channel_id) {
@@ -527,7 +584,7 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
     h.push_str("</div>");
     h.push_str("<ol id=\"list\" class=\"tv-list\"></ol>");
     if editor {
-        h.push_str("<p class=\"job-meta hint\">Drag a channel or use ▲ ▼. ⋯ (or the name) opens a channel: rename, hide, move group, dial number, to top or bottom. Every change saves at once.</p>");
+        h.push_str("<p class=\"job-meta hint\">Drag a channel or use ▲ ▼. ⋯ (or the name) opens a channel: rename, choose its TV guide, hide, move group, dial number, to top or bottom. Every change saves at once.</p>");
     }
     h.push_str("</section></div><div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div></main>");
     h.push_str("<script>const BOOT=");
@@ -535,6 +592,7 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
     h.push_str(&script_json(&boot));
     h.push_str(";</script><script>");
     h.push_str(include_str!("country_select.js"));
+    h.push_str(include_str!("guide_pick.js"));
     h.push_str(include_str!("lineup_tv.js"));
     h.push_str("</script></body></html>");
     h
@@ -751,7 +809,7 @@ mod tests {
         let bbc = view.channels.iter().find(|ch| twin_name_key(&ch.name) == "bbcone").unwrap().id.clone();
         assert_eq!(view.twins[&bbc].len(), 1);
         let itv = view.channels.iter().find(|ch| twin_name_key(&ch.name) == "itv1").unwrap();
-        let itv_json = channel_json(itv, &view);
+        let itv_json = channel_json(itv, &view, None);
         assert_eq!(itv_json["twins"].as_array().unwrap().len(), 2);
 
         // Ordering numbers both BBC Ones alike: no dial clash between twins.
@@ -780,7 +838,7 @@ mod tests {
         ])).unwrap(), Some(".246")).unwrap();
         let t = TabRef { country: "CA".into(), group: "DOCUMENTARIES".into(), folder: None };
         let view = state.lineup.tab_channels(&t).unwrap();
-        assert_eq!(channel_json(&view.channels[0], &view)["sameBox"], true);
+        assert_eq!(channel_json(&view.channels[0], &view, None)["sameBox"], true);
     }
 
     #[test]

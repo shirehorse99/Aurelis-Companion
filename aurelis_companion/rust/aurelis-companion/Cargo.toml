@@ -1,6 +1,6 @@
 [package]
 name = "aurelis-companion"
-version = "0.2.61"
+version = "0.2.62"
 edition = "2021"
 description = "Aurelis Companion: an optional helper server for Aurelis TV boxes (Home Assistant add-on and Docker image)."
 
@@ -29,6 +29,10 @@ flate2 = "1.1"
 # The same two the televisions' own `image-decode` uses, so neither adds anything to the lock file.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 fast_image_resize = "6"
+# Reads a finished download's sound, to find the silences between adverts (adverts.rs).
+symphonia-core = "0.6"
+symphonia-codec-aac = "0.6"
+symphonia-bundle-mp3 = { version = "0.6", default-features = false, features = ["mp2"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-opentelemetry = { workspace = true }

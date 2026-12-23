@@ -6,6 +6,7 @@
 //! and swaps in what changed, saying when it last managed to.
 
 use crate::ai_jobs::JobState;
+use crate::box_recordings::{Place, Row, Television};
 use crate::dvr::{RecordingEntry, RecordingStatus};
 use crate::page_shell::{self, Tab};
 use crate::state::{DeviceReachability, PageView};
@@ -205,10 +206,38 @@ fn recording_reason(raw: &str) -> String {
     s
 }
 
+/// What was done about a download's adverts: "3 advert breaks taken out · 5 min taken off the start · runs 1 h 33 min".
+fn adverts_words(a: &crate::downloads::Adverts) -> String {
+    if let Some(why) = &a.why {
+        return format!("Adverts left in: {why}.{}", if a.again_at_ms > 0 { " It will be looked at again later." } else { "" });
+    }
+    let long = |ms: i64| match (ms + 30_000) / 60_000 {
+        0 => format!("{} s", ms / 1000),
+        m if m < 60 => format!("{m} min"),
+        m => format!("{} h {:02} min", m / 60, m % 60),
+    };
+    let mut said = Vec::new();
+    match a.breaks {
+        0 => {}
+        1 => said.push("1 advert break taken out".to_string()),
+        n => said.push(format!("{n} advert breaks taken out")),
+    }
+    if a.before_ms > 0 {
+        said.push(format!("{} taken off the start", long(a.before_ms)));
+    }
+    if a.after_ms > 0 {
+        said.push(format!("{} taken off the end", long(a.after_ms)));
+    }
+    said.push(format!("runs {}", long(a.length_ms)));
+    first_up(&said.join(" · "))
+}
+
 fn recording(r: &RecordingEntry, now: i64, operator: bool) -> String {
     let whole = (r.scheduled_end_ms - r.scheduled_start_ms).max(1);
     let fetching = r.download.is_some();
+    let tidying = r.download.as_ref().is_some_and(|d| d.note.as_deref() == Some(crate::downloads::TAKING_OUT));
     let (badge, word) = match r.status {
+        RecordingStatus::Recording if tidying => ("running", "Taking the adverts out"),
         RecordingStatus::Recording if fetching => ("running", "Downloading"),
         RecordingStatus::Recording => ("running", "Recording"),
         RecordingStatus::Scheduled if fetching => ("pending", "Waiting to download"),
@@ -223,7 +252,7 @@ fn recording(r: &RecordingEntry, now: i64, operator: bool) -> String {
     let title = r.title.trim_start_matches("New: ");
     let times = if r.status == RecordingStatus::Scheduled || r.status == RecordingStatus::Recording { from_to(r) } else { when(r.scheduled_start_ms) };
     let mut progress = String::new();
-    if r.status == RecordingStatus::Recording {
+    if r.status == RecordingStatus::Recording && !tidying {
         let (got, says) = match &r.download {
             Some(d) => (d.got_ms, format!("{} of {} minutes", d.got_ms / 60_000, whole / 60_000)),
             None => (now - r.scheduled_start_ms, format!("{} of {} minutes", (now - r.scheduled_start_ms).clamp(0, whole) / 60_000, whole / 60_000)),
@@ -231,8 +260,9 @@ fn recording(r: &RecordingEntry, now: i64, operator: bool) -> String {
         let pct = (got.clamp(0, whole) * 100 / whole).clamp(0, 100);
         progress = format!("<div class=\"bar\" role=\"progressbar\" aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"{pct}\" aria-label=\"{}\"><i style=\"width:{pct}%\"></i></div><div class=\"meta\">{says}</div>", escape(title));
     }
-    let raw = r.failure_reason.as_deref().or(r.download.as_ref().and_then(|d| d.note.as_deref())).filter(|w| !w.trim().is_empty());
+    let raw = r.failure_reason.as_deref().or(r.download.as_ref().and_then(|d| d.note.as_deref())).filter(|w| !tidying && !w.trim().is_empty());
     let why = raw.map(|w| format!("<div class=\"meta\" title=\"{}\">{}</div>", escape(w), escape(&recording_reason(w)))).unwrap_or_default();
+    let adverts = r.download.as_ref().and_then(|d| d.adverts.as_ref()).map(|a| format!("<div class=\"meta\">{}</div>", escape(&adverts_words(a)))).unwrap_or_default();
     let size = if r.bytes_written > 0 { size_mb(r.bytes_written / (1024 * 1024)) } else { String::new() };
     let action = if !operator {
         String::new()
@@ -250,9 +280,105 @@ fn recording(r: &RecordingEntry, now: i64, operator: bool) -> String {
         )
     };
     format!(
-        "<li class=\"rec\"><div class=\"rec-main\"><div><strong>{}</strong> {badge}{keep}</div><div class=\"meta\">{} · {times}</div>{why}{progress}</div><div class=\"rec-side\"><span class=\"num\">{size}</span>{action}</div></li>",
+        "<li class=\"rec\"><div class=\"rec-main\"><div><strong>{}</strong> {badge}{keep}</div><div class=\"meta\">{} · {times}</div>{why}{adverts}{progress}</div><div class=\"rec-side\"><span class=\"num\">{size}</span>{action}</div></li>",
         escape(title), escape(&r.channel_name),
     )
+}
+
+/// One recording a television keeps. [holders] are the televisions that list it.
+fn box_recording(r: &Row, holders: &[&Television], operator: bool) -> String {
+    let title = r.title.trim_start_matches("New: ");
+    let network = r.place == Place::Network;
+    let asked = holders.iter().any(|tv| tv.asked.contains_key(&r.id));
+    let (badge, word) = match r.status.as_str() {
+        _ if asked => ("pending", "Being deleted"),
+        "partial" => ("pending", "Part missing"),
+        "failed" => ("failed", "Failed"),
+        _ => ("done", "Complete"),
+    };
+    let keep = if r.keep { " <span class=\"badge\">Kept</span>" } else { "" };
+    let place = match (r.place, &r.folder) {
+        (Place::Network, Some(folder)) => format!(" · {}", escape(folder)),
+        (Place::Usb, _) => " · USB drive".to_string(),
+        _ => String::new(),
+    };
+    let names = holders.iter().map(|tv| tv.name.as_str()).collect::<Vec<_>>().join(", ");
+    let mut why: String = holders
+        .iter()
+        .filter_map(|tv| tv.refused.get(&r.id).map(|w| format!("<div class=\"meta bad\">{} could not delete it: {}</div>", escape(&tv.name), escape(w))))
+        .collect();
+    if asked {
+        why.push_str(&format!("<div class=\"meta\">{} deletes it at the next check-in, within a minute or so while switched on.</div>", escape(&names)));
+    }
+    let size = if r.bytes > 0 { size_mb(r.bytes / (1024 * 1024)) } else { String::new() };
+    let action = if !operator {
+        String::new()
+    } else if asked {
+        format!(
+            "<form method=\"post\" action=\"ui/box_recording\"><input type=\"hidden\" name=\"id\" value=\"{}\"><input type=\"hidden\" name=\"do\" value=\"keep\"><button type=\"submit\" class=\"quiet\" aria-label=\"Don&#39;t delete {}\">Don&#39;t delete</button></form>",
+            escape(&r.id), escape(title),
+        )
+    } else {
+        let from = if network { "the network folder, for every television".to_string() } else { names.clone() };
+        let kept = if r.keep { " It is marked Keep." } else { "" };
+        format!(
+            "<form method=\"post\" action=\"ui/box_recording\" data-ask=\"{}\" onsubmit=\"return confirm(this.dataset.ask)\"><input type=\"hidden\" name=\"id\" value=\"{}\"><input type=\"hidden\" name=\"do\" value=\"delete\"><button type=\"submit\" class=\"quiet\" aria-label=\"Delete {}\">Delete</button></form>",
+            escape(&format!("Delete this recording and its file from {from}?{kept} This cannot be undone. ({title})")), escape(&r.id), escape(title),
+        )
+    };
+    format!(
+        "<li class=\"rec\"><div class=\"rec-main\"><div><strong>{}</strong> <span class=\"badge {badge}\">{word}</span>{keep}</div><div class=\"meta\">{} · {}{place}</div>{why}</div><div class=\"rec-side\"><span class=\"num\">{size}</span>{action}</div></li>",
+        escape(title), escape(&r.channel), when(r.start_ms),
+    )
+}
+
+/// What the televisions keep for themselves: first the network folders, where one recording may be
+/// listed by several televisions and is shown once, then each television's own drives.
+fn on_televisions(view: &PageView, operator: bool) -> String {
+    let tvs = &view.box_recordings;
+    if tvs.is_empty() {
+        return "<h3>On the televisions</h3><p class=\"meta\">No television has sent its list yet. Each does so within a minute or two of being switched on, once its app is up to date.</p>".to_string();
+    }
+    let mut h = String::new();
+    let mut list = |name: &str, key: &str, said: String, rows: Vec<(&Row, Vec<&Television>)>| {
+        let mb = rows.iter().map(|(r, _)| r.bytes).sum::<u64>() / (1024 * 1024);
+        h.push_str(&format!("<h3>{}</h3><p class=\"meta\">{}, {}{said}</p>", escape(name), count(rows.len(), "recording", "recordings"), size_mb(mb)));
+        let draw = |rows: &[(&Row, Vec<&Television>)]| rows.iter().map(|(r, held)| box_recording(r, held, operator)).collect::<String>();
+        let (first, rest) = rows.split_at(rows.len().min(FINISHED_SHOWN));
+        h.push_str(&format!("<ul class=\"rows\">{}</ul>", draw(first)));
+        if !rest.is_empty() {
+            h.push_str(&format!("<details data-k=\"{}\"><summary>{} more</summary><ul class=\"rows\">{}</ul></details>", escape(key), rest.len(), draw(rest)));
+        }
+    };
+    let mut shared: BTreeMap<&str, (&Row, Vec<&Television>)> = BTreeMap::new();
+    for tv in tvs {
+        for r in tv.rows.iter().filter(|r| r.place == Place::Network) {
+            shared.entry(&r.id).or_insert((r, Vec::new())).1.push(tv);
+        }
+    }
+    let mut shared: Vec<_> = shared.into_values().collect();
+    shared.sort_by_key(|(r, _)| std::cmp::Reverse(r.start_ms));
+    if !shared.is_empty() {
+        list("On the network folders", "box-network", String::new(), shared);
+    }
+    let mut none = Vec::new();
+    for tv in tvs {
+        let own: Vec<_> = tv.rows.iter().filter(|r| r.place != Place::Network).map(|r| (r, vec![tv])).collect();
+        if own.is_empty() {
+            none.push(escape(&tv.name));
+            continue;
+        }
+        let more = if tv.more > 0 { format!(", and {} older not listed here", tv.more) } else { String::new() };
+        list(&format!("On {}", tv.name), &format!("box-{}", tv.name), format!("{more} · last heard from {}", age_of(view.now_ms, tv.seen_ms)), own);
+    }
+    if !none.is_empty() {
+        h.push_str(&format!("<p class=\"meta\">Nothing is kept on {} {}.</p>", if none.len() == 1 { "the drives of" } else { "the drives of:" }, none.join(", ")));
+    }
+    h
+}
+
+fn age_of(now: i64, at: i64) -> String {
+    if now - at < 120_000 { "just now".to_string() } else { format!("{} ago", age(now, at.max(0) as u64)) }
 }
 
 fn recordings(view: &PageView, operator: bool) -> String {
@@ -279,11 +405,13 @@ fn recordings(view: &PageView, operator: bool) -> String {
     group("To come", next, usize::MAX);
     group("Finished", done, FINISHED_SHOWN);
     if all.is_empty() {
-        h.push_str("<p>No recordings scheduled or saved.</p>");
+        h.push_str("<p>The Companion has no recordings scheduled or saved.</p>");
     }
 
+    h.push_str(&on_televisions(view, operator));
+
     // Where they are kept: the Companion's own folder, then each folder in recording_dirs.
-    h.push_str("<h3>Where they are kept</h3>");
+    h.push_str("<h3>Where the Companion keeps its own</h3>");
     for p in &view.dvr_places {
         let free = p.free_mb.map(|f| format!("{} free", size_mb(f))).unwrap_or_else(|| "free space unknown".to_string());
         let limit = p.limit_mb.map(|l| format!(" · limit {}", size_mb(l))).unwrap_or_default();
@@ -595,6 +723,8 @@ fn offers(view: &PageView) -> Vec<(&'static str, &'static str, bool)> {
     vec![
         ("dvr", "Records programmes", c.dvr),
         ("dvrDownload", "Downloads catch-up", c.dvr_download),
+        ("guideListings", "Sends one channel's TV guide as soon as it is chosen", c.guide_listings),
+        ("boxRecordings", "Lists and deletes the televisions' own recordings", c.box_recordings),
         ("streamRelay", "Shares one live stream between televisions", c.stream_relay),
         ("timeshift", "Pauses and rewinds live television", c.timeshift),
         ("tuner", "Shares out the providers' connections", c.tuner),
@@ -723,7 +853,7 @@ mod tests {
     fn an_empty_house_says_so_and_draws_no_empty_box() {
         let s = test_state(test_config());
         let html = render(&s.page_view(), true);
-        assert!(html.contains("No recordings scheduled or saved."));
+        assert!(html.contains("The Companion has no recordings scheduled or saved."));
         assert!(html.contains("<li>Records programmes</li>"));
         assert!(!html.contains("Shared live streams"), "none is the usual state, so it takes no room");
         assert!(html.contains("<section data-live=\"relays\" class=\"card\"></section>"), "but the script has somewhere to put one");
@@ -754,7 +884,43 @@ mod tests {
         assert!(html.contains("<strong>Midsomer Murders</strong>") && html.contains("30 of 120 minutes") && html.contains("width:25%"));
         assert!(html.contains("1.6 GB") && html.contains("Stop this download?") && html.contains("Cancel this scheduled recording?"));
         assert!(!html.contains("secret.example"), "an address carries the account's login");
+
+        let mut done = entry("d", "Vera", RecordingStatus::Finished);
+        done.download = serde_json::from_value(serde_json::json!({ "gotMs": 1, "adverts": {
+            "breaks": 3, "removedMs": 1_500_000, "beforeMs": 272_000, "afterMs": 332_000, "lengthMs": 5_580_000 } })).ok();
+        let mut left = entry("e", "Silo", RecordingStatus::Finished);
+        left.download = serde_json::from_value(serde_json::json!({ "gotMs": 1, "adverts": { "why": "no advert breaks were found" } })).ok();
+        let mut now = entry("f", "Shetland", RecordingStatus::Recording);
+        now.download = serde_json::from_value(serde_json::json!({ "gotMs": 7_200_000, "note": crate::downloads::TAKING_OUT })).ok();
+        view.dvr_recordings = vec![done, left, now];
+        let html = render(&view, true);
+        assert!(html.contains("3 advert breaks taken out · 5 min taken off the start · 6 min taken off the end · runs 1 h 33 min"));
+        assert!(html.contains("Adverts left in: no advert breaks were found."));
+        assert!(html.contains(">Taking the adverts out</span>") && !html.contains("of 120 minutes"));
         assert!(!render(&view, false).contains("ui/dvr_delete"));
+    }
+
+    #[test]
+    fn a_televisions_own_recordings_are_listed_and_a_shared_one_once() {
+        let s = test_state(test_config());
+        let mut view = s.page_view();
+        assert!(render(&view, true).contains("No television has sent its list yet"));
+        let row = |id: &str, title: &str, place: &str| serde_json::json!({
+            "id": id, "title": title, "channel": "ITV1", "startMs": view.now_ms - 1, "status": "finished", "bytes": 3u64 << 30, "place": place,
+            "folder": if place == "network" { Some("Recordings on nas") } else { None }, "keep": id == "k",
+        });
+        let (now, both) = (view.now_ms, row("n", "New: Vera", "network"));
+        view.box_recordings = vec![
+            crate::box_recordings::sample("Lounge", now, serde_json::json!([both.clone(), row("u", "Silo", "usb"), row("k", "Shetland", "box")]), &["u"], &[]),
+            crate::box_recordings::sample("Bedroom", now, serde_json::json!([both]), &[], &[("n", "the network folder did not answer")]),
+        ];
+        let html = render(&view, true);
+        assert_eq!(html.matches("<strong>Vera</strong>").count(), 1);
+        assert!(html.contains("On the network folders") && html.contains("Recordings on nas") && html.contains("for every television?"));
+        assert!(html.contains("Bedroom could not delete it: the network folder did not answer"));
+        assert!(html.contains("<h3>On Lounge</h3><p class=\"meta\">2 recordings, 6.0 GB") && !html.contains("<h3>On Bedroom</h3>"));
+        assert!(html.contains("Being deleted") && html.contains("Don&#39;t delete Silo") && html.contains("It is marked Keep."));
+        assert!(!render(&view, false).contains("ui/box_recording"), "read-only viewers get no button");
     }
 
     #[test]

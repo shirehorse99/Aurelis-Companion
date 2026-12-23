@@ -423,6 +423,7 @@ mod tests {
 
     fn channel(id: &str, name: &str, category: &str, bank: Option<&str>) -> ChannelSummary {
         ChannelSummary {
+            epg_id: None,
             id: id.into(),
             name: name.into(),
             original_name: None,

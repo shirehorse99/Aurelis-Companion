@@ -2,7 +2,7 @@
 //! Radio Times recommends, read once for the whole house.
 //!
 //! Owner, 22 Dec 2026: "heavy lifting of pictures would be companion?", "yes to radio times", "can use
-//! radio times in tv times also". Each television used to read TNT Sports', Premier Sports' and Sky
+//! radio times in tv times also". Each television used to read Premier Sports' and Sky
 //! Sports' pages for itself (a megabyte of HTML on a stick) and only once a card was already on screen.
 //!
 //! **It reads only while a television asks.** Only the household's own test build does
@@ -14,9 +14,18 @@
 //! same. A site that refuses is left alone for [REFUSED_MS], under this program's own name, and a
 //! television is told so and does not go and ask it instead.
 //!
+//! **TNT Sports is not here.** It refuses this program (HTTP 403, 22 Dec 2026) and answers the televisions,
+//! which read its schedule for themselves by the owner's word ("Yes, let them", 23 Dec 2026). It is not to be
+//! asked from here again, under this name or any other.
+//!
+//! **DAZN draws matches, not channels** (owner, 23 Dec 2026: "can you dazn website to gather backdrops also?"). Its
+//! schedule answers this program by name, and its robots.txt leaves that page open. A television is given each match's
+//! time, sport, title and picture, for cards whose league has none. **HBO Max does the same for the week ahead on TNT
+//! Sports**, which it streams (the owner, the same day: "also check on hbo max for backdrops").
+//!
 //! No AI is shown any of this: titles, times and pictures only.
 
-use crate::broadcaster_pages::{self as pages, Channels, Dial, Row};
+use crate::broadcaster_pages::{self as pages, Channels, Dial, Meeting, Row};
 use crate::guide_store::{describe_err, fetch_allowed, picture_http_client};
 use crate::picture_size::Want;
 use crate::picture_store;
@@ -53,6 +62,9 @@ const PICTURES_AHEAD_A_DAY: u32 = 400;
 const KEEP_DAYS: i64 = 9;
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ARTWORK: usize = 800;
+const MAX_MEETINGS: usize = 1_000;
+/// Highlights go round for a while after a match.
+const MEETINGS_KEPT_MS: i64 = 14 * DAY;
 const MAX_ASKED_CHANNELS: usize = 150;
 const MAX_ASKED_PICTURES: usize = 60;
 const COUNTRIES: [&str; 3] = ["GB", "UK", "IE"];
@@ -60,10 +72,11 @@ const PREFIX: &str = "broadcasters:v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Site {
-    Tnt,
     Premier,
     Sky,
     RadioTimes,
+    Dazn,
+    HboMax,
 }
 
 /// What the Companion holds of the broadcasters' own schedules.
@@ -87,23 +100,26 @@ pub struct SiteView {
 }
 
 impl Site {
-    const ALL: [Site; 4] = [Site::Tnt, Site::Premier, Site::Sky, Site::RadioTimes];
+    const ALL: [Site; 5] = [Site::Premier, Site::Sky, Site::RadioTimes, Site::Dazn, Site::HboMax];
+    /// These draw matches and list no channel, and are read once a match is asked for.
+    const MATCHES: [Site; 2] = [Site::Dazn, Site::HboMax];
 
     fn name(self) -> &'static str {
         match self {
-            Site::Tnt => "TNT Sports",
             Site::Premier => "Premier Sports",
             Site::Sky => "Sky Sports",
             Site::RadioTimes => "Radio Times",
+            Site::Dazn => "DAZN",
+            Site::HboMax => "HBO Max",
         }
     }
 
     /// How long what its page says stands. Sky Sports' shows only what is on now.
     fn fresh_ms(self) -> i64 {
         match self {
-            Site::Tnt | Site::Premier => 3 * HOUR,
+            Site::Premier => 3 * HOUR,
             Site::Sky => 10 * MINUTE,
-            Site::RadioTimes => 6 * HOUR,
+            Site::RadioTimes | Site::Dazn | Site::HboMax => 6 * HOUR,
         }
     }
 }
@@ -111,19 +127,21 @@ impl Site {
 /// Where the sites are; a test puts its own server here.
 #[derive(Debug, Clone)]
 pub struct Addresses {
-    pub tnt: String,
     pub premier: String,
     pub sky: String,
     pub radio_times: String,
+    pub dazn: String,
+    pub hbo_max: String,
 }
 
 impl Default for Addresses {
     fn default() -> Addresses {
         Addresses {
-            tnt: "https://www.tntsports.co.uk/watch/schedule.shtml".into(),
             premier: "https://www.premiersports.com/gb".into(),
             sky: "https://www.skysports.com/watch/sky-sports-main-event".into(),
             radio_times: "https://www.radiotimes.com".into(),
+            dazn: "https://epg.discovery.indazn.com/eu/v5/Epg".into(),
+            hbo_max: "https://www.hbomax.com/gb/en/sports".into(),
         }
     }
 }
@@ -169,6 +187,11 @@ struct Book {
     dial: Dial,
     /// Pictures a site draws of a match or a title, whatever the hour.
     artwork: BTreeMap<Site, Vec<(String, String)>>,
+    /// Matches [`Site::MATCHES`] have drawn, the latest read first, and when a television last asked for them.
+    #[serde(default)]
+    meetings: Vec<Meeting>,
+    #[serde(default)]
+    meetings_wanted: i64,
     card: Option<(u32, u32)>,
     /// The day the counts below are for.
     day: i64,
@@ -231,6 +254,10 @@ impl Desk {
             .iter()
             .map(|s| {
                 let rows: Vec<&Row> = i.shelves.iter().filter(|((site, _), _)| site == s).flat_map(|(_, shelf)| shelf.channels.values().flatten()).collect();
+                if Site::MATCHES.contains(s) {
+                    let n = i.book.meetings.iter().filter(|m| m.5 == s.name()).count();
+                    return SiteView { name: s.name(), programmes: n, pictures: n, read_at: i.book.page_read.get(s).copied(), left_alone: i.refused.get(s).filter(|(until, _)| *until > now).cloned() };
+                }
                 SiteView {
                     name: s.name(),
                     programmes: rows.len(),
@@ -349,13 +376,16 @@ impl Inner {
             return;
         }
         let wanted: Vec<String> = self.book.wanted.keys().cloned().collect();
-        for site in [Site::Tnt, Site::Premier] {
-            if self.stale(site, now) && wanted.iter().any(|n| self.sites_of(n).contains(&site)) {
-                self.queue(Job::Page(site), now, false);
-            }
+        if self.stale(Site::Premier, now) && wanted.iter().any(|n| self.sites_of(n).contains(&Site::Premier)) {
+            self.queue(Job::Page(Site::Premier), now, false);
         }
         if self.stale(Site::RadioTimes, now) {
             self.queue(Job::Page(Site::RadioTimes), now, false);
+        }
+        for site in Site::MATCHES {
+            if self.stale(site, now) && now - self.book.meetings_wanted <= ASKED_WITHIN_MS {
+                self.queue(Job::Page(site), now, false);
+            }
         }
         let today = now.div_euclid(DAY);
         // The evening before is when tomorrow's listings are settled.
@@ -475,7 +505,7 @@ async fn save(state: &AppState, now: i64) {
 
 // ---- asking --------------------------------------------------------------------------------------
 
-/// What a television wants to know. With no `channels`, the names each site lists; with them, their
+/// What a television wants to know. With `matches`, the matches [`Site::MATCHES`] have drawn. With no `channels`, the names each site lists; with them, their
 /// programmes in a window, and `pictures` names the programmes it has a card for.
 pub async fn route(State(state): State<Arc<AppState>>, Extension(session): Extension<Session>, body: Bytes) -> Response {
     let bad = |why: &str| session.sealed_reason(StatusCode::BAD_REQUEST, why);
@@ -496,7 +526,9 @@ pub async fn route(State(state): State<Arc<AppState>>, Extension(session): Exten
         (i.book.asked_at, i.book.country) = (now, country);
         first
     };
-    let reply = if v.get("channels").is_some() {
+    let reply = if v["matches"] == true {
+        matches(desk, now)
+    } else if v.get("channels").is_some() {
         let (Some(from), Some(to)) = (v["fromMs"].as_i64(), v["toMs"].as_i64()) else { return bad("'fromMs' and 'toMs' must be whole numbers") };
         if to <= from || to - from > 3 * DAY {
             return bad("the window must be from one moment to a later one, three days at most");
@@ -518,9 +550,22 @@ fn left_alone(i: &Inner, now: i64) -> Value {
     i.refused.iter().filter(|(_, (until, _))| *until > now).map(|(s, (_, why))| (s.name().to_string(), json!(why))).collect::<serde_json::Map<_, _>>().into()
 }
 
+/// Every match with a picture, whatever channel it is shown on.
+fn matches(desk: &Desk, now: i64) -> Value {
+    let mut i = desk.lock();
+    i.book.meetings_wanted = now;
+    for site in Site::MATCHES {
+        if i.stale(site, now) {
+            i.queue(Job::Page(site), now, true);
+        }
+    }
+    let reading = i.queue.iter().any(|j| matches!(j, Job::Page(s) if Site::MATCHES.contains(s)));
+    json!({ "matches": i.book.meetings, "reading": reading, "leftAlone": left_alone(&i, now) })
+}
+
 fn listed(desk: &Desk, now: i64) -> Value {
     let mut i = desk.lock();
-    for site in Site::ALL {
+    for site in Site::ALL.into_iter().filter(|s| !Site::MATCHES.contains(s)) {
         // Each once, to know what it lists; after that only for the channels that are wanted.
         if !i.book.page_read.contains_key(&site) || (site == Site::RadioTimes && i.stale(site, now)) {
             i.queue(Job::Page(site), now, true);
@@ -531,7 +576,7 @@ fn listed(desk: &Desk, now: i64) -> Value {
         names.entry(site.name()).or_default().extend(shelf.channels.keys().map(String::as_str));
     }
     names.entry(Site::RadioTimes.name()).or_default().extend(i.book.dial.channels.keys().map(String::as_str));
-    let reading = i.queue.iter().any(|j| matches!(j, Job::Page(_)));
+    let reading = i.queue.iter().any(|j| matches!(j, Job::Page(s) if !Site::MATCHES.contains(s)));
     json!({ "names": names, "reading": reading, "leftAlone": left_alone(&i, now) })
 }
 
@@ -612,10 +657,6 @@ async fn do_job(state: &Arc<AppState>, job: &Job, now: i64) -> Result<(), Failed
     let desk = &state.broadcasters;
     let at = &desk.at;
     match job {
-        Job::Page(Site::Tnt) => {
-            let found = pages::tnt(&read(&at.tnt).await?);
-            filed(desk, Site::Tnt, found, Vec::new(), now)
-        }
         Job::Page(Site::Premier) => {
             let mut artwork = Vec::new();
             for sport in pages::PREMIER_SPORTS {
@@ -633,6 +674,29 @@ async fn do_job(state: &Arc<AppState>, job: &Job, now: i64) -> Result<(), Failed
             // A title keeps the picture it was once given: the site shows only what is on.
             let artwork = found.values().flatten().filter_map(|r| r.picture.clone().map(|p| (r.title.clone(), p))).collect();
             filed(desk, Site::Sky, found, artwork, now)
+        }
+        Job::Page(Site::Dazn) => {
+            let country = match desk.lock().book.country.as_str() {
+                "IE" => "ie",
+                _ => "gb",
+            };
+            let today = chrono::DateTime::from_timestamp_millis(now).map(|t| t.date_naive()).unwrap_or_default();
+            let mut found: Vec<Meeting> = Vec::new();
+            for ahead in 0..3 {
+                if ahead > 0 {
+                    tokio::time::sleep(gap()).await;
+                }
+                let day = today + chrono::Days::new(ahead);
+                let body = read(&format!("{}?country={country}&date={day}&languageCode=en&openBrowse=true&timeZoneOffset=0", at.dazn)).await?;
+                found.extend(pages::dazn(&body).map_err(|why| Failed::Other(format!("DAZN: {why}")))?);
+            }
+            met(desk, Site::Dazn, found, now);
+            Ok(())
+        }
+        Job::Page(Site::HboMax) => {
+            let found = pages::hbo_max(&read(&at.hbo_max).await?).map_err(|why| Failed::Other(format!("HBO Max: {why}")))?;
+            met(desk, Site::HboMax, found, now);
+            Ok(())
         }
         Job::Page(Site::RadioTimes) => {
             let page = read(&format!("{}/tv/tv-listings/", at.radio_times)).await?;
@@ -682,6 +746,18 @@ async fn do_job(state: &Arc<AppState>, job: &Job, now: i64) -> Result<(), Failed
             picture_store::hold(state, store, url, want).await.map(|_| ()).map_err(Failed::Other)
         }
     }
+}
+
+/// Puts a reading of matches in front of the earlier ones.
+fn met(desk: &Desk, site: Site, mut found: Vec<Meeting>, now: i64) {
+    println!("broadcasters: {}: {} matches with a picture", site.name(), found.len());
+    let mut i = desk.lock();
+    found.append(&mut i.book.meetings);
+    let mut seen = HashSet::new();
+    found.retain(|m| now - m.0 < MEETINGS_KEPT_MS && seen.insert((m.5.clone(), m.0, m.1.clone(), m.3.clone())));
+    found.truncate(MAX_MEETINGS);
+    i.book.meetings = found;
+    i.book.page_read.insert(site, now);
 }
 
 fn filed(desk: &Desk, site: Site, found: Channels, artwork: Vec<(String, String)>, now: i64) -> Result<(), Failed> {
@@ -804,7 +880,7 @@ mod tests {
         }
     }
 
-    /// All four sites on one small server.
+    /// All the sites on one small server.
     async fn sites() -> (Addresses, Arc<Seen>) {
         let seen = Arc::new(Seen::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -820,8 +896,9 @@ mod tests {
                         return (StatusCode::FORBIDDEN, "Access Denied").into_response();
                     }
                     match path.as_str() {
-                        "tnt" => saved::TNT.into_response(),
                         "sky" => saved::SKY.into_response(),
+                        "dazn" => saved::DAZN.into_response(),
+                        "hbo" => saved::HBO_MAX.into_response(),
                         "premier/tv-guide" => saved::PREMIER_GUIDE.into_response(),
                         "premier/sports/rugby-union" => saved::PREMIER_MATCHES.into_response(),
                         "rt/tv/tv-listings/" => saved::DIAL.into_response(),
@@ -838,7 +915,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let at = Addresses { tnt: format!("{base}/tnt"), premier: format!("{base}/premier"), sky: format!("{base}/sky"), radio_times: format!("{base}/rt") };
+        let at = Addresses { premier: format!("{base}/premier"), sky: format!("{base}/sky"), radio_times: format!("{base}/rt"), dazn: format!("{base}/dazn"), hbo_max: format!("{base}/hbo") };
         (at, seen)
     }
 
@@ -900,19 +977,45 @@ mod tests {
         all_done(&r).await;
         let names = ask(&r, json!({ "country": "GB" })).await;
         assert_eq!(names["reading"], false);
-        assert_eq!(names["names"]["TNT Sports"], json!(["TNT Sports 2", "TNT Sports 4"]));
+        assert!(names["names"]["TNT Sports"].is_null(), "TNT Sports is the televisions' to read");
         assert_eq!(names["names"]["Radio Times"], json!(["BBC One London", "Sky Sports Main Event"]));
 
         for _television in 0..3 {
-            ask(&r, evening(&["BBC One London", "TNT Sports 4", "Nowhere"], &[])).await;
+            ask(&r, evening(&["BBC One London", "Nowhere"], &[])).await;
             all_done(&r).await;
         }
-        let v = ask(&r, evening(&["BBC One London", "TNT Sports 4"], &[])).await;
+        let v = ask(&r, evening(&["BBC One London"], &[])).await;
         assert_eq!(v["waiting"], 0);
         let bbc = &v["programmes"]["Radio Times"]["BBC One London"];
         assert_eq!(bbc[1], json!([at("2026-12-22T20:00:00Z"), at("2026-12-22T20:30:00Z"), "The Secret Diary of Adrian Mole Aged 13 3/4", null, "b-ia3qr7", true]));
         assert!(!v.to_string().contains("words"), "Radio Times' words are never kept or passed on");
-        assert_eq!((seen.count("tnt"), seen.count("tv-listings"), seen.count("htpp/schedule")), (1, 1, 1));
+        assert_eq!((seen.count("premier/tv-guide"), seen.count("tv-listings"), seen.count("htpp/schedule")), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_match_is_given_the_picture_a_site_drew_of_it_and_only_once_a_card_asks() {
+        let (r, seen, clock) = house().await;
+        ask(&r, json!({ "country": "GB" })).await;
+        all_done(&r).await;
+        assert_eq!(seen.count("dazn") + seen.count("hbo"), 0);
+        let first = ask(&r, json!({ "country": "GB", "matches": true })).await;
+        assert_eq!((first["reading"].clone(), first["matches"].as_array().unwrap().len()), (json!(true), 0), "nothing yet, and it says so");
+        all_done(&r).await;
+        let v = ask(&r, json!({ "country": "GB", "matches": true })).await;
+        assert_eq!(v["reading"], false);
+        assert!(v["matches"].as_array().unwrap().iter().any(|m| m[1] == "Ice Hockey" && m[3] == "Blues @ Lightning"));
+        assert!(v["matches"].as_array().unwrap().iter().any(|m| m[3] == "Aston Villa v Leeds United" && m[5] == "HBO Max"));
+        assert_eq!((seen.count("dazn"), seen.count("hbo")), (3, 1), "three days of one, a week of the other, once for the house");
+        let drawn: usize = r.state.broadcasters.view(at(EVENING)).sites.iter().filter(|s| ["DAZN", "HBO Max"].contains(&s.name)).map(|s| s.pictures).sum();
+        assert_eq!(drawn, v["matches"].as_array().unwrap().len(), "and the Overview says how many");
+        // It comes back after a restart, and is read again only while a television wants it.
+        save(&r.state, at(EVENING) + MINUTE).await;
+        r.state.broadcasters.reset();
+        assert!(!ask(&r, json!({ "country": "GB", "matches": true })).await["matches"].as_array().unwrap().is_empty());
+        clock.fetch_add(2 * DAY, Ordering::SeqCst);
+        r.state.broadcasters.lock().look_ahead(at(EVENING) + 2 * DAY);
+        all_done(&r).await;
+        assert_eq!((seen.count("dazn"), seen.count("hbo")), (3, 1));
     }
 
     #[tokio::test]

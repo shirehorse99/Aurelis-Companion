@@ -103,6 +103,8 @@ pub struct AppState {
     pub lineup: Arc<crate::lineup::LineupStore>,
     /// The broadcasters' own pictures and Radio Times' choices, read once for the house.
     pub broadcasters: crate::broadcasters::Desk,
+    /// The recordings the televisions keep for themselves.
+    pub box_recordings: crate::box_recordings::BoxRecordings,
     /// Circuit breaker registry for AI providers.
     pub circuit_breakers: Arc<CircuitBreakerRegistry>,
     /// Lineup editor websocket manager.
@@ -149,6 +151,8 @@ pub struct PageView {
     pub dvr_places: Vec<crate::dvr::RecordingPlace>,
     /// What has been read of broadcasters' schedules, and which sites are being left alone.
     pub broadcasters: crate::broadcasters::BroadcastersView,
+    /// Each television that has sent its list of recordings.
+    pub box_recordings: Vec<crate::box_recordings::Television>,
     /// Active live stream relays.
     pub active_relays: Vec<crate::stream_relay::RelaySummary>,
     pub notifications_enabled: bool,
@@ -195,6 +199,7 @@ impl AppState {
             ),
             lineup: Arc::new(crate::lineup::LineupStore::new(config.data_dir.clone(), wall.clone())),
             broadcasters: crate::broadcasters::Desk::new(Default::default()),
+            box_recordings: crate::box_recordings::BoxRecordings::open(&config.data_dir),
             circuit_breakers: Arc::new(CircuitBreakerRegistry::new()),
             lineup_ws_manager: Arc::new(LineupWsManager::new()),
             keysafe: Arc::new(crate::keysafe::Keysafe::new(
@@ -338,6 +343,7 @@ impl AppState {
             dvr_recordings: self.dvr.list(),
             dvr_places: self.dvr.places(),
             broadcasters: self.broadcasters.view(now_ms),
+            box_recordings: self.box_recordings.televisions(),
             active_relays: self.stream_relay.active_summaries(),
             notifications_enabled: self.ha.notifications_enabled(),
             suppress_cctv_duplicates: self.ha.suppress_cctv_duplicates(),
@@ -576,6 +582,7 @@ pub async fn unpair(state: &Arc<AppState>) -> Result<(), crate::auth::Refusal> {
         if result.is_ok() {
             s.stores.reset().await;
             s.broadcasters.reset();
+            s.box_recordings.reset();
             s.bundle.reset().await;
             s.ai_jobs.reset();
             let _ = s.dvr.reset().await;

@@ -631,10 +631,6 @@ document.addEventListener('change', e => { if (e.target.name === 'channel_ids') 
             h.push_str("<th>Actions</th>");
         }
         h.push_str("</tr></thead><tbody>");
-        if operator {
-            h.push_str(GUIDE_PICK_SCRIPT);
-        }
-
         let mut row_forms = String::new();
         for (idx, ch) in channels.iter().skip(start_idx).take(PER_PAGE).enumerate() {
             let form_id = format!("f_{idx}");
@@ -727,13 +723,12 @@ document.addEventListener('change', e => { if (e.target.name === 'channel_ids') 
                     render_sports_folder_dropdown(&mut h, idx, "", "Keep current folder");
                 }
                 h.push_str("</details>");
-                // The TV guide channel this channel reads, chosen from every guide the Companion
-                // holds (external XMLTV guides included). Blank is automatic matching.
+                // The TV guide this channel shows, chosen from every guide the Companion holds
+                // (external XMLTV guides included). `GUIDE_PICK_SCRIPT` puts the list in it.
                 let epg_choice = channel_override.as_ref().and_then(|row| row.epg_id.as_deref()).unwrap_or("");
-                let epg_summary = if epg_choice.is_empty() { "TV guide: automatic".to_string() } else { format!("TV guide: {}", escape(epg_choice)) };
                 h.push_str(&format!(
-                    "<details class=\"channel-guide\"><summary>{epg_summary}</summary><input aria-label=\"TV guide channel\" form=\"rows_form\" type=\"text\" list=\"guide-channels\" class=\"guide-pick\" name=\"epg_id__{idx}\" value=\"{}\" placeholder=\"Type to search guide channels\"><small>Leave blank for automatic matching.</small></details></td>",
-                    escape(epg_choice),
+                    "<div class=\"channel-guide\" data-channel=\"{}\" data-name=\"{}\" data-guide=\"{}\" data-own=\"{}\"><span class=\"job-meta\">TV guide</span></div></td>",
+                    escape(&ch.id), escape(&ch.name), escape(epg_choice), escape(ch.epg_id.as_deref().unwrap_or("")),
                 ));
                 h.push_str("<td data-label=\"Country\">");
                 render_country_dropdown(
@@ -807,6 +802,9 @@ document.addEventListener('change', e => { if (e.target.name === 'channel_ids') 
         }
         h.push_str("</tbody></table></div>");
         h.push_str(&row_forms);
+        if operator {
+            h.push_str(GUIDE_PICK_SCRIPT);
+        }
         render_pager(&mut h);
     }
     h.push_str("</section>");
@@ -831,7 +829,8 @@ let unsavedEdits = false;
 document.addEventListener('input', () => { unsavedEdits = true; });
 document.addEventListener('change', () => { unsavedEdits = true; });
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !unsavedEdits) window.location.reload();
+    const choosing = document.querySelector('.guide-panel');
+    if (document.visibilityState === 'visible' && !unsavedEdits && !choosing) window.location.reload();
 });
 window.addEventListener('pageshow', event => {
     if (event.persisted && !unsavedEdits) window.location.reload();
@@ -944,14 +943,25 @@ pub(crate) fn when(ms: i64) -> String {
     format!("<time datetime=\"{iso}\">{iso}</time>")
 }
 
-/// Fills the shared guide-channel list the first time a "TV guide" box is opened: thousands of
-/// options are fetched once, not written into every page. A failure is said in the box itself.
-const GUIDE_PICK_SCRIPT: &str = "<datalist id=\"guide-channels\"></datalist><script>(()=>{let asked=false;\
-document.addEventListener('focusin',e=>{if(asked||!e.target.classList||!e.target.classList.contains('guide-pick'))return;asked=true;\
-fetch('ui/guide_channels').then(r=>r.ok?r.json():Promise.reject(r.status)).then(d=>{const l=document.getElementById('guide-channels');\
-for(const c of d.channels){const o=document.createElement('option');o.value=c.id;o.label=c.name+' · '+c.guide;l.appendChild(o);}\
-if(!d.channels.length)e.target.placeholder='No guide channels held yet'+(d.skipped.length?' ('+d.skipped.map(s=>s.guide+': '+s.why).join('; ')+')':'');})\
-.catch(x=>{e.target.placeholder='Guide channels could not be loaded ('+x+')';});});})();</script>";
+/// Puts the TV guide list on every row. A choice is saved as it is made, apart from the row's own
+/// Save, and what the Companion answers is shown under it.
+const GUIDE_PICK_SCRIPT: &str = concat!("<script>", include_str!("guide_pick.js"), r#"
+document.querySelectorAll('.channel-guide').forEach(box => {
+    const d = box.dataset;
+    const said = document.createElement('small');
+    said.setAttribute('role', 'status');
+    const draw = () => box.replaceChildren(box.firstElementChild, GuidePick.button({ name: d.name, current: d.guide, automatic: d.own, save }), said);
+    async function save(guide) {
+        said.className = ''; said.textContent = 'Saving…';
+        try {
+            const r = await fetch('ui/channel_guide', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ channelId: d.channel, guide }) });
+            const a = await r.json().catch(() => ({}));
+            if (!r.ok || a.ok === false) throw new Error(a.reason || 'the Companion answered HTTP ' + r.status);
+            d.guide = guide; draw(); said.textContent = a.message;
+        } catch (e) { said.className = 'bad'; said.textContent = 'Not saved: ' + e.message; }
+    }
+    draw();
+});</script>"#);
 
 /// Activity lines with the same words one after another, as one line with a count: five
 /// "Order saved" in a minute are one entry `×5`, timed at the newest.
@@ -1181,6 +1191,8 @@ mod tests {
             epg_programme_id: None,
             padding_before_ms: 0,
             padding_after_ms: 0,
+            programme_start_ms: None,
+            programme_end_ms: None,
         }, 100_000).unwrap();
         let html = render(&state.page_view(), true);
         assert!(html.contains("action=\"ui/dvr_delete\"") && html.contains("Cancel this scheduled recording?"));
@@ -1193,6 +1205,45 @@ mod tests {
         assert_eq!(send("http://evil.example").await.unwrap().status(), axum::http::StatusCode::FORBIDDEN);
         assert_eq!(send("http://ha.local:8765").await.unwrap().status(), axum::http::StatusCode::SEE_OTHER);
         assert!(state.dvr.get(&rec.id).is_none());
+    }
+
+    /// Page to television and back: the request goes to the television sealed, and the recording leaves the page
+    /// only when the television no longer lists it.
+    #[tokio::test]
+    async fn a_televisions_recording_is_deleted_by_the_television() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let dir = crate::household::TempDir::new();
+        let mut config = crate::state::test_config();
+        config.data_dir = dir.0.clone();
+        let state = std::sync::Arc::new(crate::state::test_state(config));
+        let session = crate::auth::Session { secret: [7; 32] };
+        let says = |body: serde_json::Value| {
+            let (state, session) = (state.clone(), session.clone());
+            async move {
+                let r = crate::box_recordings::report_route(axum::extract::State(state), axum::Extension(session), body.to_string().into()).await;
+                let sealed = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&companion_protocol::seal::open(&sealed, &[7; 32]).unwrap()).unwrap()
+            }
+        };
+        let row = serde_json::json!({ "id": "r1", "title": "Vera", "channel": "ITV3", "startMs": 1, "status": "finished", "place": "usb" });
+        assert_eq!(says(serde_json::json!({ "box": "a", "name": "Lounge", "signature": "1" })).await["list"], true);
+        says(serde_json::json!({ "box": "a", "name": "Lounge", "signature": "1", "rows": [row] })).await;
+        let app = crate::router(state.clone());
+        let send = |from: &'static str, form: &'static str| app.clone().oneshot(Request::builder().method("POST").uri("/ui/box_recording")
+            .header("host", "ha.local:8765").header("origin", "http://ha.local:8765")
+            .extension(axum::extract::ConnectInfo(from.parse::<std::net::SocketAddr>().unwrap()))
+            .body(Body::from(form)).unwrap());
+        assert_eq!(send("192.168.1.50:5000", "do=delete&id=r1").await.unwrap().status(), StatusCode::FORBIDDEN, "not from the network");
+        assert_eq!(send("127.0.0.1:8765", "do=delete&id=r1").await.unwrap().status(), StatusCode::SEE_OTHER);
+        assert_eq!(send("127.0.0.1:8765", "do=keep&id=r1").await.unwrap().status(), StatusCode::SEE_OTHER);
+        assert_eq!(send("127.0.0.1:8765", "do=keep&id=r1").await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(send("127.0.0.1:8765", "do=delete&id=r1").await.unwrap().status(), StatusCode::SEE_OTHER);
+        assert_eq!(says(serde_json::json!({ "box": "a", "name": "Lounge", "signature": "1" })).await["delete"], serde_json::json!(["r1"]));
+        assert!(render(&state.page_view(), true).contains("Being deleted"));
+        says(serde_json::json!({ "box": "a", "name": "Lounge", "signature": "2", "rows": [] })).await;
+        assert!(!render(&state.page_view(), true).contains("<strong>Vera</strong>"));
     }
 
     /// 25 Nov 2026: the owner's browser inside HA's panel sent Origin: null and no Sec-Fetch-Site.

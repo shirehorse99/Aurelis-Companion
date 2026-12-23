@@ -84,6 +84,9 @@ pub struct ChannelSummary {
     pub aurelis_category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sports_extra_group: Option<String>,
+    /// The guide channel the television matched by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epg_id: Option<String>,
     /// The television that last reported this channel, by name (set by the Companion).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_by: Option<String>,
@@ -720,6 +723,9 @@ pub struct LineupStore {
     /// Bumped on every write to either map; the served lineup is rebuilt when it moves.
     generation: AtomicU64,
     served: Mutex<Option<(u64, Arc<ServedLineup>)>>,
+    /// Told of every write, so a television waiting for one hears of it at once.
+    changed: tokio::sync::watch::Sender<()>,
+    closing: std::sync::atomic::AtomicBool,
     /// The household's order of countries (see [`ServedLineup::country_order`]).
     country_order: Mutex<Vec<String>>,
     /// The household's own categories and folders (see [`crate::household_groups`]).
@@ -987,6 +993,8 @@ impl LineupStore {
             channels,
             generation: AtomicU64::new(0),
             served: Mutex::new(None),
+            changed: tokio::sync::watch::Sender::new(()),
+            closing: std::sync::atomic::AtomicBool::new(false),
             country_order: Mutex::new(
                 std::fs::read(dir_for_order.join(COUNTRY_ORDER_FILE)).ok()
                     .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
@@ -1070,6 +1078,28 @@ impl LineupStore {
 
     fn invalidate_served(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.changed.send_replace(());
+    }
+
+    /// Returns when the lineup is no longer `etag`, or after `wait`, whichever is first: an edit made
+    /// on these pages is on the televisions a moment later, not at their next look (owner, 23 Dec
+    /// 2026: "any edits made need to implement immediately for checking").
+    pub async fn wait_for_change(&self, etag: &str, wait: std::time::Duration) {
+        let mut told = self.changed.subscribe();
+        let _ = tokio::time::timeout(wait, async {
+            while !self.closing.load(Ordering::SeqCst) && self.served_lineup().etag == etag {
+                if told.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Lets every waiting television go. The Companion cannot stop while one is waiting.
+    pub fn release_waiters(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.changed.send_replace(());
     }
 
     fn persist_overrides(&self, map: &HashMap<String, ChannelOverride>) -> Result<(), String> {
@@ -2304,24 +2334,43 @@ pub async fn handle_get_starter(State(state): State<Arc<AppState>>, session: Opt
     lineup_reply(session.as_ref().map(|s| &s.0), StatusCode::OK, body)
 }
 
+/// How many seconds a television will wait for a change, and in the answer how many it was given: a
+/// Companion before 0.2.62 sends none back, and the television goes on asking at intervals.
+const WAIT_HEADER: &str = "x-aurelis-wait";
+const MAX_WAIT_S: u64 = 25;
+
 pub async fn handle_get_overrides(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     session: Option<Extension<Session>>,
 ) -> Response {
-    let served = state.lineup.served_lineup();
-    let etag = served.etag.clone();
-    if let Some(dev_id) = headers.get("x-aurelis-device-id").and_then(|v| v.to_str().ok()) {
-        let dev_name = headers.get("x-aurelis-device-name").and_then(|v| v.to_str().ok());
-        state.record_device_lineup_sync(dev_id, dev_name, &etag);
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let seen = |etag: &str| {
+        if let Some(dev_id) = text("x-aurelis-device-id") {
+            state.record_device_lineup_sync(dev_id, text("x-aurelis-device-name"), etag);
+        }
+    };
+    let mut served = state.lineup.served_lineup();
+    seen(&served.etag);
+    let held = text("if-none-match");
+    let wait = text(WAIT_HEADER).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(MAX_WAIT_S);
+    if wait > 0 && held.is_some_and(|h| etag_matches(h, &served.etag)) {
+        state.lineup.wait_for_change(&served.etag, std::time::Duration::from_secs(wait)).await;
+        let now = state.lineup.served_lineup();
+        if now.etag != served.etag {
+            seen(&now.etag);
+        }
+        served = now;
     }
+    let etag = served.etag.clone();
 
     let quoted_etag = format!("\"{etag}\"");
-    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+    if let Some(inm) = held {
         if etag_matches(inm, &etag) {
             return Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, &quoted_etag)
+                .header(WAIT_HEADER, wait)
                 .body(axum::body::Body::empty())
                 .unwrap();
         }
@@ -2362,6 +2411,7 @@ pub async fn handle_get_overrides(
     if let Ok(val) = header::HeaderValue::from_str(&quoted_etag) {
         resp.headers_mut().insert(header::ETAG, val);
     }
+    resp.headers_mut().insert(WAIT_HEADER, header::HeaderValue::from(wait));
     resp
 }
 
@@ -3043,6 +3093,7 @@ mod tests {
         let store = LineupStore::new(dir.0.clone(), test_clock(1000));
 
         let ch = ChannelSummary {
+            epg_id: None,
             id: "ch_sky_sports".into(),
             name: "Sky Sports ME UK FHD".into(),
             original_name: None,
@@ -3098,6 +3149,7 @@ mod tests {
     #[test]
     fn a_tv_extra_channel_is_dialled_in_tv_extra() {
         let ch = ChannelSummary {
+            epg_id: None,
             id: "x".into(), name: "24/7: 30 Rock".into(), original_name: None, original_genre: None,
             genre: Some("24/7 MOVIES & SERIES".into()), country_code: Some("GB".into()), channel_number: Some(178),
             source_id: None, source_type: None, logo_url: None, hidden: None, updated_at_ms: 0,
@@ -3111,6 +3163,7 @@ mod tests {
         let dir = temp_test_dir();
         let store = LineupStore::new(dir.0.clone(), test_clock(1000));
         let ch = |id: &str| ChannelSummary {
+            epg_id: None,
             id: id.into(), name: id.into(), original_name: None, original_genre: None, genre: None,
             country_code: Some("GB".into()), channel_number: None, source_id: None, source_type: None,
             logo_url: None, hidden: None, updated_at_ms: 0, aurelis_category: None,
@@ -3130,6 +3183,7 @@ mod tests {
         let store = LineupStore::new(dir.0.clone(), test_clock(1000));
 
         let ch1 = ChannelSummary {
+            epg_id: None,
             id: "gb_bbc1".into(),
             name: "BBC One".into(),
             original_name: None,
@@ -3147,6 +3201,7 @@ mod tests {
             reported_by: None,
         };
         let ch2 = ChannelSummary {
+            epg_id: None,
             id: "gb_itv1".into(),
             name: "ITV1".into(),
             original_name: None,
@@ -3164,6 +3219,7 @@ mod tests {
             reported_by: None,
         };
         let ch3 = ChannelSummary {
+            epg_id: None,
             id: "us_nbc".into(),
             name: "NBC East".into(),
             original_name: None,
@@ -3688,6 +3744,41 @@ mod tests {
         assert_ne!(resp3.headers()[header::ETAG].to_str().unwrap(), etag1);
     }
 
+    /// An edit reaches a television that is waiting at once, and nothing waiting outlives the Companion.
+    #[tokio::test]
+    async fn a_waiting_television_hears_of_an_edit_at_once() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::time::{Duration, Instant};
+        use tower::ServiceExt;
+        let dir = temp_test_dir();
+        let mut config = crate::state::test_config();
+        config.data_dir = dir.0.clone();
+        let state = Arc::new(crate::state::test_state(config));
+        let app = crate::router(state.clone());
+        let ask = |etag: String, wait: &str| app.clone().oneshot(Request::builder().uri("/v1/lineup/overrides")
+            .header(header::IF_NONE_MATCH, etag).header(WAIT_HEADER, wait.to_string()).body(Body::empty()).unwrap());
+        let quoted = |state: &AppState| format!("\"{}\"", state.lineup.overrides_etag());
+
+        let begun = Instant::now();
+        let waiting = tokio::spawn(ask(quoted(&state), "20"));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!waiting.is_finished(), "nothing has changed yet");
+        state.lineup.set_override(serde_json::from_value(serde_json::json!({ "channelId": "ch1", "hidden": true })).unwrap()).unwrap();
+        let told = waiting.await.unwrap().unwrap();
+        assert_eq!(told.status(), StatusCode::OK);
+        assert!(begun.elapsed() < Duration::from_secs(5));
+
+        let quiet = ask(quoted(&state), "1").await.unwrap();
+        assert_eq!((quiet.status(), quiet.headers()[WAIT_HEADER].to_str().unwrap()), (StatusCode::NOT_MODIFIED, "1"));
+
+        let waiting = tokio::spawn(ask(quoted(&state), "20"));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        state.lineup.release_waiters();
+        assert_eq!(waiting.await.unwrap().unwrap().status(), StatusCode::NOT_MODIFIED);
+        assert!(begun.elapsed() < Duration::from_secs(10), "stopping does not wait for them");
+    }
+
     #[test]
     fn lineup_page_uses_shared_sports_datalist_and_windowed_pager() {
         use crate::state::{test_config, test_state};
@@ -3700,6 +3791,7 @@ mod tests {
         let mut channels = Vec::new();
         for i in 0..1200 {
             channels.push(ChannelSummary {
+                epg_id: None,
                 id: format!("ch_{i:04}"),
                 name: format!("Channel {i:04}"),
                 original_name: None,
@@ -4182,6 +4274,7 @@ mod tests {
         let dir = temp_test_dir();
         let store = LineupStore::new(dir.0.clone(), test_clock(1000));
         let ch = |id: &str, logo: &str| ChannelSummary {
+            epg_id: None,
             id: id.into(), name: id.into(), original_name: None, original_genre: None, genre: None,
             country_code: Some("GB".into()), channel_number: None, source_id: None, source_type: None,
             logo_url: Some(logo.into()), hidden: None, updated_at_ms: 0, aurelis_category: None,

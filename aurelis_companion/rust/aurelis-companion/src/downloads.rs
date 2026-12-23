@@ -87,6 +87,27 @@ pub struct Download {
     pub source: usize,
     #[serde(default)]
     pub url: usize,
+    /// What came of taking the adverts out. None: not looked at yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adverts: Option<Adverts>,
+}
+
+/// What was taken out of a finished download, or why nothing was.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Adverts {
+    /// Breaks taken from inside the programme.
+    pub breaks: u32,
+    /// How much went in all, and how much of that was before the programme and after it.
+    pub removed_ms: i64,
+    pub before_ms: i64,
+    pub after_ms: i64,
+    /// How long the file runs for now.
+    pub length_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// When to look again, for a reason that may pass; nought when this is the last word.
+    pub again_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,25 +160,36 @@ enum Ended {
     NoRoom(String),
 }
 
-/// Runs for as long as the Companion does, one programme at a time.
-pub async fn run(state: Arc<AppState>) {
+/// Picks up after a restart.
+fn pick_up(state: &Arc<AppState>) {
     // Nothing is being fetched yet, so whatever says it is was cut off by a restart.
     for e in state.dvr.list().into_iter().filter(|e| e.download.is_some() && e.status == RecordingStatus::Recording) {
+        if e.download.as_ref().is_some_and(|d| d.note.as_deref() == Some(TAKING_OUT)) {
+            eprintln!("download {}: the Companion restarted; its adverts are looked at again shortly", e.id);
+            state.dvr.finish_download(&e.id, RecordingStatus::Finished, None);
+            continue;
+        }
         eprintln!("download {}: the Companion restarted; carrying on", e.id);
         state.dvr.update_status(&e.id, RecordingStatus::Scheduled, None, None);
     }
+    state.dvr.clear_unfinished_cuts();
+}
+
+/// Runs for as long as the Companion does, one programme at a time.
+pub async fn run(state: Arc<AppState>) {
+    pick_up(&state);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        if !state.is_paused() {
-            step(&state).await;
+        if !state.is_paused() && !step(&state).await {
+            tidy_one(&state).await;
         }
     }
 }
 
-/// Fetches the first programme in the queue that a connection can be had for.
-async fn step(state: &Arc<AppState>) {
+/// Fetches the first programme in the queue that a connection can be had for. False: there was none.
+async fn step(state: &Arc<AppState>) -> bool {
     let now = state.wall_ms();
     let mut waiting: Vec<RecordingEntry> = state.dvr.list().into_iter()
         .filter(|e| e.status == RecordingStatus::Scheduled && e.download.as_ref().is_some_and(|d| d.retry_at_ms <= now))
@@ -165,10 +197,88 @@ async fn step(state: &Arc<AppState>) {
     waiting.sort_by_key(|e| e.created_at_ms);
     for entry in waiting {
         match borrow(state, &entry).await {
-            Ok((source, lease)) => return fetch(state, entry, source, lease).await,
+            Ok((source, lease)) => {
+                fetch(state, entry, source, lease).await;
+                return true;
+            }
             Err(why) => state.dvr.note_download(&entry.id, |d| d.note = Some(why.clone())),
         }
     }
+    false
+}
+
+/// What a download says of itself while its adverts are being taken out.
+pub const TAKING_OUT: &str = "taking the adverts out";
+/// How long to leave a file whose adverts could not be taken out for a reason that may pass.
+const LOOK_AGAIN_MS: i64 = 6 * 3_600_000;
+
+/// A download that finished before this could be done, or could not be done then: once each, when
+/// nobody has it open and nothing is being recorded that would want the disk.
+async fn tidy_one(state: &Arc<AppState>) {
+    let now = state.wall_ms();
+    let all = state.dvr.list();
+    if all.iter().any(|e| e.status == RecordingStatus::Recording) {
+        return;
+    }
+    let next = all.into_iter().find(|e| {
+        matches!(e.status, RecordingStatus::Finished | RecordingStatus::Partial)
+            && e.download.as_ref().is_some_and(|d| d.adverts.as_ref().is_none_or(|a| a.again_at_ms > 0 && a.again_at_ms <= now))
+            && !state.dvr.in_use(&e.id)
+    });
+    if let Some(entry) = next {
+        take_adverts_out(state, &entry.id).await;
+    }
+}
+
+/// Takes the adverts out of what `id` has on disk and writes down what came of it. The file is only
+/// changed for one that has been written whole, read back and found to be the right length.
+async fn take_adverts_out(state: &Arc<AppState>, id: &str) {
+    let Some(entry) = state.dvr.get(id) else { return };
+    let listed = entry.scheduled_end_ms - entry.scheduled_start_ms;
+    let path = state.dvr.file_path(id);
+    let new = path.with_extension(crate::dvr::CUT);
+    let began = Instant::now();
+    let came = match state.dvr.room_to_cut(id) {
+        Err(why) => Err((why, true)),
+        Ok(()) => {
+            let (dvr, watch, from, to) = (state.dvr.clone(), id.to_string(), path.clone(), new.clone());
+            let job = tokio::task::spawn_blocking(move || crate::adverts::tidy(&from, &to, listed, || {
+                // A television may be reading from the same disk.
+                std::thread::sleep(Duration::from_millis(10));
+                match dvr.get(&watch).map(|e| e.status) {
+                    None | Some(RecordingStatus::Cancelled) => Err("it was stopped".into()),
+                    _ => Ok(()),
+                }
+            }));
+            match job.await {
+                Ok(Ok(done)) => Ok(done),
+                Ok(Err(why)) => Err((why, false)),
+                Err(e) => Err((format!("looking for them failed: {e}"), false)),
+            }
+        }
+    };
+    let came = came.and_then(|done| if state.dvr.in_use(id) {
+        Err(("somebody is watching it".into(), true))
+    } else {
+        std::fs::rename(&new, &path).map(|_| done).map_err(|e| (format!("the new file could not be put in place: {e}"), true))
+    });
+    let secs = began.elapsed().as_secs_f64();
+    let adverts = match came {
+        Ok(done) => {
+            eprintln!(
+                "download {id}: adverts taken out in {secs:.0} s: {} breaks, {} s before the programme, {} s after it, {} min in all; it runs {} min now",
+                done.breaks, done.before / 1000, done.after / 1000, done.removed / 60_000, done.length / 60_000,
+            );
+            state.dvr.download_progress(id, done.bytes, done.length);
+            Adverts { breaks: done.breaks, removed_ms: done.removed, before_ms: done.before, after_ms: done.after, length_ms: done.length, ..Default::default() }
+        }
+        Err((why, may_pass)) => {
+            let _ = std::fs::remove_file(&new);
+            eprintln!("download {id}: adverts left in after {secs:.0} s: {why}");
+            Adverts { why: Some(why), again_at_ms: if may_pass { state.wall_ms() + LOOK_AGAIN_MS } else { 0 }, ..Default::default() }
+        }
+    };
+    state.dvr.note_download(id, |d| d.adverts = Some(adverts));
 }
 
 /// A spare connection for `entry`: the source and the lease, or who has them all.
@@ -257,7 +367,20 @@ async fn fetch(state: &Arc<AppState>, entry: RecordingEntry, source_index: usize
         }
     };
     state.tuner.give_back(&lease).await;
+    let whole = match &ended {
+        Ended::Whole(note) => Some(note.clone()),
+        _ => None,
+    };
     settle(state, &entry, source_index, ended, started.elapsed(), had);
+    if let Some(note) = whole {
+        state.dvr.note_download(&id, |d| d.note = Some(TAKING_OUT.into()));
+        take_adverts_out(state, &id).await;
+        if state.dvr.get(&id).is_some_and(|e| e.status == RecordingStatus::Cancelled) {
+            let _ = state.dvr.delete(&id);
+        } else {
+            state.dvr.finish_download(&id, RecordingStatus::Finished, note);
+        }
+    }
 }
 
 /// How long to leave it before asking again, or None when it has been asked for long enough.
@@ -266,7 +389,7 @@ fn next_wait(attempts: u32, unreachable: bool, asked_for_ms: i64) -> Option<i64>
         .or_else(|| (unreachable && asked_for_ms < KEEP_ASKING_MS).then_some(RETRY_WAITS_MS[RETRY_WAITS_MS.len() - 1]))
 }
 
-/// Writes down how it ended, or when to go on.
+/// Writes down how it ended, or when to go on. One that came whole is only finished once its adverts are out.
 fn settle(state: &Arc<AppState>, entry: &RecordingEntry, source: usize, ended: Ended, took: Duration, had_ms: i64) {
     let id = entry.id.as_str();
     let Some((bytes, job)) = state.dvr.get(id).and_then(|e| Some((e.bytes_written, e.download?))) else { return };
@@ -292,7 +415,7 @@ fn settle(state: &Arc<AppState>, entry: &RecordingEntry, source: usize, ended: E
     };
     let some = if got > 0 { RecordingStatus::Partial } else { RecordingStatus::Failed };
     match ended {
-        Ended::Whole(note) => state.dvr.finish_download(id, RecordingStatus::Finished, note),
+        Ended::Whole(_) => {}
         // One that has only just finished may still be being put away: the rest may come.
         Ended::Short(why) if state.wall_ms() < entry.scheduled_end_ms + ARCHIVE_SETTLES_MS && (job.attempts as usize) < RETRY_WAITS_MS.len() => {
             wait(why, state.wall_ms() + RETRY_WAITS_MS[job.attempts as usize], job.attempts + 1, source)

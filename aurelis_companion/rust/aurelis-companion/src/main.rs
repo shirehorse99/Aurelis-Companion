@@ -1,9 +1,12 @@
+mod adverts;
 mod ai_jobs;
 mod starter;
 mod guide_channels;
+mod guide_listings;
 mod ai_runner;
 mod ai_store;
 mod viewing;
+mod box_recordings;
 mod week_ahead;
 mod ai_failure;
 mod auth;
@@ -41,6 +44,8 @@ pub mod stream_relay;
 pub mod timeshift;
 pub mod stream_probe;
 pub mod transcode;
+pub mod ts_cut;
+pub mod ts_file;
 pub mod stage;
 pub mod tuner;
 pub mod homeassistant;
@@ -558,32 +563,16 @@ async fn ui_save_channel_override(
 /// changes" (or Enter in any field) saves every row on the page that was changed. Rows are
 /// retried while any save succeeds, so a chain of renumbers (A to 102 while B leaves 102)
 /// lands whatever order the rows were in; a straight swap still needs a spare number.
-/// Every guide channel the Companion holds, for the spreadsheet's per-channel "TV guide" box:
-/// `[{"id", "name", "guide"}]`. A guide that cannot be read is listed in `skipped` with why.
+/// Every guide channel the Companion holds, for the "TV guide" list on each channel, with what each
+/// one has ([`guide_listings::choices`]). A guide that cannot be read is in `skipped` with why.
 async fn ui_guide_channels(State(state): State<Arc<AppState>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Response {
     if !lineup_editor_request(peer, &headers) {
         return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "forbidden").into_response();
     }
-    let guides: Vec<(String, String, std::path::PathBuf)> = state.guides.all().into_iter()
-        .map(|(id, name)| {
-            let body = state.stores.guide.path_of(&guide_store::guide_key(&id));
-            let label = if name.trim().is_empty() { id.clone() } else { name };
-            (id, label, body)
-        })
-        .collect();
-    let built = tokio::task::spawn_blocking(move || {
-        let mut channels = Vec::new();
-        let mut skipped = Vec::new();
-        for (id, label, body) in guides {
-            match guide_channels::channels_of(&body) {
-                Ok(list) => channels.extend(list.into_iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "guide": label}))),
-                Err(why) => skipped.push(serde_json::json!({"guide": label, "why": why, "id": id})),
-            }
-        }
-        serde_json::json!({"channels": channels, "skipped": skipped})
-    })
-    .await
-    .unwrap_or_else(|e| serde_json::json!({"channels": [], "skipped": [{"guide": "all", "why": e.to_string()}]}));
+    let (guides, now) = (guide_listings::guides(&state), state.wall_ms());
+    let built = tokio::task::spawn_blocking(move || guide_listings::choices(&guides, now))
+        .await
+        .unwrap_or_else(|e| serde_json::json!({"channels": [], "skipped": [{"guide": "The list", "why": e.to_string()}]}));
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], built.to_string()).into_response()
 }
 
@@ -783,6 +772,37 @@ async fn ui_dvr_delete(
             state.push_job(&format!("dvr: could not remove '{}': {reason}", title.chars().take(80).collect::<String>()));
             return (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("Could not remove the recording: {reason}")).into_response();
         }
+    }
+    (StatusCode::SEE_OTHER, [(header::LOCATION, "../")], "").into_response()
+}
+
+/// The status page's Delete on a recording a television keeps, and Don't delete while it waits: same gate as Unpair.
+async fn ui_box_recording(
+    State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let plain = |status: StatusCode, text: String| (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response();
+    if !operator_request(peer, &headers) {
+        return plain(StatusCode::FORBIDDEN, "forbidden".into());
+    }
+    if let Err(resp) = check_same_origin(&headers) { return resp; }
+    let form = parse_form(&body);
+    let Some(id) = form.get("id").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return plain(StatusCode::BAD_REQUEST, "missing recording id".into());
+    };
+    match form.get("do").map(String::as_str) {
+        Some("delete") => match state.box_recordings.ask(id, true, state.wall_ms()) {
+            Ok(asked) => state.push_job(&format!("dvr: {} asked to delete '{}'", asked.televisions.join(", "), asked.title)),
+            Err(why) => return plain(StatusCode::NOT_FOUND, format!("Could not delete the recording: {why}")),
+        },
+        Some("keep") => {
+            if !state.box_recordings.take_back(id) {
+                return plain(StatusCode::CONFLICT, "Too late: the television has already deleted it.".into());
+            }
+        }
+        _ => return plain(StatusCode::BAD_REQUEST, "nothing was asked for".into()),
     }
     (StatusCode::SEE_OTHER, [(header::LOCATION, "../")], "").into_response()
 }
@@ -1222,6 +1242,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/guide/get", post(guide_store::get_route))
         .route("/v1/picture/get", post(picture_store::get_route))
         .route("/v1/broadcasters", post(broadcasters::route))
+        .route("/v1/guide_listings", post(guide_listings::route))
         .route(ai_jobs::PATH, post(ai_jobs::submit_route))
         .route("/v1/ai/jobs/:id", get(ai_jobs::get_route).delete(ai_jobs::delete_route))
         .route(bundle_store::PATH, put(bundle_store::put_route).get(bundle_store::get_route))
@@ -1238,6 +1259,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/dvr/series-rules/:id", axum::routing::delete(dvr::delete_series_rule_route))
         .route("/v1/dvr/recordings", get(dvr::list_route))
         .route("/v1/dvr/places", get(dvr::places_route))
+        .route("/v1/dvr/boxes/report", post(box_recordings::report_route))
+        .route("/v1/dvr/boxes/delete", post(box_recordings::delete_route))
         .route("/v1/dvr/recordings/:id", axum::routing::delete(dvr::delete_route))
         .route("/v1/dvr/recordings/:id/protect", post(dvr::protect_route))
         .route("/v1/stage/schedule", post(stage::schedule_route))
@@ -1320,6 +1343,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/ai-models", get(ai_models_view))
         .route("/sources", get(sources_ui::get))
         .route("/ui/guide_channels", get(ui_guide_channels))
+        .route("/ui/channel_guide", post(lineup_tv::post_channel_guide).layer(DefaultBodyLimit::max(4 * 1024)))
         .route("/ui/starter.json", get(ui_starter_download))
         .route("/ui/starter_save", post(ui_starter_save))
         .route("/ui/starter_load", post(ui_starter_load).layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
@@ -1339,6 +1363,7 @@ fn router(state: Arc<AppState>) -> Router {
         )
         .route("/ui/delete_channel_override", post(ui_delete_channel_override))
         .route("/ui/dvr_delete", post(ui_dvr_delete))
+        .route("/ui/box_recording", post(ui_box_recording))
         .route("/ui/tab", get(lineup_tv::get_tab))
         .route("/ui/tab_order", post(lineup_tv::post_order).layer(DefaultBodyLimit::max(1024 * 1024)))
         .route("/ui/tab_sort", post(lineup_tv::post_sort))
@@ -1637,8 +1662,12 @@ async fn main() {
         }
     };
     println!("listening on port {port}");
+    let closing = state.clone();
     let served = axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            closing.lineup.release_waiters();
+        })
         .await;
     if let Some(advert) = &advert {
         advert.stop();

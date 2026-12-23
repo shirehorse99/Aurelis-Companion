@@ -36,14 +36,21 @@ television boxes share work. It does six things:
 * **Keeps pictures, if you turn that on.** Posters and logos can be kept in one place for the whole
   household. This is **off by default**.
 
-It never fetches video streams, and nothing is built into it: no key, login or address. Everything
+It fetches video only to record, download or relay a programme for your own televisions, and nothing is built into it: no key, login or address. Everything
 it knows, a paired television told it.
 
 ## The Channels page
 
 Open the Companion from Home Assistant's side panel and choose **Channels** to arrange the guide
 for every television at once. The list on the left is the guide's groups, country by country; the
-group itself is shown in the order the televisions draw it. Every change saves at once.
+group itself is shown in the order the televisions draw it. Every change saves at once, and shows on
+the televisions that are switched on within a few seconds.
+
+* **A channel's TV guide.** Each channel has a list to choose its guide listing from, here and in the
+  Spreadsheet view. Type part of a name to search all the guides your household has; each listing
+  shows what is on now, so you can see whether it is the right one. **Automatic** goes back to the
+  one Aurelis finds by itself. A listing with nothing in it leaves the channel's automatic guide
+  showing, and says so.
 
 * **Your own categories.** **+ New category** adds a guide tab of its own, shown after the built-in
   ones on every television once it has a channel in it. Rename it with ✎ and delete it with ✕;
@@ -113,6 +120,21 @@ options. Pictures are kept in the Companion's own data folder unless you set **p
 a folder under `/share` or `/media`. On a machine whose storage is an SD card, pictures stay
 off unless you set a picture folder somewhere that is not the SD card.
 
+## Downloads and their adverts
+
+A programme chosen with **Download** on a television comes from your provider's archive just as it was
+broadcast. When it is all here, the Companion takes out the advert breaks and what came before and
+after the programme, then marks it finished. It takes a minute or two.
+
+It tells adverts by their sound: they are made to exact lengths with a short silence between them. It
+cuts only a run of these that cannot be chance, so a sponsor's clip or a trailer may stay in, and a
+programme with no such run is left as it came. A programme with Dolby sound keeps its adverts, because
+the Companion cannot read that. The Overview says what was done with each download, or why nothing was.
+The picture and sound that stay are not changed in any way.
+
+It needs as much free space as the download takes, for as long as it works. Recordings made as they were
+broadcast are not touched.
+
 ## Recording storage
 
 Recordings are kept in the Companion's own data folder. To record onto more places, add each
@@ -132,7 +154,7 @@ preferring the one with the most free space. A place that is missing, cannot be 
 under 2 GB left on its disk, or is at its limit is passed over. Just before a recording starts,
 its place is checked again, and it moves to another place if this one can no longer take it.
 If a place runs low while recording, the rest is written to another place with room; when the
-recording ends the pieces are joined into one file there. The Overview's **Where they are kept** lists every
+recording ends the pieces are joined into one file there. The Overview's **Where the Companion keeps its own** lists every
 place with its free space and recordings, and says why a place cannot be used.
 
 ## Disk use

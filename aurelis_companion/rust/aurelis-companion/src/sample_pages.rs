@@ -57,7 +57,9 @@ fn a_busy_house(state: &AppState) -> PageView {
     failed.failure_reason = Some("the provider could not be reached: error sending request: client error (Connect): tcp connect error: No route to host (os error 113)".into());
     let mut kept = recording(now, "e", "New: 24 Hours in Police Custody", "Channel 4", -900, 60, "finished", 1_865);
     kept.protected = true;
-    v.dvr_recordings = vec![fetching, waiting, partial, failed, kept, recording(now, "f", "Uncanny", "BBC 2 Wales", 840, 60, "scheduled", 0), recording(now, "g", "The Nine O'Clock Film", "Film4", -30, 110, "recording", 640)];
+    let mut cut = recording(now, "h", "New: Midsomer Murders", "ITV1", -900, 120, "finished", 5_310);
+    cut.download = serde_json::from_value(json!({ "gotMs": 93 * MIN, "adverts": { "breaks": 3, "removedMs": 32 * MIN, "beforeMs": 5 * MIN, "afterMs": 6 * MIN, "lengthMs": 93 * MIN } })).ok();
+    v.dvr_recordings = vec![fetching, waiting, partial, failed, kept, cut, recording(now, "f", "Uncanny", "BBC 2 Wales", 840, 60, "scheduled", 0), recording(now, "g", "The Nine O'Clock Film", "Film4", -30, 110, "recording", 640)];
     v.dvr_recordings.extend((0..6).map(|i| recording(now, &format!("x{i}"), "Vera", "ITV3", -1500 - i * 1440, 120, "finished", 2_900)));
     let place = |path: &str, own: bool, free: u64, used: u64, n: usize, problem: Option<&str>| RecordingPlace {
         path: path.into(), name: "x".into(), disk_total_mb: None, own, free_mb: Some(free), used_mb: used, limit_mb: None, recordings: n, problem: problem.map(Into::into),
@@ -91,14 +93,38 @@ fn a_busy_house(state: &AppState) -> PageView {
     v.broadcasters.radio_times = 31;
     v.broadcasters.fetched_ahead = 212;
     for (i, s) in v.broadcasters.sites.iter_mut().enumerate() {
-        s.programmes = [0, 48, 9, 1_204][i];
-        s.pictures = [0, 41, 9, 1_120][i];
+        s.programmes = [0, 48, 1_204, 163, 25][i];
+        s.pictures = [0, 41, 1_120, 163, 25][i];
         s.read_at = (i != 0).then_some(now - 12 * MIN);
         s.left_alone = (i == 0).then(|| (now + 190 * MIN, "HTTP 403: <html><body>Forbidden</body></html>".into()));
     }
+    let kept = |id: &str, title: &str, channel: &str, days: i64, place: &str, gb: u64| json!({
+        "id": id, "title": title, "channel": channel, "startMs": now - days * 1_440 * MIN, "status": if id == "u3" { "partial" } else { "finished" },
+        "bytes": gb << 30, "place": place, "folder": if place == "network" { Some("Recordings on nas") } else { None }, "keep": id == "u2",
+    });
+    let shared = [kept("n1", "New: Vera", "ITV3", 1, "network", 5), kept("n2", "The Repair Shop", "BBC One", 6, "network", 3)];
+    let own: Vec<_> = (1..9).map(|i| kept(&format!("u{i}"), ["Silo", "Shetland", "Grand Designs", "Inside the Factory"][i as usize % 4], "Channel 4", i * 3, "usb", 4)).collect();
+    v.box_recordings = vec![
+        crate::box_recordings::sample("Lounge", now - 20_000, json!([&shared[..], &own[..]].concat()), &["u1"], &[("u3", "the USB drive is not connected")]),
+        crate::box_recordings::sample("Bedroom", now - 200 * MIN, json!(shared), &[], &[]),
+    ];
     v.lineup_channels_count = 5_412;
     v.lineup_overrides_count = 318;
     v
+}
+
+/// An XMLTV time in UTC.
+fn xmltv_time(ms: i64) -> String {
+    let (days, secs) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}{:02}{:02}{:02} +0000", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
 #[tokio::test]
@@ -109,10 +135,25 @@ async fn writes_sample_pages() {
     let channels: Vec<_> = [("BBC One", "UK"), ("BBC Two", "UK"), ("ITV1", "UK"), ("Channel 4", "UK"), ("Sky Sports Main Event", "SPORT"), ("Darts 1", "SPORT_EXTRA"), ("Darts 2", "SPORT_EXTRA")]
         .iter()
         .enumerate()
-        .map(|(i, (name, group))| json!({ "id": format!("ch{i}"), "name": name, "countryCode": "GB", "aurelisCategory": group, "channelNumber": 101 + i, "sportsExtraGroup": if *group == "SPORT_EXTRA" { Some("Darts") } else { None } }))
+        .map(|(i, (name, group))| json!({ "id": format!("ch{i}"), "epgId": (i == 1).then_some("bbc2.uk"), "name": name, "countryCode": "GB", "aurelisCategory": group, "channelNumber": 101 + i, "sportsExtraGroup": if *group == "SPORT_EXTRA" { Some("Darts") } else { None } }))
         .collect();
     state.lineup.report_channels(serde_json::from_value(json!(channels)).unwrap()).unwrap();
     let busy = a_busy_house(&state);
+    let mut xml = String::from("<tv>");
+    for (id, name, titles) in [("bbc1.uk", "BBC One", ["Bargain Hunt", "BBC News at One"]), ("BBCOne.london", "BBC One London HD", ["Bargain Hunt", "BBC News at One"]), ("bbc2.uk", "BBC Two", ["Politics Live", "Impossible"]), ("itv1.uk", "ITV1", ["This Morning", "Loose Women"]), ("c4.uk", "Channel 4", ["Countdown", "A Place in the Sun"])] {
+        xml.push_str(&format!("<channel id=\"{id}\"><display-name>{name}</display-name></channel>"));
+        for (i, title) in titles.iter().enumerate() {
+            let from = state.wall_ms() + (i as i64 * 60 - 20) * MIN;
+            xml.push_str(&format!("<programme channel=\"{id}\" start=\"{}\" stop=\"{}\"><title>{title}</title></programme>", xmltv_time(from), xmltv_time(from + 60 * MIN)));
+        }
+    }
+    xml.push_str("<channel id=\"empty.uk\"><display-name>BBC One Wales</display-name></channel>");
+    for i in 0..200 { xml.push_str(&format!("<channel id=\"x{i}.uk\"><display-name>Shopping {i}</display-name></channel>")); }
+    xml.push_str("</tv>");
+    state.lineup.set_override(serde_json::from_value(json!({ "channelId": "ch2", "epgId": "itv1.uk" })).unwrap()).unwrap();
+    state.lineup.set_override(serde_json::from_value(json!({ "channelId": "ch3", "epgId": "empty.uk" })).unwrap()).unwrap();
+    crate::guide_listings::tests::hold_guide(&state, "src-1", "Example TV", &xml).await;
+    let guide_list = crate::guide_listings::choices(&crate::guide_listings::guides(&state), state.wall_ms()).to_string();
     let new = test_state(test_config());
     new.set_pairing(false, None, Some("ABCD2345".into()));
     let table = ChannelQuery::default();
@@ -131,4 +172,6 @@ async fn writes_sample_pages() {
     for (name, html) in pages {
         std::fs::write(folder.join(name), html).unwrap();
     }
+    std::fs::create_dir_all(folder.join("ui")).unwrap();
+    std::fs::write(folder.join("ui/guide_channels"), guide_list).unwrap();
 }

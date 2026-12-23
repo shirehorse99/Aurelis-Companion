@@ -94,6 +94,12 @@ pub struct RecordingEntry {
     /// nothing that goes by the clock may act on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download: Option<crate::downloads::Download>,
+    /// The programme's own times, without the minutes recorded either side: what a guide marks, and
+    /// where a finished file's programme should begin and end. Absent from bookings made before 0.2.62.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programme_start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programme_end_ms: Option<i64>,
 }
 
 /// Conflict resolution strategy for overlapping recordings
@@ -258,6 +264,10 @@ pub struct ScheduleRequest {
     pub padding_after_ms: i64,
     #[serde(default)]
     pub epg_programme_id: Option<String>,
+    #[serde(default)]
+    pub programme_start_ms: Option<i64>,
+    #[serde(default)]
+    pub programme_end_ms: Option<i64>,
 }
 
 /// External Scheduler API request/response types
@@ -449,6 +459,8 @@ pub struct DvrStore {
     gate: tokio::sync::Mutex<()>,
     wall: WallClock,
     total_bytes: AtomicU64,
+    /// Who has a recording's file open, and when it was last asked for.
+    readers: Mutex<HashMap<String, (std::sync::Weak<()>, i64)>>,
     event_callback: Mutex<Option<RecordingEventCallback>>,
 }
 
@@ -507,6 +519,7 @@ impl DvrStore {
             gate: tokio::sync::Mutex::new(()),
             wall,
             total_bytes: AtomicU64::new(total_bytes),
+            readers: Mutex::new(HashMap::new()),
             event_callback: Mutex::new(None),
         })
     }
@@ -624,6 +637,8 @@ impl DvrStore {
             episode_title: None,
             programme_year: None,
             location: location.clone(),
+            programme_start_ms: req.programme_start_ms.filter(|t| (req.start_ms..req.end_ms).contains(t)),
+            programme_end_ms: req.programme_end_ms.filter(|t| *t > req.start_ms && *t <= req.end_ms),
             download: None,
         };
 
@@ -726,6 +741,8 @@ impl DvrStore {
             programme_year: None,
             location: location.clone(),
             download: None,
+            programme_start_ms: None,
+            programme_end_ms: None,
         };
 
         lock.insert(id, entry.clone());
@@ -1479,8 +1496,10 @@ impl DvrStore {
             programme_year: None,
             location,
             download: Some(crate::downloads::Download {
-                sources: req.sources, got_ms: 0, note: None, retry_at_ms: 0, attempts: 0, source: 0, url: 0,
+                sources: req.sources, got_ms: 0, note: None, retry_at_ms: 0, attempts: 0, source: 0, url: 0, adverts: None,
             }),
+            programme_start_ms: Some(req.start_ms),
+            programme_end_ms: Some(req.end_ms),
         };
         let mut lock = self.lock();
         lock.insert(id, entry.clone());
@@ -1515,6 +1534,44 @@ impl DvrStore {
             e.location = location;
         }
         Ok(())
+    }
+
+    /// Whether there is room beside a finished file for the one that will take its place.
+    pub fn room_to_cut(&self, id: &str) -> Result<(), String> {
+        let size = std::fs::metadata(self.file_path(id)).map_err(|e| format!("its file could not be found: {e}"))?.len() / (1024 * 1024);
+        let dir = self.place_dir(id);
+        let spare = self.places().iter().find(|p| Path::new(&p.path) == dir)
+            .map_or(0, |p| p.free_mb.unwrap_or(0).saturating_sub(if p.own { DOWNLOAD_SPARE_MB } else { 0 }));
+        if spare < size {
+            return Err(format!("not enough room to make the new file: it needs {:.1} GB and there is {:.1} GB to spare", size as f64 / 1024.0, spare as f64 / 1024.0));
+        }
+        Ok(())
+    }
+
+    /// Files left half written by a restart.
+    pub fn clear_unfinished_cuts(&self) {
+        for dir in std::iter::once(&self.files_dir).chain(self.places.iter()) {
+            for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if file.path().extension().is_some_and(|e| e == CUT) {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
+    }
+
+    /// Held by whoever is being sent a recording, for as long as they are.
+    pub fn reading(&self, id: &str) -> Arc<()> {
+        let mut readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        let held = readers.get(id).and_then(|r| r.0.upgrade()).unwrap_or_default();
+        readers.insert(id.to_string(), (Arc::downgrade(&held), (self.wall)()));
+        held
+    }
+
+    /// Whether somebody is watching a recording: being sent it now, or in the last quarter of an hour,
+    /// since a player that is paused asks for nothing.
+    pub fn in_use(&self, id: &str) -> bool {
+        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers.get(id).is_some_and(|(held, at)| held.strong_count() > 0 || (self.wall)() - at < 15 * 60_000)
     }
 
     /// Changes what is known of a download, writing it down only when it changed.
@@ -1732,6 +1789,8 @@ impl DvrStore {
             programme_year: req.programme_year,
             location: location.clone(),
             download: None,
+            programme_start_ms: None,
+            programme_end_ms: None,
         };
 
         lock.insert(id, entry.clone());
@@ -1918,6 +1977,8 @@ const ESTIMATE_MB_PER_HOUR: i64 = 4096;
 /// What a download leaves free in the Companion's own folder, over the 2 GB floor already taken off:
 /// together they are the 5 GB below which the oldest recordings are deleted.
 const DOWNLOAD_SPARE_MB: u64 = 3072;
+/// The ending of a file being written to take a finished one's place, without its adverts.
+pub const CUT: &str = "cut";
 
 fn expected_mb(from_ms: i64, to_ms: i64) -> u64 {
     ((to_ms - from_ms).max(0) * ESTIMATE_MB_PER_HOUR / 3_600_000) as u64
@@ -2440,7 +2501,7 @@ pub async fn stream_route(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
 
-            let stream = ReaderStream::new(file.take(length));
+            let stream = held_open(ReaderStream::new(file.take(length)), state.dvr.reading(&id));
             let content_range = format!("bytes {start}-{end}/{total_len}");
 
             return (
@@ -2466,7 +2527,7 @@ pub async fn stream_route(
     }
 
     // Full body stream
-    let stream = ReaderStream::new(file);
+    let stream = held_open(ReaderStream::new(file), state.dvr.reading(&id));
     (
         StatusCode::OK,
         [
@@ -2477,6 +2538,14 @@ pub async fn stream_route(
         Body::from_stream(stream),
     )
         .into_response()
+}
+
+/// The bytes of `stream`, with `held` let go only when the last of them has been sent.
+fn held_open<S: futures_util::Stream>(stream: S, held: Arc<()>) -> impl futures_util::Stream<Item = S::Item> {
+    futures_util::StreamExt::map(stream, move |bytes| {
+        let _ = &held;
+        bytes
+    })
 }
 
 fn parse_range_spec(spec: &str, total: u64) -> Option<(u64, u64)> {
@@ -2538,7 +2607,7 @@ mod tests {
         ScheduleRequest {
             channel_id: "bbc1".into(), channel_name: "BBC One".into(), title: title.into(), description: None,
             stream_url: "http://iptv/bbc1.ts".into(), start_ms: 2_000_000, end_ms: 3_000_000,
-            device_name: "Living Room TV".into(), epg_programme_id: None, padding_before_ms: 0, padding_after_ms: 0,
+            device_name: "Living Room TV".into(), epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, padding_before_ms: 0, padding_after_ms: 0,
         }
     }
 
@@ -2645,7 +2714,7 @@ mod tests {
             start_ms: 2_000_000,
             end_ms: 1_500_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2662,7 +2731,7 @@ mod tests {
             start_ms: 1_100_000,
             end_ms: 1_200_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2680,7 +2749,7 @@ mod tests {
             start_ms: 1_150_000,
             end_ms: 1_250_000,
             device_name: "Bedroom TV".into(),
-            epg_programme_id: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2697,7 +2766,7 @@ mod tests {
             start_ms: 1_200_000,
             end_ms: 1_300_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2714,7 +2783,7 @@ mod tests {
             start_ms: 1_150_000,
             end_ms: 1_250_000,
             device_name: "Bedroom TV".into(),
-            epg_programme_id: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2735,7 +2804,7 @@ mod tests {
             start_ms: 1_100_000,
             end_ms: 1_200_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2760,7 +2829,7 @@ mod tests {
             start_ms: 1_500_000,
             end_ms: 1_600_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2823,7 +2892,7 @@ mod tests {
                 start_ms: 1_000_000 + i * 100_000,
                 end_ms: 1_000_000 + i * 100_000 + 50_000,
                 device_name: "TV".into(),
-                epg_programme_id: None,
+                epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
                 padding_before_ms: 0,
                 padding_after_ms: 0,
             };
@@ -2988,7 +3057,7 @@ mod tests {
             start_ms: now,
             end_ms: now + 24_000,
             device_name: "test".into(),
-            epg_programme_id: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
             padding_before_ms: 0,
             padding_after_ms: 0,
         }, 100_000).unwrap();

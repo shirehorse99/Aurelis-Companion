@@ -2,8 +2,8 @@
 //!
 //! Channel names and titles leave as the site prints them. The televisions already know that "TNT Sports 1
 //! (UK)" and "TNTSports1 HD" are one channel; a second copy of that knowledge here would drift from theirs.
-//! The Kotlin originals (`TntSchedulePage`, `PremierSportsPages`, `SkySportsPage`) still serve a home with
-//! no Companion, and both sides are tested against the same saved pages.
+//! The Kotlin originals (`PremierSportsPages`, `SkySportsPage`) still serve a home with no Companion, and both
+//! sides are tested against the same saved pages. TNT Sports is read by the televisions only (`TntSchedulePage`).
 
 use chrono::{DateTime, Datelike, Days, NaiveDate, Weekday};
 use regex::Regex;
@@ -54,57 +54,6 @@ fn ms(text: &str) -> Option<i64> {
 fn between<'a>(text: &'a str, lead: &str, end: char) -> Option<&'a str> {
     let from = text.find(lead)? + lead.len();
     Some(&text[from..from + text[from..].find(end)?])
-}
-
-// ---- TNT Sports ----------------------------------------------------------------------------------
-
-/// The programmes sit in the page as JSON inside a script's string, so every quotation mark has a
-/// backslash before it; each is cut out by its marker and read by itself.
-pub fn tnt(page: &str) -> Channels {
-    let mut names = HashMap::new();
-    each(page, r#"\"_type\":\"Channel\""#, |o| {
-        if let (Some(id), Some(name)) = (field(o, "id"), field(o, "name")) {
-            names.insert(id, name);
-        }
-    });
-    let mut out = Channels::new();
-    each(page, r#"\"_type\":\"Program\""#, |o| {
-        let row = (|| {
-            let channel = names.get(&field(o, "channelId")?)?;
-            let (start, end) = (ms(&field(o, "startTime")?)?, ms(&field(o, "endTime")?)?);
-            let picture = after(o, r#""pictureFormatIds":[""#).filter(|p| p.starts_with("http"))?;
-            let title = [field(o, "title"), field(o, "subtitle")].into_iter().flatten().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join(" ");
-            (!title.is_empty()).then(|| (channel.clone(), own(start, end, title, picture)))
-        })();
-        if let Some((channel, row)) = row {
-            out.entry(channel).or_default().push(row);
-        }
-    });
-    out
-}
-
-/// Longer than any programme's own fields, shorter than two of them.
-const SPAN: usize = 2_400;
-
-fn each(page: &str, marker: &str, mut read: impl FnMut(&str)) {
-    let bytes = page.as_bytes();
-    let mut at = page.find(marker);
-    while let Some(from) = at {
-        let next = page[from + marker.len()..].find(marker).map(|n| from + marker.len() + n);
-        let end = page.len().min(from + SPAN).min(next.unwrap_or(page.len()));
-        read(&String::from_utf8_lossy(&bytes[from..end]).replace("\\\"", "\""));
-        at = next;
-    }
-}
-
-fn field(text: &str, name: &str) -> Option<String> {
-    after(text, &format!("\"{name}\":\""))
-}
-
-fn after(text: &str, lead: &str) -> Option<String> {
-    let raw = between(text, lead, '"')?;
-    // What is left escaped is a letter's code ("\\u0026"), written twice over like the marks were.
-    Some(if raw.contains('\\') { serde_json::from_str(&format!("\"{}\"", raw.replace("\\\\", "\\"))).unwrap_or_else(|_| raw.to_string()) } else { raw.to_string() })
 }
 
 // ---- Premier Sports ------------------------------------------------------------------------------
@@ -318,12 +267,72 @@ pub fn radio_times_picture(body: &str) -> Result<String, String> {
     Ok(v["image"]["url"].as_str().filter(|u| u.starts_with("http")).unwrap_or("").to_string())
 }
 
+// ---- DAZN ----------------------------------------------------------------------------------------
+
+/// One match and the picture drawn of it: when it starts, then the sport, the competition and the title as the site
+/// prints them, the picture, and the site. Whose match it is, the televisions work out: they know every way a side is written.
+pub type Meeting = (i64, String, String, String, String, String);
+
+const DAZN_PICTURE: &str = "https://image.discovery.indazn.com/eu/v3/eu/none";
+
+/// The matches of one day. DAZN lists events and names no channel.
+pub fn dazn(body: &str) -> Result<Vec<Meeting>, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("the day is not JSON: {e}"))?;
+    let tiles = v["Tiles"].as_array().ok_or("the day has no list of events")?;
+    let mut out: Vec<Meeting> = Vec::new();
+    for t in tiles {
+        let text = |v: &Value| v["Title"].as_str().unwrap_or("").trim().to_string();
+        let (title, sport, id) = (text(t), text(&t["Sport"]), t["Image"]["Id"].as_str().unwrap_or(""));
+        let Some(start) = t["Start"].as_str().and_then(ms) else { continue };
+        if ![" vs. ", " v ", " @ "].iter().any(|by| title.contains(by)) || sport.is_empty() || sport == "Live TV" {
+            continue;
+        }
+        if id.is_empty() || id.len() > 120 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            continue;
+        }
+        // The same match is listed once for each side's own commentary.
+        if !out.iter().any(|m| m.0 == start && m.1 == sport && m.3 == title) {
+            out.push((start, sport, text(&t["Competition"]), title, format!("{DAZN_PICTURE}/{id}/fill/none/top/none/80/640/360/jpg/image"), "DAZN".to_string()));
+        }
+    }
+    Ok(out)
+}
+
+// ---- HBO Max -------------------------------------------------------------------------------------
+
+const HBO_PICTURE: &str = "https://beam-images.warnermediacdn.com/";
+
+/// The week ahead on TNT Sports, as HBO Max streams it: matches, and races and meetings that have no two sides.
+/// "Aston Villa - Leeds United" is written with a dash there, and leaves here with a "v".
+pub fn hbo_max(html: &str) -> Result<Vec<Meeting>, String> {
+    let data = between(html, r#"<script id="__NEXT_DATA__" type="application/json">"#, '<').ok_or("the page holds no data this could read")?;
+    let v: Value = serde_json::from_str(data).map_err(|e| format!("the page's data is not JSON: {e}"))?;
+    let shelves = v["props"]["pageProps"]["mappedData"].as_object().ok_or("the page's data has no shelves")?;
+    let mut out: Vec<Meeting> = Vec::new();
+    for e in shelves.values().filter_map(|s| s["items"].as_array()).flatten().filter(|e| e["__typename"] == "Event") {
+        let (Some(start), Some(title), Some(sport), Some(picture)) =
+            (e["scheduleDates"]["startDate"].as_str().and_then(ms), e["title"]["full"].as_str(), e["sport"].as_str(), e["images"]["default"].as_str())
+        else { continue };
+        if !picture.starts_with(HBO_PICTURE) {
+            continue;
+        }
+        let title = if title.contains('|') { title.trim().to_string() } else { title.trim().replacen(" - ", " v ", 1) };
+        if !out.iter().any(|m| m.0 == start && m.3 == title) {
+            let by = if picture.contains('?') { '&' } else { '?' };
+            out.push((start, sport.to_string(), e["league"].as_str().unwrap_or("").to_string(), title, format!("{picture}{by}w=768"), "HBO Max".to_string()));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
 
+    pub const DAZN: &str = include_str!("../../../core/data/src/test/resources/broadcasters/dazn_2026-12-23.txt");
+    pub const HBO_MAX: &str = include_str!("../../../core/data/src/test/resources/broadcasters/hbo_max_2026-12-23.txt");
+
     // The very pages the televisions' parsers are tested on.
-    pub const TNT: &str = include_str!("../../../core/data/src/test/resources/broadcasters/tnt_schedule_2026-12-22.txt");
     pub const PREMIER_GUIDE: &str = include_str!("../../../core/data/src/test/resources/broadcasters/premier_guide_2026-12-22.txt");
     pub const PREMIER_MATCHES: &str = include_str!("../../../core/data/src/test/resources/broadcasters/premier_sports_2026-12-22.txt");
     pub const SKY: &str = include_str!("../../../core/data/src/test/resources/broadcasters/sky_sports_2026-12-22.txt");
@@ -345,13 +354,26 @@ pub mod tests {
     }
 
     #[test]
-    fn tnt_gives_each_programme_its_own_photograph() {
-        let read = tnt(TNT);
-        assert_eq!(read.keys().map(String::as_str).collect::<Vec<_>>(), ["TNT Sports 2", "TNT Sports 4"]);
-        let ski = &read["TNT Sports 4"][0];
-        assert_eq!(ski.start, utc("2026-12-22T09:00:00Z"));
-        assert!(ski.title.starts_with("Saint Moritz | Women's Super-G | Highlights"), "{}", ski.title);
-        assert_eq!(ski.picture.as_deref(), Some("https://i.eurosport.com/taiga/v2/Program/31850379/504/2/1/31850379_16:9.jpg?date=20261218103322"));
+    fn dazn_gives_each_match_once_as_the_site_prints_it() {
+        let found = dazn(DAZN).unwrap();
+        let of = |sport: &str| found.iter().filter(|m| m.1 == sport).map(|m| m.3.as_str()).collect::<Vec<_>>();
+        assert_eq!(of("Ice Hockey"), ["Devils @ Rangers", "Blues @ Lightning"]);
+        assert_eq!(of("Basketball"), ["Malaga vs. Juventus"], "the sport is what tells it from a football match");
+        assert!(of("Live TV").is_empty(), "a channel that never ends is not a match");
+        assert!(found.iter().all(|m| m.0 >= utc("2026-12-23T00:00:00Z") && m.4.starts_with("https://image.discovery.indazn.com/eu/v3/eu/none/") && m.4.ends_with("/640/360/jpg/image")));
+        assert!(dazn("<html>").is_err());
+        assert!(dazn(r#"{"Tiles":[{"Title":"A vs. B","Start":"2026-12-23T12:00:00Z","Sport":{"Title":"Football"},"Image":{"Id":"../../x"}}]}"#).unwrap().is_empty(), "an address is never made out of anything odd");
+    }
+
+    #[test]
+    fn hbo_max_gives_tnt_sports_week_ahead_with_its_pictures() {
+        let found = hbo_max(HBO_MAX).unwrap();
+        let villa = &found[0];
+        assert_eq!((villa.0, villa.1.as_str(), villa.2.as_str(), villa.3.as_str()), (utc("2026-12-26T11:00:00Z"), "Football", "Premier League", "Aston Villa v Leeds United"));
+        assert!(villa.4.starts_with(HBO_PICTURE) && villa.4.ends_with("&w=768"), "the site's own copies are 4K");
+        assert!(found.iter().any(|m| m.3 == "Bormio | Men's Downhill" && m.1 == "Alpine Skiing"));
+        assert!(found.iter().all(|m| !m.3.to_lowercase().contains("reload")), "what fills the time between has no sport and no picture of its own");
+        assert!(hbo_max("<html></html>").is_err());
     }
 
     #[test]

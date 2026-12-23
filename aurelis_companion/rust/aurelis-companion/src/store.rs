@@ -95,6 +95,18 @@ pub fn artefact_path(blob: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// What is made from a guide and kept beside it: the parsed guide, what that holds, and its channel names.
+const BESIDE: [&str; 5] = ["parsed.gz", "parsed.gz.tmp", "parsed.gz.held.json", "parsed.gz.held.tmp", "channels.json"];
+
+fn made_from(blob: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    BESIDE.iter().map(|ending| {
+        let mut name = blob.as_os_str().to_owned();
+        name.push(".");
+        name.push(ending);
+        PathBuf::from(name)
+    })
+}
+
 /// A put that was not done, and why, with the figures.
 #[derive(Debug, PartialEq, Clone)]
 pub struct StoreRefusal {
@@ -375,7 +387,9 @@ impl Budget {
             if self.lock().maps[v.kind.idx()].contains_key(&v.hash) {
                 continue; // stored again: the file at this path is the new one
             }
-            let _ = tokio::fs::remove_file(artefact_path(&v.path)).await;
+            for beside in made_from(&v.path) {
+                let _ = tokio::fs::remove_file(beside).await;
+            }
             match tokio::fs::remove_file(&v.path).await {
                 Ok(()) => eprintln!("{} store: evicted {} ({} bytes) to make room", v.kind.name(), &v.hash[..12], v.size),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -625,7 +639,7 @@ impl BlobStore {
                         if let Ok(files) = std::fs::read_dir(&path) {
                             for f in files.flatten() {
                                 let fname = f.file_name().to_string_lossy().to_string();
-                                let owner = fname.strip_suffix(".parsed.gz").or_else(|| fname.strip_suffix(".parsed.gz.tmp")).unwrap_or(&fname);
+                                let owner = fname.split_once('.').filter(|(_, rest)| BESIDE.contains(rest)).map_or(fname.as_str(), |(owner, _)| owner);
                                 if is_hash(owner) && !seen.contains(owner) {
                                     match std::fs::remove_file(f.path()) {
                                         Ok(()) => eprintln!("{name} store: deleted {} (no index entry names it)", &fname[..12]),
@@ -641,7 +655,9 @@ impl BlobStore {
         }
         let victims = budget.register(kind, dir, loaded);
         for v in victims {
-            let _ = std::fs::remove_file(artefact_path(&v.path));
+            for beside in made_from(&v.path) {
+                let _ = std::fs::remove_file(beside);
+            }
             match std::fs::remove_file(&v.path) {
                 Ok(()) => eprintln!("{} store: evicted {} ({} bytes) at start: over the budget", v.kind.name(), &v.hash[..12], v.size),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
