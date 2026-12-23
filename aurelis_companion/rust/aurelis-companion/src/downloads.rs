@@ -40,6 +40,10 @@ const GENTLE_BYTES_PER_CHECK: u64 = 5 * 1024 * 1024 / 4;
 const DROP_WAITS_MS: &[u64] = if cfg!(test) { &[10, 10, 10] } else { &[3_000, 10_000, 20_000] };
 /// Waits before a programme nobody would send is asked for again.
 const RETRY_WAITS_MS: &[i64] = &[2 * 60_000, 10 * 60_000, 30 * 60_000, 60 * 60_000];
+/// A provider whose server is down still has the programme, and holds it for days, so it is asked every
+/// hour for a day. Giving up after the waits above lost a download to one night's outage (23 Dec 2026).
+const UNREACHABLE: &str = "the provider's server is not answering";
+const KEEP_ASKING_MS: i64 = 24 * 3_600_000;
 /// A programme this close to its full length is whole: guides round, and archives start on a key frame.
 const SHORT_BY_MS: i64 = 90_000;
 /// How long after a programme ends "not there" may only mean "not there yet".
@@ -254,6 +258,12 @@ async fn fetch(state: &Arc<AppState>, entry: RecordingEntry, source_index: usize
     settle(state, &entry, source_index, ended, started.elapsed(), had);
 }
 
+/// How long to leave it before asking again, or None when it has been asked for long enough.
+fn next_wait(attempts: u32, unreachable: bool, asked_for_ms: i64) -> Option<i64> {
+    RETRY_WAITS_MS.get(attempts as usize).copied()
+        .or_else(|| (unreachable && asked_for_ms < KEEP_ASKING_MS).then_some(RETRY_WAITS_MS[RETRY_WAITS_MS.len() - 1]))
+}
+
 /// Writes down how it ended, or when to go on.
 fn settle(state: &Arc<AppState>, entry: &RecordingEntry, source: usize, ended: Ended, took: Duration, had_ms: i64) {
     let id = entry.id.as_str();
@@ -291,7 +301,7 @@ fn settle(state: &Arc<AppState>, entry: &RecordingEntry, source: usize, ended: E
         Ended::NotHere(why) | Ended::Dropped(why) => {
             let now = state.wall_ms();
             let missing = why.contains("HTTP 404") && now > entry.scheduled_end_ms + ARCHIVE_SETTLES_MS;
-            match RETRY_WAITS_MS.get(job.attempts as usize) {
+            match next_wait(job.attempts, why == UNREACHABLE, now - entry.created_at_ms) {
                 Some(ms) if !missing => wait(why, now + ms, job.attempts + 1, if got > 0 { source } else { 0 }),
                 _ => state.dvr.finish_download(id, some, Some(why)),
             }
@@ -342,7 +352,11 @@ async fn pull(state: &Arc<AppState>, entry: &RecordingEntry, source: &Source, ur
     }
     let reply = match request.send().await {
         Ok(r) => r,
-        Err(e) => return Ended::Dropped(format!("the provider could not be reached: {}", crate::guide_store::describe_err(e))),
+        Err(e) => {
+            let (down, why) = (e.is_connect(), crate::guide_store::describe_err(e));
+            eprintln!("download {id}: the provider could not be reached: {why}");
+            return Ended::Dropped(if down { UNREACHABLE.into() } else { "the provider did not reply".into() });
+        }
     };
     let status = reply.status();
     if status == StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {

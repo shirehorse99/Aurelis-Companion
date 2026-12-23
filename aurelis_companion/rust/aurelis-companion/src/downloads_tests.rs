@@ -298,6 +298,28 @@ async fn a_refusal_is_tried_again_later_and_not_for_ever() {
 }
 
 #[tokio::test]
+async fn a_provider_that_is_down_is_asked_all_day() {
+    let house = house();
+    // A port nothing listens on.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut down = source("a", &provider(vec![], Manner::Gone).await, 1);
+    down.urls = vec![format!("http://127.0.0.1:{port}/timeshift/user/pass/5/x/1.ts")];
+    let asked = house.ask(vec![down]).unwrap();
+    for _ in 0..RETRY_WAITS_MS.len() + 3 {
+        house.state.dvr.note_download(&asked.id, |d| d.retry_at_ms = 0);
+        step(&house.state).await;
+    }
+    let waiting = house.now(&asked.id);
+    assert_eq!(waiting.status, RecordingStatus::Scheduled);
+    assert_eq!(waiting.download.unwrap().note.as_deref(), Some("the provider's server is not answering"));
+
+    let hour = 3_600_000;
+    assert_eq!(next_wait(4, true, 23 * hour), Some(hour));
+    assert_eq!(next_wait(27, true, 24 * hour), None, "a day is long enough");
+    assert_eq!(next_wait(4, false, 2 * hour), None, "a provider that refuses is not pestered");
+}
+
+#[tokio::test]
 async fn cancelling_takes_the_file_away() {
     let house = house();
     let p = provider(television(10 * MIN), Manner::Slowly).await;

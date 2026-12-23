@@ -2,6 +2,12 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.59 — 23 Dec 2026
+
+- A download keeps trying for a day, once an hour, when your provider's server is down. It gave up after two
+  hours, which one bad night was enough to use up.
+- What a waiting download says is in plain words: "the provider's server is not answering".
+
 ## 0.2.58 — 22 Dec 2026
 
 - **Downloads.** "Download" on a finished programme on a television fetches the whole of it from your
