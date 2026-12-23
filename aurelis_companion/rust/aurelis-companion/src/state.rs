@@ -47,8 +47,8 @@ pub struct DeviceStatus {
 pub const JOB_LINES_KEPT: usize = 50;
 const FLASH_NOTICES_KEPT: usize = 32;
 const FLASH_TTL_MS: i64 = 5 * 60 * 1000;
-/// AI jobs listed on the status page.
-pub const AI_JOBS_SHOWN: usize = 20;
+/// AI jobs counted by desk on the Overview.
+pub const AI_JOBS_SHOWN: usize = 60;
 /// What the card says of the runner while the operator has paused the Companion: televisions then
 /// neither hand calls over nor hold their own paid providers back for a job that is not being run.
 pub const PAUSED_RUNNER_REASON: &str = "paused on the Companion's status page";
@@ -148,7 +148,7 @@ pub struct PageView {
     pub dvr_recordings: Vec<crate::dvr::RecordingEntry>,
     pub dvr_places: Vec<crate::dvr::RecordingPlace>,
     /// What has been read of broadcasters' schedules, and which sites are being left alone.
-    pub broadcasters: Vec<String>,
+    pub broadcasters: crate::broadcasters::BroadcastersView,
     /// Active live stream relays.
     pub active_relays: Vec<crate::stream_relay::RelaySummary>,
     pub notifications_enabled: bool,
@@ -337,7 +337,7 @@ impl AppState {
             guides: self.guides.parse_rows(&self.stores.guide),
             dvr_recordings: self.dvr.list(),
             dvr_places: self.dvr.places(),
-            broadcasters: self.broadcasters.summary(now_ms),
+            broadcasters: self.broadcasters.view(now_ms),
             active_relays: self.stream_relay.active_summaries(),
             notifications_enabled: self.ha.notifications_enabled(),
             suppress_cctv_duplicates: self.ha.suppress_cctv_duplicates(),

@@ -10,7 +10,7 @@ television boxes share work. It does six things:
   hands the answer back. To do that it **uses your household's AI keys** to call those providers.
   The keys are held only inside sealed job files and are wiped when you unpair. Switch it off with
   the `ai_runner` option (`on` or `off`); the televisions then ask for themselves, as before.
-  Pausing the Companion on its status page pauses the runner too, and the televisions are told so.
+  Pausing the Companion on its Overview page pauses the runner too, and the televisions are told so.
   Before paying for an answer it checks whether the house already holds it.
 * **Relays Betfair for the boxes.** If your router sends the boxes' traffic through a VPN, Betfair
   refuses them. A paired box can then hand each of its Betfair calls to the Companion, which sends it
@@ -18,7 +18,7 @@ television boxes share work. It does six things:
   Betfair's two addresses (`identitysso.betfair.com` and `api.betfair.com`, over https) and refuses
   anything else. **Nothing is kept**: no login, password, app key, session or reply is written to
   disk, and its log lines name only the Betfair address, the call (`login`, `listMarketBook` …), the
-  answer's status code and the time taken. The status page shows the last call the same way. It
+  answer's status code and the time taken. The Overview shows the last call the same way. It
   never places bets; Aurelis only reads. Switch it off with the `betfair_relay` option (`on` or
   `off`); the boxes then call Betfair themselves, as before. Pausing the Companion pauses it too.
   A wrong Betfair password may be tried once on each path (direct and via the Companion) per 30
@@ -27,7 +27,7 @@ television boxes share work. It does six things:
   boxes watching the same channel share one connection to your provider. This only helps when the
   Companion can reach your provider itself: if your televisions use a VPN the Companion is not on,
   the provider may refuse it. When it refuses three times in a row the Companion stops offering the
-  relay for six hours and says why on its status page, and the televisions play directly. To stop
+  relay for six hours and says why on its Overview page, and the televisions play directly. To stop
   it altogether, set the `stream_relay` option to `false`.
 * **Downloads guides once.** It fetches your guide (XMLTV) files itself, on their own schedule, and
   hands the copy to each box, so the boxes do not each download the same large file.
@@ -132,7 +132,7 @@ preferring the one with the most free space. A place that is missing, cannot be 
 under 2 GB left on its disk, or is at its limit is passed over. Just before a recording starts,
 its place is checked again, and it moves to another place if this one can no longer take it.
 If a place runs low while recording, the rest is written to another place with room; when the
-recording ends the pieces are joined into one file there. The status page's **Recording storage** table lists every
+recording ends the pieces are joined into one file there. The Overview's **Where they are kept** lists every
 place with its free space and recordings, and says why a place cannot be used.
 
 ## Disk use

@@ -66,6 +66,26 @@ pub enum Site {
     RadioTimes,
 }
 
+/// What the Companion holds of the broadcasters' own schedules.
+pub struct BroadcastersView {
+    /// Whether any television has asked since the household was paired.
+    pub asked: bool,
+    pub sites: Vec<SiteView>,
+    pub radio_times: u64,
+    pub radio_times_most: u64,
+    pub fetched_ahead: u64,
+    pub waiting: usize,
+}
+
+pub struct SiteView {
+    pub name: &'static str,
+    pub programmes: usize,
+    pub pictures: usize,
+    pub read_at: Option<i64>,
+    /// Until when the site is not asked again, and why.
+    pub left_alone: Option<(i64, String)>,
+}
+
 impl Site {
     const ALL: [Site; 4] = [Site::Tnt, Site::Premier, Site::Sky, Site::RadioTimes];
 
@@ -204,25 +224,51 @@ impl Desk {
         i.book.card = i.sizes.iter().max_by_key(|(w, n)| (**n, w.width)).map(|(w, _)| (w.width, w.height));
     }
 
-    /// For the log and the status page: what is held and what is being left alone.
-    pub fn summary(&self, now: i64) -> Vec<String> {
+    /// What is held from each site and which are being left alone, for the Overview.
+    pub fn view(&self, now: i64) -> BroadcastersView {
         let i = self.lock();
-        if i.book.asked_at == 0 {
-            return vec!["no television has asked for broadcasters' pictures".to_string()];
-        }
-        let mut out: Vec<String> = Site::ALL
+        let sites = Site::ALL
             .iter()
             .map(|s| {
                 let rows: Vec<&Row> = i.shelves.iter().filter(|((site, _), _)| site == s).flat_map(|(_, shelf)| shelf.channels.values().flatten()).collect();
-                let pictures = rows.iter().filter(|r| r.picture.as_deref().is_some_and(|p| !p.is_empty())).count();
-                let state = match i.refused.get(s) {
-                    Some((until, why)) if *until > now => format!("left alone for {} more min: {why}", (until - now) / MINUTE + 1),
-                    _ => i.book.page_read.get(s).map_or("not read yet".to_string(), |at| format!("read {} min ago", (now - at) / MINUTE)),
-                };
-                format!("{}: {} programmes, {pictures} with a picture, {state}", s.name(), rows.len())
+                SiteView {
+                    name: s.name(),
+                    programmes: rows.len(),
+                    pictures: rows.iter().filter(|r| r.picture.as_deref().is_some_and(|p| !p.is_empty())).count(),
+                    read_at: i.book.page_read.get(s).copied(),
+                    left_alone: i.refused.get(s).filter(|(until, _)| *until > now).cloned(),
+                }
             })
             .collect();
-        out.push(format!("today: {} of {RADIO_TIMES_A_DAY} requests to Radio Times, {} pictures fetched ahead; {} jobs waiting", i.book.radio_times, i.book.pictures, i.queue.len()));
+        BroadcastersView {
+            asked: i.book.asked_at != 0,
+            sites,
+            radio_times: i.book.radio_times as u64,
+            radio_times_most: RADIO_TIMES_A_DAY as u64,
+            fetched_ahead: i.book.pictures as u64,
+            waiting: i.queue.len(),
+        }
+    }
+
+    /// The same for the log.
+    pub fn summary(&self, now: i64) -> Vec<String> {
+        let v = self.view(now);
+        if !v.asked {
+            return vec!["no television has asked for broadcasters' pictures".to_string()];
+        }
+        let mut out: Vec<String> = v
+            .sites
+            .iter()
+            .map(|s| {
+                let state = match (&s.left_alone, s.read_at) {
+                    (Some((until, why)), _) => format!("left alone for {} more min: {why}", (until - now) / MINUTE + 1),
+                    (None, Some(at)) => format!("read {} min ago", (now - at) / MINUTE),
+                    (None, None) => "not read yet".to_string(),
+                };
+                format!("{}: {} programmes, {} with a picture, {state}", s.name, s.programmes, s.pictures)
+            })
+            .collect();
+        out.push(format!("today: {} of {} requests to Radio Times, {} pictures fetched ahead; {} jobs waiting", v.radio_times, v.radio_times_most, v.fetched_ahead, v.waiting));
         out
     }
 }

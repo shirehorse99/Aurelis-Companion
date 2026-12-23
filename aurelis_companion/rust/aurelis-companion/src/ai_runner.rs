@@ -1333,7 +1333,7 @@ mod tests {
             }
         }
         assert!(status.contains("401"), "the provider's refusal is still recorded: {status}");
-        assert!(page.contains("Recent AI jobs") && page.contains("week-ahead") && page.contains("failed"), "{page}");
+        assert!(page.contains("The Week Ahead") && page.contains("failed"), "{page}");
         let logged = LOGGED.lock().unwrap().clone();
         for line in &logged {
             for secret in [FREE_KEY, OTHER_FREE_KEY, GLM_KEY, "glmsecretabcdefgh", token.as_str(), "no such model", "Incorrect API key"] {

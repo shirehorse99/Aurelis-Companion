@@ -301,20 +301,33 @@ fn per_million(price: &Option<String>) -> String {
     }
 }
 
+/// A provider by the name it goes by.
+pub fn provider_name(key: &str) -> &str {
+    match key {
+        "groq" => "Groq",
+        "gemini" => "Gemini",
+        "glm" => "GLM",
+        "openrouter" => "OpenRouter",
+        "nvidia" => "NVIDIA",
+        "cohere" => "Cohere",
+        "cloudflare" => "Cloudflare",
+        "mistral" => "Mistral",
+        "deepseek" => "DeepSeek",
+        "openai" => "OpenAI",
+        other => other,
+    }
+}
+
 /// The "AI models" tab: Companion only.
 pub fn render(board: &ModelBoard, now: i64) -> String {
+    use crate::page_shell::{self, Tab};
     use crate::status_page::escape;
     let recs = board.recommendations(now);
     let lists: BTreeMap<String, ProviderList> = board.lists().into_iter().map(|l| (l.provider.clone(), l)).collect();
-    let mut h = String::new();
-    h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    h.push_str("<title>AI models - Aurelis Companion</title><style>");
-    h.push_str(include_str!("status_page.css"));
-    h.push_str("table{border-collapse:collapse;width:100%;margin:.5rem 0 1.5rem}td,th{text-align:left;padding:.35rem .6rem;border-bottom:1px solid #2a2f3a}td.num{text-align:right;font-variant-numeric:tabular-nums}.why{color:#9aa3b2;font-size:.9rem}</style></head><body><main>");
-    h.push_str("<h1>Aurelis Companion - AI models</h1>");
-    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a><a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a><a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab active\">AI models</a></nav>");
-    h.push_str("<p class=\"why\">Checked once a day. OpenRouter's catalogue is read here; the other providers' lists are read by the household's main television, which holds their keys, and only the model names come here. The televisions are sent the recommendation below.</p>");
-    h.push_str("<h2>What the televisions are told to ask</h2><table><tr><th>Provider</th><th>Model</th><th>Why</th><th>List read</th></tr>");
+    let mut h = page_shell::open(Tab::AiModels, ".why{color:var(--muted);font-size:.86rem}", "");
+    h.push_str(&page_shell::heading("AI models", "Which model each provider is asked for. The lists are checked once a day: OpenRouter's is read here, the others by the household's main television, which holds their keys. Only the models' names come here.", ""));
+    h.push_str("<section>");
+    h.push_str("<h2>What the televisions are told to ask</h2><div class=\"scroll\"><table><thead><tr><th>Provider</th><th>Model</th><th>Why</th><th>List read</th></tr></thead><tbody>");
     for (provider, _) in PREFERENCE {
         let list = lists.get(*provider);
         let (model, why) = match (recs.get(*provider), list) {
@@ -328,32 +341,32 @@ pub fn render(board: &ModelBoard, now: i64) -> String {
             })),
         };
         let read = list.map(|l| format!("{} by {}", age(now, l.checked_at_ms), escape(&l.read_by))).unwrap_or_else(|| "never".into());
-        h.push_str(&format!("<tr><td>{}</td><td><code>{model}</code></td><td class=\"why\">{why}</td><td>{read}</td></tr>", escape(provider)));
+        h.push_str(&format!("<tr><td>{}</td><td><code>{model}</code></td><td class=\"why\">{why}</td><td>{read}</td></tr>", escape(provider_name(provider))));
     }
-    h.push_str("</table>");
+    h.push_str("</tbody></table></div></section>");
     if let Some(or) = lists.get("openrouter") {
         let mut free: Vec<&ModelRow> = or.models.iter().filter(|m| m.is_free()).collect();
         free.sort_by(|a, b| b.context.cmp(&a.context).then_with(|| a.id.cmp(&b.id)));
-        h.push_str(&format!("<h2>OpenRouter: free models today ({})</h2>", free.len()));
+        h.push_str(&format!("<section><h2>OpenRouter: {} free models today</h2>", free.len()));
         h.push_str("<p class=\"why\">Prices are OpenRouter's own, per million tokens. The free router chooses among these.</p>");
-        h.push_str("<table><tr><th>Model</th><th>Context</th><th>Input</th><th>Output</th></tr>");
+        h.push_str("<div class=\"scroll\"><table><thead><tr><th>Model</th><th class=\"num\">Context</th><th class=\"num\">Input</th><th class=\"num\">Output</th></tr></thead><tbody>");
         for m in free {
             h.push_str(&format!("<tr><td><code>{}</code></td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
                 escape(&m.id), m.context.map(|c| format!("{}k", c / 1000)).unwrap_or_else(|| "—".into()),
                 per_million(&m.prompt_price), per_million(&m.completion_price)));
         }
-        h.push_str("</table>");
+        h.push_str("</tbody></table></div></section>");
     }
     for (provider, list) in &lists {
         if provider == "openrouter" || list.models.is_empty() {
             continue;
         }
-        h.push_str(&format!("<h2>{}: {} models listed</h2><p class=\"why\">This provider's list carries no prices; its free tier is its account's own.</p><p>", escape(provider), list.models.len()));
+        h.push_str(&format!("<section><h2>{}: {} models listed</h2><p class=\"why\">This provider's list carries no prices; its free tier is its account's own.</p><details><summary>Show them</summary><p>", escape(provider), list.models.len()));
         let ids: Vec<String> = list.models.iter().map(|m| format!("<code>{}</code>", escape(&m.id))).collect();
         h.push_str(&ids.join(" · "));
-        h.push_str("</p>");
+        h.push_str("</p></details></section>");
     }
-    h.push_str("</main></body></html>");
+    h.push_str(page_shell::CLOSE);
     h
 }
 

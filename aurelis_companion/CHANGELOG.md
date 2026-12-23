@@ -2,6 +2,21 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.61 — 23 Dec 2026
+
+- **The Companion's pages are laid out afresh.** The first one is now the Overview: whether it is working and
+  what it is doing, anything that needs you, then recordings, televisions, AI work, switches, guides and
+  pictures, each in its own place. Every page has the same bar across the top, and all of them suit a phone and
+  a dark or light screen.
+- Recordings come in three groups, under way, to come and finished, with a bar showing how far each has got
+  and a plain reason when one is short or failed.
+- The Overview keeps itself up to date while it is open, and says so when the Companion has stopped answering.
+- AI work is counted by desk (TV Times, Sports Edition, the critics) instead of listed piece by piece, and the
+  hundreds of Betfair and AI lines in the activity list are one line each. Everything is still there to open.
+- **Diagnostics works.** Its page had always been empty, and the check behind it called three good TV guides
+  missing, so it said "unhealthy" when nothing was wrong.
+- The two catch-up switches say what they do: off stops it on every television, on leaves each to its own setting.
+
 ## 0.2.60 — 23 Dec 2026
 
 - When one provider is down, a download goes straight to the next one that has the programme. It used to spend

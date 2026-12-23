@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::bundle_store::{BundleMeta, OwnershipWrite};
 use crate::state::{now_ms, AppState};
+use crate::page_shell::{self, Tab};
 use crate::status_page::escape;
 
 // Keep the choices aligned with AddIptvSourceScreens.ADDABLE_TEMPLATES.
@@ -81,12 +82,16 @@ fn secure_source_response(mut response: Response) -> Response {
     response
 }
 
+fn page_html(content: &str) -> String {
+    let mut h = page_shell::open(Tab::Sources, "", "");
+    h.push_str(&page_shell::heading("Sources", "Where the household's channels, films and series come from.", ""));
+    h.push_str(content);
+    h.push_str(page_shell::CLOSE);
+    h
+}
+
 fn page(status: StatusCode, content: &str) -> Response {
-    secure_source_response((status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sources · Aurelis Companion</title><style>{}</style></head><body><main>
-        <nav class="nav-tabs" aria-label="Companion"><a class="nav-tab" href="./">System Status</a><a class="nav-tab" href="lineup">Channels</a><a class="nav-tab" href="sports-extra">Sports Extra</a><a class="nav-tab" href="diagnostics">Diagnostics</a><a class="nav-tab active" aria-current="page" href="sources">Sources</a><a class="nav-tab" href="ai-models">AI models</a></nav>
-        <h1>Sources</h1>{content}</main></body></html>"#, include_str!("status_page.css")
-    )).into_response())
+    secure_source_response((status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page_html(content)).into_response())
 }
 
 fn problem(status: StatusCode, message: &str, back: &str) -> Response {
@@ -170,7 +175,7 @@ fn render(bundle: &Value, meta: BundleMeta) -> String {
     } else {
         body.push_str("<p>The household master owns Sources. To edit them here, transfer shared settings to Companion in the master TV’s Companion settings.</p>");
     }
-    body.push_str(r#"<section><h2>Household sources</h2><ul class="activity">"#);
+    body.push_str(r#"<section><h2>Household sources</h2><ul class="rows source-list">"#);
     for source in bundle["sources"].as_array().into_iter().flatten() {
         let (Some(id), Some(name), Some(kind)) = (
             source["id"].as_str(),
@@ -179,7 +184,7 @@ fn render(bundle: &Value, meta: BundleMeta) -> String {
         ) else {
             continue;
         };
-        body.push_str(&format!("<li><div class=\"job-heading\"><strong>{}</strong><span class=\"job-meta\">{}</span></div>", escape(name), escape(label(kind))));
+        body.push_str(&format!("<li><div class=\"pair\"><strong>{}</strong><span class=\"job-meta\">{}</span></div>", escape(name), escape(label(kind))));
         if meta.companion_owned {
             body.push_str(&format!(r#"<details><summary>Remove {}</summary>
                 <p>This removes the source from TVs that use these household settings.</p>
@@ -446,4 +451,11 @@ pub async fn post(
             "../sources",
         ),
     }
+}
+
+/// The page with two sources and the form, for `sample_pages`.
+#[cfg(test)]
+pub fn sample_page() -> String {
+    let bundle = json!({ "sources": [{ "id": "a", "name": "Example TV", "type": "XTREAM" }, { "id": "b", "name": "Films at home", "type": "EMBY" }] });
+    page_html(&render(&bundle, serde_json::from_value(json!({ "capturedAtMs": 1, "storedAtMs": 1, "bytes": 1, "companionOwned": true })).expect("the sample's settings")))
 }

@@ -1,6 +1,7 @@
 //! Sports Extra dedicated page with drag-and-drop folder management
 
 use crate::lineup::{dial_country, matches_category_filter, LineupStore};
+use crate::page_shell::{self, Tab};
 use crate::state::PageView;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -24,7 +25,6 @@ struct ChannelData {
     country_code: Option<String>,
 }
 
-const PRODUCT_NAME: &str = "Aurelis Companion";
 
 pub fn render(_view: &PageView, store: &LineupStore, _editor: bool, category: &str) -> String {
     let channels = store.get_channels();
@@ -90,16 +90,8 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool, category: &s
             .cmp(&groups.folder_rank(category, &b.country_code, &b.name)))
         .then_with(|| a.name.cmp(&b.name)));
 
-    let mut h = String::new();
-    h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
-    h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    h.push_str(&format!("<title>{} folders - {PRODUCT_NAME}</title><style>", esc(&title)));
-    h.push_str(include_str!("status_page.css"));
-    h.push_str(include_str!("lineup_tv.css"));
-    h.push_str(SPORTS_EXTRA_CSS);
-    h.push_str("</style></head><body><main class=\"tv-page\">");
-    h.push_str(&format!("<h1>{PRODUCT_NAME} - {} folders</h1>", esc(&title)));
-    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab\">Channels</a><a href=\"sports-extra\" class=\"nav-tab active\">Folders</a><a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a></nav>");
+    let mut h = page_shell::open(Tab::Folders, &[include_str!("lineup_tv.css"), SPORTS_EXTRA_CSS].concat(), "wide");
+    h.push_str(&page_shell::heading(&format!("{title} folders"), "Folders inside a category, and the channels in each. A folder given a country is listed only in that country.", ""));
     h.push_str("<form method=\"get\" action=\"sports-extra\" class=\"folder-category\"><label>Category <select name=\"category\" onchange=\"this.form.submit()\">");
     let mut keys: Vec<(String, String)> = crate::lineup::AURELIS_GROUPS.iter()
         .filter(|(k, _)| *k != "HIDDEN" && *k != "ADULT")
@@ -109,10 +101,10 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool, category: &s
         let sel = if k == category { " selected" } else { "" };
         h.push_str(&format!("<option value=\"{}\"{sel}>{}</option>", esc(&k), esc(&l)));
     }
-    h.push_str("</select></label> <span>A folder given a country is listed only in that country.</span></form>");
+    h.push_str("</select></label></form>");
     h.push_str("<div class=\"tv-layout\">");
-    h.push_str("<aside class=\"tv-side\"><h3>Folders</h3><div id=\"folder-list\" class=\"folder-list\"></div><button id=\"new-folder-btn\" class=\"btn-primary\">+ New Folder</button></aside>");
-    h.push_str("<section class=\"tv-main\"><div class=\"tv-head\"><h2>Folders</h2><p>Select a folder to see its channels. Drag a channel onto a folder on the left, or choose Edit to move it. The channel keeps its country.</p></div><div id=\"folders-container\" class=\"folders-container\"></div></section></div>");
+    h.push_str("<aside class=\"tv-side\"><h2>Folders</h2><div id=\"folder-list\" class=\"folder-list\"></div><button id=\"new-folder-btn\" class=\"btn-primary\">+ New Folder</button></aside>");
+    h.push_str("<section class=\"tv-main\"><p class=\"meta\">Choose a folder to see its channels. Drag a channel onto a folder on the left, or choose Edit to move it. The channel keeps its country.</p><div id=\"folders-container\" class=\"folders-container\"></div></section></div>");
 
     h.push_str(r#"<dialog id="unassigned-modal" class="modal-content" aria-labelledby="unassigned-title">
 <form id="unassigned-form">
@@ -151,7 +143,8 @@ pub fn render(_view: &PageView, store: &LineupStore, _editor: bool, category: &s
     h.push_str(";</script><script>");
     h.push_str(include_str!("country_select.js"));
     h.push_str(SPORTS_EXTRA_JS);
-    h.push_str("</script></body></html>");
+    h.push_str("</script>");
+    h.push_str("</body></html>");
 
     h
 }
@@ -166,11 +159,16 @@ fn script_json(value: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-const SPORTS_EXTRA_CSS: &str = r#"
+pub const SPORTS_EXTRA_CSS: &str = r#"
+.folder-category label { display: inline-flex; align-items: center; gap: .5rem; color: var(--muted); }
+.folder-category select { font: inherit; padding: .4rem .55rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--field); color: var(--text); }
+.folder-list button { border-color: transparent; font-weight: 500; }
+.folder-footer { display: flex; flex-wrap: wrap; gap: .5rem; padding: .75rem 1rem; border-top: 1px solid var(--border); }
+.folder-footer .btn-sm { padding: .3rem .75rem; font-size: .85rem; }
 .folders-container {
     display: flex;
     gap: 16px;
-    padding: 16px;
+    padding: .25rem 0 0;
     min-height: 400px;
 }
 
@@ -188,9 +186,11 @@ const SPORTS_EXTRA_CSS: &str = r#"
     padding: 12px 16px;
     border-bottom: 1px solid var(--border);
     display: flex;
+    flex-wrap: wrap;
+    gap: .5rem 1rem;
     justify-content: space-between;
     align-items: center;
-    background: var(--muted);
+    background: var(--hover);
     border-radius: 8px 8px 0 0;
 }
 
@@ -203,11 +203,12 @@ const SPORTS_EXTRA_CSS: &str = r#"
     display: flex;
     gap: 12px;
     font-size: 0.8rem;
-    color: var(--muted-foreground);
+    color: var(--muted);
 }
 
 .folder-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 4px;
 }
 
@@ -236,12 +237,12 @@ const SPORTS_EXTRA_CSS: &str = r#"
 }
 
 .channel-item:hover {
-    background: var(--muted);
+    background: var(--hover);
 }
 
 .channel-item.dragging {
     opacity: 0.5;
-    background: var(--accent);
+    background: color-mix(in srgb, var(--accent) 20%, var(--card));
 }
 
 .channel-item.drag-over {
@@ -264,21 +265,21 @@ const SPORTS_EXTRA_CSS: &str = r#"
 
 .channel-country {
     font-size: 0.75rem;
-    color: var(--muted-foreground);
+    color: var(--muted);
     text-transform: uppercase;
-    background: var(--muted);
+    background: var(--hover);
     padding: 2px 6px;
     border-radius: 4px;
 }
 
 .channel-actions { flex: none; }
 .channel-grip { cursor: grab; }
-.folder-card.folder-drop-target { outline: 2px solid var(--accent, Highlight); outline-offset: 2px; }
+.folder-card.folder-drop-target { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 #new-folder-modal, #channel-editor, #unassigned-modal { width: min(28rem, calc(100% - 2rem)); }
 #new-folder-modal::backdrop, #channel-editor::backdrop, #unassigned-modal::backdrop { background: rgb(0 0 0 / .55); }
 #new-folder-modal label, #channel-editor label { display: grid; gap: .25rem; margin-bottom: .75rem; }
-#folder-editor-error, #channel-editor-error, #unassigned-error { color: var(--danger, #d24c4c); }
+#folder-editor-error, #channel-editor-error, #unassigned-error { color: var(--bad); }
 
 .channel-actions button {
     padding: 4px 8px;
@@ -307,22 +308,23 @@ const SPORTS_EXTRA_CSS: &str = r#"
 }
 
 .folder-list button:hover {
-    background: var(--muted);
+    background: var(--hover);
 }
 
 .folder-list button[aria-pressed="true"] {
-    background: var(--accent);
-    color: var(--accent-foreground);
+    background: color-mix(in srgb, var(--accent) 16%, var(--card));
+    color: var(--accent);
+    font-weight: 600;
 }
 
 .folder-list .folder-drop-target {
-    outline: 2px solid var(--accent, Highlight);
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
 
 .modal-content {
-    background: Canvas;
-    color: CanvasText;
+    background: var(--card);
+    color: var(--text);
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: clamp(.9rem, 4vw, 1.5rem);
@@ -342,16 +344,16 @@ const SPORTS_EXTRA_CSS: &str = r#"
     width: 100%;
     padding: 8px 12px;
     margin-bottom: 12px;
-    border: 1px solid color-mix(in srgb, FieldText 55%, Field);
+    border: 1px solid var(--border);
     border-radius: 4px;
-    background: Field;
-    color: FieldText;
+    background: var(--field);
+    color: var(--text);
     font: inherit;
     min-height: 2.5rem;
 }
 
 .modal-content :is(input, select):focus-visible {
-    outline: 2px solid Highlight;
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
 
@@ -486,8 +488,8 @@ function folderCard(folder, unassigned, index) {
                     <div class="folder-title">${escapeHtml(folder.name)}</div>
                     <div class="folder-meta">
                         <span>${escapeHtml(folderCountryLabel(folder.country_code))}</span>
-                        <span>${folder.channels.length} channels</span>
-                        <span>Next: ${folder.next_number}</span>
+                        <span>${folder.channels.length} channel${folder.channels.length === 1 ? '' : 's'}</span>
+                        <span>Next number ${folder.next_number}</span>
                     </div>
                 </div>
                 <div class="folder-actions">

@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 
 use crate::lineup::{self, LineupStore, SaveOverrideRequest, TabRef, TabView};
 use crate::state::AppState;
-use crate::status_page::{escape, PRODUCT_NAME};
+use crate::page_shell::{self, Tab};
+use crate::status_page::escape;
 
 fn reply(status: StatusCode, body: Value) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
@@ -503,15 +504,8 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
         sync.push_str("<span class=\"job-meta\">No television has asked for the lineup yet.</span>");
     }
 
-    let mut h = String::new();
-    h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
-    h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    h.push_str(&format!("<title>Channels - {PRODUCT_NAME}</title><style>"));
-    h.push_str(include_str!("status_page.css"));
-    h.push_str(include_str!("lineup_tv.css"));
-    h.push_str("</style></head><body><main class=\"tv-page\">");
-    h.push_str(&format!("<h1>{PRODUCT_NAME}</h1>"));
-    h.push_str("<nav class=\"nav-tabs\"><a href=\"./\" class=\"nav-tab\">System Status</a><a href=\"lineup\" class=\"nav-tab active\">Channels</a><a href=\"lineup?view=table\" class=\"nav-tab\">Spreadsheet view</a><a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a><a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a><a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a></nav>");
+    let mut h = page_shell::open(Tab::Channels, include_str!("lineup_tv.css"), "wide");
+    h.push_str(&page_shell::heading("Channels", "", &page_shell::channel_views(false)));
     h.push_str("<div class=\"tv-layout\">");
     // Left: where you are (country and group), and the household settings that rarely change.
     h.push_str("<aside class=\"tv-side\">");

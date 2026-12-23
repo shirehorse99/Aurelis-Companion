@@ -105,6 +105,11 @@ macro_rules! diagnostic_check {
     }};
 }
 
+/// Whether a guide's stored status says it was read and is ready to serve.
+fn guide_ready(status: &str) -> bool {
+    status.starts_with("parsed ")
+}
+
 /// Run all diagnostic checks
 pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext) -> SystemHealth {
     let mut checks = Vec::new();
@@ -115,7 +120,7 @@ pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext)
         let healthy = !state.is_paused() && card.state == "available";
         (
             if healthy { ComponentHealth::Healthy } else { ComponentHealth::Unhealthy },
-            (if healthy { "Core services available".to_string() } else { format!("Core degraded: state={}, paused={}", card.state, state.is_paused()) }),
+            (if healthy { "Televisions can hand it work".to_string() } else if state.is_paused() { "Paused on the Overview page".to_string() } else { format!("Televisions are told it is {}: {}", card.state, card.busy_reason.as_deref().unwrap_or("no reason recorded")) }),
             Some(json!({ "card_state": card.state, "paused": state.is_paused() })),
         )
     }));
@@ -127,7 +132,7 @@ pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext)
         let status = if free_gb < 1 { ComponentHealth::Unhealthy } else if free_gb < 5 { ComponentHealth::Degraded } else { ComponentHealth::Healthy };
         (
             status,
-            format!("Free disk: {} GB", free_gb),
+            format!("{} GB free", free_gb),
             Some(json!({ "free_mb": facts.disk_free_mb })),
         )
     }));
@@ -137,17 +142,17 @@ pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext)
         match state.bundle.get().await {
             Ok(Some((bytes, meta))) => (
                 ComponentHealth::Healthy,
-                format!("Bundle held: {} bytes, owner: {}", bytes.len(), (if meta.companion_owned { "companion" } else { "box" })),
+                format!("Held, and edited {}", (if meta.companion_owned { "here" } else { "on the main television" })),
                 Some(json!({ "bytes": bytes.len(), "owner": (if meta.companion_owned { "companion" } else { "box" }), "captured_at_ms": meta.captured_at_ms })),
             ),
             Ok(None) => (
                 ComponentHealth::Degraded,
-                "No household bundle held yet".to_string(),
+                "None yet: the main television has not shared them".to_string(),
                 Some(json!({ "held": false })),
             ),
             Err(e) => (
                 ComponentHealth::Unhealthy,
-                format!("Bundle read error: {}", e),
+                format!("They could not be read: {}", e),
                 Some(json!({ "error": e.to_string() })),
             ),
         }
@@ -160,7 +165,7 @@ pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext)
         let recording = recordings.iter().filter(|r| matches!(r.status, crate::dvr::RecordingStatus::Recording)).count();
         (
             ComponentHealth::Healthy,
-            format!("{} scheduled, {} recording", scheduled, recording),
+            format!("{} under way, {} to come, {} kept", recording, scheduled, recordings.len() - recording - scheduled),
             Some(json!({ "total": recordings.len(), "scheduled": scheduled, "recording": recording })),
         )
     }));
@@ -171,13 +176,15 @@ pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext)
         let guide_store = &state.guides;
         let blob_store = &state.stores.guide;
         let rows = guide_store.parse_rows(blob_store);
-        let ok_count = rows.iter().filter(|(_, _, s)| s == "ok").count();
+        // A guide that is ready says "parsed 33,530 programmes in 1 s". This looked for the word "ok",
+        // which no guide has ever said, so three good guides were reported as none.
+        let ok_count = rows.iter().filter(|(_, _, s)| guide_ready(s)).count();
         let total = rows.len();
-        let status = if ok_count == total && !rows.is_empty() { ComponentHealth::Healthy } else if ok_count > 0 { ComponentHealth::Degraded } else { ComponentHealth::Unhealthy };
+        let status = if total == 0 { ComponentHealth::Unknown } else if ok_count == total { ComponentHealth::Healthy } else if ok_count > 0 { ComponentHealth::Degraded } else { ComponentHealth::Unhealthy };
         let sources_map: HashMap<_, _> = rows.into_iter().map(|(id, name, status)| (id, json!({ "name": name, "status": status }))).collect();
         (
             status,
-            format!("{}/{} sources OK", ok_count, total),
+            (if total == 0 { "No television has registered one".to_string() } else { format!("{} of {} read and ready", ok_count, total) }),
             Some(json!({ "sources": sources_map })),
         )
     }));
@@ -188,7 +195,7 @@ pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext)
         let paired_count = if paired { 1 } else { 0 };
         (
             if paired_count > 0 { ComponentHealth::Healthy } else { ComponentHealth::Degraded },
-            format!("{} paired households", paired_count),
+            (if paired { "Paired with a household" } else { "Not paired yet" }).to_string(),
             Some(json!({ "paired": paired_count, "fingerprint": fingerprint })),
         )
     }));
@@ -199,8 +206,9 @@ pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext)
         let entries = keysafe.list();
         let locked = keysafe.is_locked();
         (
-            if locked { ComponentHealth::Degraded } else { ComponentHealth::Healthy },
-            format!("Keysafe: {} entries, {}", entries.len(), if locked { "locked" } else { "unlocked" }),
+            // Locked is how it should be: it is opened only for a change and shut again.
+            if locked { ComponentHealth::Healthy } else { ComponentHealth::Degraded },
+            format!("{} held, {}", entries.len(), if locked { "locked" } else { "left unlocked" }),
             Some(json!({ "entries": entries.len(), "locked": locked })),
         )
     }));
@@ -213,7 +221,7 @@ pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext)
         let status = if !enabled { ComponentHealth::Unknown } else if has_creds { ComponentHealth::Healthy } else { ComponentHealth::Degraded };
         (
             status,
-            format!("HA: enabled={}, credentials={}", enabled, has_creds),
+            (if !enabled { "Switched off in the add-on's settings" } else if has_creds { "Connected" } else { "On, but it has no way to sign in to Home Assistant" }).to_string(),
             Some(json!({ "enabled": enabled, "has_credentials": has_creds })),
         )
     }));
@@ -226,7 +234,7 @@ pub async fn run_diagnostics(state: &Arc<AppState>, context: &DiagnosticContext)
         let status = if free_mb < 100 { ComponentHealth::Unhealthy } else if free_mb < 500 { ComponentHealth::Degraded } else { ComponentHealth::Healthy };
         (
             status,
-            format!("Free RAM: {} MB", free_mb),
+            format!("{} of {}", crate::status_page::size_mb(free_mb), crate::status_page::size_mb(facts.ram_mb)),
             Some(json!({ "free_mb": free_mb, "total_mb": facts.ram_mb })),
         )
     }));
@@ -344,6 +352,14 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn a_parsed_guide_is_a_ready_one() {
+        assert!(guide_ready("parsed 33530 programmes in 1 s"));
+        for s in ["", "parsing", "not held yet", "not parsed: needs 1290 MB free, 850 MB free"] {
+            assert!(!guide_ready(s), "{s}");
+        }
+    }
 
     #[tokio::test]
     async fn test_diagnostic_context() {

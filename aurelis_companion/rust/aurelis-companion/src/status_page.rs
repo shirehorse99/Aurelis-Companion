@@ -1,6 +1,8 @@
-//! The status page: plain server-rendered HTML, no script. Every URL is relative so it works
-//! under Home Assistant's ingress path prefix.
+//! What the Companion's pages share (escaping, sizes, ages, who may press a button) and the channel
+//! spreadsheet. The Overview is `overview_page`, the frame round every page `page_shell`. Every URL is
+//! relative so it works under Home Assistant's ingress path prefix.
 
+use crate::page_shell::{self, Tab};
 use crate::state::PageView;
 
 pub const PRODUCT_NAME: &str = "Aurelis Companion";
@@ -18,14 +20,6 @@ pub fn escape(text: &str) -> String {
         }
     }
     out
-}
-
-fn yes_no(v: bool) -> &'static str {
-    if v {
-        "yes"
-    } else {
-        "no"
-    }
 }
 
 /// Whether a request may see the pairing code and press Unpair: it came through Home Assistant's
@@ -53,334 +47,7 @@ pub fn is_lineup_editor(peer: Option<std::net::IpAddr>, has_ingress_header: bool
 
 pub const CODE_HIDDEN: &str = "Pairing code hidden on the network. Open this page from Home Assistant, or read it with `docker logs`.";
 
-pub fn render(view: &PageView, operator: bool) -> String {
-    let c = &view.card;
-    let mut h = String::new();
-    h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
-    h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    h.push_str(&format!("<title>{}</title>", PRODUCT_NAME));
-    h.push_str("<style>");
-    h.push_str(include_str!("status_page.css"));
-    h.push_str("</style></head><body><main>");
-    h.push_str(&format!("<h1>{}</h1>", PRODUCT_NAME));
-
-    h.push_str("<nav class=\"nav-tabs\">");
-    h.push_str("<a href=\"./\" class=\"nav-tab active\">System Status</a>");
-    h.push_str("<a href=\"lineup\" class=\"nav-tab\">Channels</a>");
-    h.push_str("<a href=\"lineup?view=table\" class=\"nav-tab\">Spreadsheet view</a>");
-    h.push_str("<a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a>");
-    h.push_str("<a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a>");
-    h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a>");
-    h.push_str("</nav>");
-
-    let state_line = match &c.busy_reason {
-        Some(r) => format!("{} ({})", escape(&c.state), escape(r)),
-        None => escape(&c.state),
-    };
-    h.push_str(&format!("<p><strong>Status:</strong> {state_line}</p>"));
-
-    h.push_str("<section aria-labelledby=\"ai-jobs\"><h2 id=\"ai-jobs\">Recent AI jobs</h2>");
-    if view.ai_jobs.is_empty() {
-        h.push_str("<p>No AI jobs held. Jobs leave this list after collection.</p>");
-    } else {
-        h.push_str("<ul class=\"jobs\">");
-        for j in view.ai_jobs.iter().take(crate::state::AI_JOBS_SHOWN) {
-            let label = if j.label.is_empty() { "Unlabelled job" } else { j.label.as_str() };
-            let state = state_name(j.state);
-            h.push_str(&format!(
-                "<li><div class=\"job-heading\"><strong>{}</strong><span class=\"badge {state}\">{state}</span></div><div class=\"job-meta\">Queued {} ago",
-                escape(label),
-                age(view.now_ms, j.queued_at_ms),
-            ));
-            if let Some(provider) = &j.provider {
-                h.push_str(&format!(" · {}", escape(provider)));
-            }
-            h.push_str("</div>");
-            if let Some(reason) = j.reason.as_deref().filter(|reason| !reason.is_empty()) {
-                h.push_str(&format!("<p class=\"job-reason\">{}</p>", escape(reason)));
-            }
-            h.push_str("</li>");
-        }
-        h.push_str("</ul>");
-    }
-    h.push_str("</section>");
-
-    if !view.ai_refusals.is_empty() {
-        h.push_str("<section aria-labelledby=\"ai-refusals\"><h2 id=\"ai-refusals\">Latest refusal by each AI provider</h2><ul class=\"jobs\">");
-        for a in &view.ai_refusals {
-            let code = a.http_code.map(|c| format!("HTTP {c}")).unwrap_or_else(|| "no reply".to_string());
-            let words: String = a.detail.as_deref().unwrap_or("").chars().take(400).collect();
-            h.push_str(&format!(
-                "<li><div class=\"job-heading\"><strong>{}</strong></div><div class=\"job-meta\">{} · {} ago</div><p class=\"job-reason\">{}</p></li>",
-                escape(&a.provider), code, age(view.now_ms, a.at_ms), escape(&words),
-            ));
-        }
-        h.push_str("</ul></section>");
-    }
-
-    h.push_str("<section aria-labelledby=\"activity\"><h2 id=\"activity\">Recent activity</h2>");
-    if view.jobs.is_empty() {
-        h.push_str("<p>No activity recorded yet.</p>");
-    } else {
-        const ACTIVITY_PREVIEW: usize = 8;
-        let mut jobs = view.jobs.iter().collect::<Vec<_>>();
-        jobs.sort_by_key(|(at, _)| *at);
-        let merged = merge_repeats(jobs.into_iter().rev().map(|(at, line)| (at, line)));
-        let mut newest = merged.into_iter();
-        h.push_str("<ul class=\"activity\">");
-        for (at, line, times) in newest.by_ref().take(ACTIVITY_PREVIEW) {
-            h.push_str(&activity_item(at, line, times));
-        }
-        h.push_str("</ul>");
-        if newest.len() > 0 {
-            h.push_str(&format!("<details><summary>Show {} older entries</summary><ul class=\"activity\">", newest.len()));
-            for (at, line, times) in newest {
-                h.push_str(&activity_item(at, line, times));
-            }
-            h.push_str("</ul></details>");
-        }
-    }
-    h.push_str("</section>");
-    if operator {
-        h.push_str("<section><h2>Devices</h2>");
-        if view.devices.is_empty() {
-            h.push_str("<p>No devices have checked in since Companion started.</p>");
-        } else {
-            h.push_str("<table><tr><th>Device</th><th>Network</th><th>Lineup sync</th><th>Last Aurelis check-in</th></tr>");
-            let mut devices = view.devices.iter().collect::<Vec<_>>();
-            devices.sort_by_key(|device| std::cmp::Reverse(device.last_seen_ms));
-            for device in devices {
-                let network = match device.reachability {
-                    crate::state::DeviceReachability::Online => "Online",
-                    crate::state::DeviceReachability::NoReply => "No ping reply",
-                    crate::state::DeviceReachability::Unknown => "Unknown",
-                };
-                let sync_cell = match (device.synced_lineup_etag.as_deref(), device.last_lineup_sync_ms) {
-                    (Some(etag), Some(ts)) if etag == view.lineup_etag => format!(
-                        "<span class=\"badge done\">Up to date</span> <span class=\"job-meta\">{} ago</span>",
-                        age(view.now_ms, ts.max(0) as u64)
-                    ),
-                    (Some(_), Some(ts)) => format!(
-                        "<span class=\"badge pending\">Pending sync</span> <span class=\"job-meta\">{} ago</span>",
-                        age(view.now_ms, ts.max(0) as u64)
-                    ),
-                    _ => "<span class=\"job-meta\">Not synced yet</span>".to_string(),
-                };
-                h.push_str(&format!("<tr><td>{}</td><td>{network}</td><td>{sync_cell}</td><td>{}</td></tr>",
-                    escape(&device.name), when(device.last_seen_ms)));
-            }
-            h.push_str("</table>");
-        }
-        h.push_str("</section>");
-    }
-    h.push_str("<div class=\"overview\">");
-
-    h.push_str("<section><h2>Pairing</h2>");
-    if c.paired {
-        let fp = c.household_fingerprint.as_deref().unwrap_or("unknown");
-        h.push_str(&format!("<p>Paired with a household (fingerprint <code>{}</code>).</p>", escape(fp)));
-    } else if !operator {
-        h.push_str(&format!("<p>Not paired. {}</p>", escape(CODE_HIDDEN)));
-    } else if let Some(code) = &view.pairing_code {
-        h.push_str(&format!("<p>Not paired. Enter this code on the television: <code>{}</code></p>", escape(code)));
-    } else {
-        h.push_str("<p>Not paired. No pairing code is available yet.</p>");
-    }
-
-    if c.paired && operator {
-        h.push_str("<p>Unpairing wipes everything stored for this household and makes a new code.</p>");
-        h.push_str("<form method=\"post\" action=\"ui/unpair\"><button type=\"submit\">Unpair</button></form>");
-    }
-
-    let held = match c.household_bundle_at_ms {
-        Some(ms) => format!("captured {}", when(ms as i64)),
-        None => "none yet".to_string(),
-    };
-    h.push_str(&format!("<p>Household settings held: {held}</p>"));
-
-    h.push_str("</section><section><h2>This machine</h2><table>");
-    let row = |k: &str, v: String| format!("<tr><th>{}</th><td>{}</td></tr>", escape(k), escape(&v));
-    h.push_str(&row("Machine", c.host.label.clone()));
-    h.push_str(&row("Architecture", c.host.arch.clone()));
-    h.push_str(&row("Memory", format!("{} free of {}", size_mb(c.host.free_ram_mb), size_mb(c.host.ram_mb))));
-    h.push_str(&row("Disk free", size_mb(c.host.disk_free_mb)));
-    h.push_str(&row("On an SD card", yes_no(c.host.on_sd_card).to_string()));
-    h.push_str(&row("Speed score", format!("{} MB/s", c.host.bench_score)));
-    h.push_str(&row("Version", c.version.clone()));
-    h.push_str("</table>");
-
-    h.push_str("</section><section><h2>What it offers</h2><table>");
-    let caps = [
-        ("aiStore", "AI answer store", c.capabilities.ai_store),
-        ("guideStore", "Guide store", c.capabilities.guide_store),
-        ("pictureStore", "Picture store", c.capabilities.picture_store),
-        ("pictureSizes", "Pictures made to size", c.capabilities.picture_sizes),
-        ("broadcasters", "Broadcasters' pictures", c.capabilities.broadcasters),
-        ("aiRunner", "AI runner", c.capabilities.ai_runner),
-        ("heavyPass", "Heavy passes", c.capabilities.heavy_pass),
-        ("dvr", "Household DVR", c.capabilities.dvr),
-        ("tuner", "Tuner Arbiter", c.capabilities.tuner),
-    ];
-    for (key, name, on) in caps {
-        let note = if on { "on".to_string() } else { format!("off: {}", c.declined.get(key).map(String::as_str).unwrap_or("no reason recorded")) };
-        h.push_str(&row(name, note));
-    }
-    h.push_str("</table>");
-    h.push_str(&format!("<p>{}</p>", escape(&betfair_line(view))));
-
-    h.push_str("</section><section><h2>Disk use</h2><table>");
-    h.push_str(&row("Budget", size_mb(c.disk.budget_mb)));
-    h.push_str(&row("AI answers", size_mb(c.disk.used_mb.ai)));
-    h.push_str(&row("Guides", size_mb(c.disk.used_mb.guide)));
-    h.push_str(&row("Pictures", size_mb(c.disk.used_mb.picture)));
-    h.push_str(&row("DVR", size_mb(c.disk.used_mb.dvr)));
-    h.push_str("</table>");
-    let saved = crate::picture_store::saved_bytes().load(std::sync::atomic::Ordering::Relaxed);
-    h.push_str(&format!("<p>Pictures made to a card's size since the start are {} MB lighter than they came.</p>", saved / 1_000_000));
-
-    h.push_str("</section><section><h2>Broadcasters' pictures</h2><ul>");
-    for line in &view.broadcasters {
-        h.push_str(&format!("<li>{}</li>", escape(line)));
-    }
-    h.push_str("</ul>");
-
-    // Where recordings are kept: the Companion's own folder, then each folder in recording_dirs.
-    h.push_str("</section><section><h2>Recording storage</h2>");
-    h.push_str("<p>A new recording goes to the place with the most free space. Add a USB drive or network folder in Home Assistant (Settings → System → Storage), then list its folder under <code>recording_dirs</code> in this add-on's settings.</p>");
-    h.push_str("<table><tr><th>Place</th><th>Free</th><th>Recordings</th><th>State</th></tr>");
-    for p in &view.dvr_places {
-        let name = if p.own { format!("{} (the Companion's own)", escape(&p.path)) } else { escape(&p.path) };
-        let free = p.free_mb.map(size_mb).unwrap_or_else(|| "unknown".to_string());
-        let free = match p.limit_mb { Some(l) => format!("{free} (limit {})", size_mb(l)), None => free };
-        let state = match &p.problem { Some(why) => escape(why), None => "ready".to_string() };
-        h.push_str(&format!("<tr><td>{name}</td><td>{free}</td><td>{} ({})</td><td>{state}</td></tr>", p.recordings, size_mb(p.used_mb)));
-    }
-    h.push_str("</table>");
-
-    h.push_str("</section><section><h2>DVR Recordings</h2>");
-    if view.dvr_recordings.is_empty() {
-        h.push_str("<p>No recordings scheduled or saved.</p>");
-    } else {
-        h.push_str(if operator {
-            "<table><tr><th>Title</th><th>Channel</th><th>Status</th><th>Size</th><th></th></tr>"
-        } else {
-            "<table><tr><th>Title</th><th>Channel</th><th>Status</th><th>Size</th></tr>"
-        });
-        for r in &view.dvr_recordings {
-            let size_str = if r.bytes_written > 0 {
-                format!("{:.1} MB", r.bytes_written as f64 / (1024.0 * 1024.0))
-            } else {
-                "-".to_string()
-            };
-            let word = match (&r.download, r.status) {
-                (Some(d), crate::dvr::RecordingStatus::Recording) => format!("Downloading, {} of {} min", d.got_ms / 60_000, (r.scheduled_end_ms - r.scheduled_start_ms) / 60_000),
-                (Some(_), crate::dvr::RecordingStatus::Scheduled) => "Waiting to download".to_string(),
-                _ => format!("{:?}", r.status),
-            };
-            let status_str = if r.protected { format!("{word} (protected)") } else { word };
-            // Why a recording stopped, so a Partial or Failed one says what happened.
-            let why = r.failure_reason.as_deref().or(r.download.as_ref().and_then(|d| d.note.as_deref())).map(|w| format!("<div class=\"job-meta\">{}</div>", escape(w))).unwrap_or_default();
-            let action = if !operator {
-                String::new()
-            } else {
-                let (label, ask) = match r.status {
-                    crate::dvr::RecordingStatus::Scheduled => ("Cancel", "Cancel this scheduled recording?"),
-                    crate::dvr::RecordingStatus::Recording => ("Stop", "Stop this recording? What has been recorded is kept, marked Cancelled."),
-                    _ => ("Delete", "Delete this recording and its file? This cannot be undone."),
-                };
-                format!(
-                    "<td><form method=\"post\" action=\"ui/dvr_delete\" data-ask=\"{}\" onsubmit=\"return confirm(this.dataset.ask)\"><input type=\"hidden\" name=\"id\" value=\"{}\"><button type=\"submit\">{label}</button></form></td>",
-                    escape(&format!("{ask} ({})", r.title)), escape(&r.id),
-                )
-            };
-            h.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}{why}</td><td>{}</td>{action}</tr>",
-                escape(&r.title),
-                escape(&r.channel_name),
-                escape(&status_str),
-                size_str
-            ));
-        }
-        h.push_str("</table>");
-    }
-
-    h.push_str("</section><section><h2>Stream Relays</h2>");
-    if view.active_relays.is_empty() {
-        h.push_str("<p>No live stream relays active.</p>");
-    } else {
-        h.push_str("<table><tr><th>Channel</th><th>Active TVs</th><th>Saved Streams</th><th>Relayed</th></tr>");
-        for r in &view.active_relays {
-            let ch_label = r.channel_name.as_deref().or(r.channel_id.as_deref()).unwrap_or(&r.sanitized_url);
-            let mb_relayed = (r.total_bytes_relayed as f64) / (1024.0 * 1024.0);
-            h.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.1} MB</td></tr>",
-                escape(ch_label),
-                r.active_subscribers,
-                r.upstream_streams_saved,
-                mb_relayed
-            ));
-        }
-        h.push_str("</table>");
-    }
-
-    h.push_str("</section><section><h2>Guides</h2>");
-    if view.guides.is_empty() {
-        h.push_str("<p>No guides are registered.</p>");
-    } else {
-        // 12 characters, as the television prints: a guide id is an unsalted hash of a URL that can carry a login.
-        h.push_str("<table><tr><th>Guide</th><th>Parsed</th></tr>");
-        for (id, name, status) in &view.guides {
-            let short_id: String = id.chars().take(12).collect();
-            let label = if name.is_empty() { short_id.as_str() } else { name.as_str() };
-            h.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>", escape(label), escape(&grouped_in(status))));
-        }
-        h.push_str("</table>");
-    }
-
-    h.push_str("</section><section><h2>Master Switches</h2>");
-    h.push_str(if operator {
-        "<table><tr><th>Master Switch</th><th>State</th><th></th></tr>"
-    } else {
-        "<table><tr><th>Master Switch</th><th>State</th></tr>"
-    });
-    // Only Home Assistant (or this machine) may press a switch; elsewhere the row shows its state alone.
-    let switch_row = |name: &str, on: bool, action: &str| {
-        let state = if on { "<span class=\"badge done\">On</span>" } else { "<span class=\"badge\">Off</span>" };
-        if operator {
-            let label = if on { "Turn off" } else { "Turn on" };
-            format!("<tr><td>{name}</td><td>{state}</td><td><form method=\"post\" action=\"ui/{action}\"><button type=\"submit\">{label}</button></form></td></tr>")
-        } else {
-            format!("<tr><td>{name}</td><td>{state}</td></tr>")
-        }
-    };
-    h.push_str(&switch_row("Camera &amp; doorbell notifications", view.notifications_enabled, "toggle_notifications"));
-    h.push_str(&switch_row("CCTV duplicate alert suppression", view.suppress_cctv_duplicates, "toggle_cctv_dedup"));
-    h.push_str(&switch_row("Catch-up advert skipping", view.catchup_ad_skip_enabled, "toggle_catchup_ad_skip"));
-    h.push_str(&switch_row("Catch-up live handoff", view.catchup_live_handoff_enabled, "toggle_catchup_live_handoff"));
-    h.push_str("</table>");
-
-    h.push_str("</section><section><h2>Channel Lineup & Household Overrides</h2>");
-    h.push_str(&format!("<p>Total channels known: <strong>{}</strong> · Active overrides: <strong>{}</strong></p>", grouped(view.lineup_channels_count as u64), grouped(view.lineup_overrides_count as u64)));
-    h.push_str("<p><a href=\"lineup\" class=\"nav-tab active\" style=\"display:inline-block; font-size: 0.95rem;\">Open the channel editor →</a></p>");
-
-    h.push_str("</section><section><h2>Pause</h2>");
-    let (to, label, note) = if view.paused {
-        ("resume", "Resume", "Paused: the Companion tells televisions it is busy.")
-    } else {
-        ("pause", "Pause", "Pausing tells televisions the Companion is busy, until you resume.")
-    };
-    h.push_str(&format!("<p>{}</p>", escape(note)));
-    if operator {
-        h.push_str(&format!("<form method=\"post\" action=\"ui/pause\"><input type=\"hidden\" name=\"to\" value=\"{to}\"><button type=\"submit\">{label}</button></form>"));
-    } else {
-        h.push_str("<p>Pause and resume only from Home Assistant or this machine.</p>");
-    }
-
-    h.push_str("</section></div></main>");
-    h.push_str(LOCAL_TIMES_SCRIPT);
-    h.push_str("</body></html>");
-    h
-}
+pub use crate::overview_page::render;
 
 fn sports_folder_label(folder: &str) -> String {
     folder.replace("::", " / ")
@@ -541,23 +208,8 @@ pub fn render_lineup_with_flash(
     query: &crate::lineup::ChannelQuery,
     flash: Option<&crate::state::FlashNotice>,
 ) -> String {
-    let mut h = String::new();
-    h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
-    h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    h.push_str(&format!("<title>Channel Lineup - {}</title>", PRODUCT_NAME));
-    h.push_str("<style>");
-    h.push_str(include_str!("status_page.css"));
-    h.push_str("</style></head><body><main>");
-    h.push_str(&format!("<h1>{}</h1>", PRODUCT_NAME));
-
-    h.push_str("<nav class=\"nav-tabs\">");
-    h.push_str("<a href=\"./\" class=\"nav-tab\">System Status</a>");
-    h.push_str("<a href=\"lineup\" class=\"nav-tab\">Channels</a>");
-    h.push_str("<a href=\"lineup?view=table\" class=\"nav-tab active\">Spreadsheet view</a>");
-    h.push_str("<a href=\"sports-extra\" class=\"nav-tab\">Sports Extra</a>");
-    h.push_str("<a href=\"diagnostics\" class=\"nav-tab\">Diagnostics</a>");
-    h.push_str("<a href=\"sources\" class=\"nav-tab\">Sources</a><a href=\"ai-models\" class=\"nav-tab\">AI models</a>");
-    h.push_str("</nav>");
+    let mut h = page_shell::open(Tab::Channels, "", "wide");
+    h.push_str(&page_shell::heading("Channels", "", &page_shell::channel_views(true)));
 
     if let Some(notice) = flash {
         let (cls, role) = match notice.kind {
@@ -1187,7 +839,7 @@ window.addEventListener('pageshow', event => {
 </script>"#);
     }
 
-    h.push_str("</main></body></html>");
+    h.push_str(page_shell::CLOSE);
     h
 }
 
@@ -1228,7 +880,7 @@ pub fn betfair_line(view: &PageView) -> String {
     format!("Betfair relay: {state} \u{b7} {last}")
 }
 
-fn state_name(state: crate::ai_jobs::JobState) -> &'static str {
+pub(crate) fn state_name(state: crate::ai_jobs::JobState) -> &'static str {
     use crate::ai_jobs::JobState::*;
     match state {
         Queued => "queued",
@@ -1240,7 +892,7 @@ fn state_name(state: crate::ai_jobs::JobState) -> &'static str {
 }
 
 /// `577754` -> `577,754`.
-fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
@@ -1254,7 +906,7 @@ fn grouped(n: u64) -> String {
 
 /// Groups every run of five or more digits in a stored line (`parsed 577754 programmes` ->
 /// `parsed 577,754 programmes`), leaving years and short numbers alone.
-fn grouped_in(text: &str) -> String {
+pub(crate) fn grouped_in(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     let mut run = String::new();
     let flush = |run: &mut String, out: &mut String| {
@@ -1277,7 +929,7 @@ fn grouped_in(text: &str) -> String {
 }
 
 /// A size given in MB, in GB once it passes 1 GB: `260 MB`, `21.6 GB`.
-fn size_mb(mb: u64) -> String {
+pub(crate) fn size_mb(mb: u64) -> String {
     if mb < 1024 {
         format!("{mb} MB")
     } else {
@@ -1287,7 +939,7 @@ fn size_mb(mb: u64) -> String {
 
 /// A moment as a `<time>`: UTC in the markup, turned into the viewer's own clock by the page's
 /// script (`Today 21:30`, `Yesterday 15:09`, `22 Nov 15:09`), with the full time on hover.
-fn when(ms: i64) -> String {
+pub(crate) fn when(ms: i64) -> String {
     let iso = crate::guide_store::iso_utc(ms);
     format!("<time datetime=\"{iso}\">{iso}</time>")
 }
@@ -1301,16 +953,9 @@ for(const c of d.channels){const o=document.createElement('option');o.value=c.id
 if(!d.channels.length)e.target.placeholder='No guide channels held yet'+(d.skipped.length?' ('+d.skipped.map(s=>s.guide+': '+s.why).join('; ')+')':'');})\
 .catch(x=>{e.target.placeholder='Guide channels could not be loaded ('+x+')';});});})();</script>";
 
-const LOCAL_TIMES_SCRIPT: &str = "<script>(()=>{const now=new Date();const day=(d)=>d.toDateString();\
-const yest=new Date(now);yest.setDate(now.getDate()-1);\
-for(const t of document.querySelectorAll('time[datetime]')){const d=new Date(t.dateTime);if(isNaN(d))continue;\
-const hm=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});\
-t.textContent=day(d)===day(now)?'Today '+hm:day(d)===day(yest)?'Yesterday '+hm:d.toLocaleDateString([],{day:'numeric',month:'short'})+' '+hm;\
-t.title=d.toLocaleString();}})();</script>";
-
 /// Activity lines with the same words one after another, as one line with a count: five
 /// "Order saved" in a minute are one entry `×5`, timed at the newest.
-fn merge_repeats<'a>(lines: impl Iterator<Item = (&'a i64, &'a String)>) -> Vec<(i64, &'a str, usize)> {
+pub(crate) fn merge_repeats<'a>(lines: impl Iterator<Item = (&'a i64, &'a String)>) -> Vec<(i64, &'a str, usize)> {
     let mut out: Vec<(i64, &str, usize)> = Vec::new();
     for (at, line) in lines {
         match out.last_mut() {
@@ -1321,13 +966,8 @@ fn merge_repeats<'a>(lines: impl Iterator<Item = (&'a i64, &'a String)>) -> Vec<
     out
 }
 
-fn activity_item(at: i64, line: &str, times: usize) -> String {
-    let times = if times > 1 { format!(" <span class=\"badge\">×{times}</span>") } else { String::new() };
-    format!("<li>{} · {}{times}</li>", when(at), escape(line))
-}
-
 /// How long ago a job was handed over: `under a minute`, `12 min`, `3 h`, `2 d`.
-fn age(now_ms: i64, then_ms: u64) -> String {
+pub(crate) fn age(now_ms: i64, then_ms: u64) -> String {
     let mins = (now_ms.max(0) as u64).saturating_sub(then_ms) / 60_000;
     match mins {
         0 => "under a minute".to_string(),
@@ -1414,48 +1054,6 @@ mod tests {
     }
 
     #[test]
-    fn page_is_titled_and_uses_only_relative_urls() {
-        let s = test_state(test_config());
-        let html = render(&s.page_view(), true);
-        assert!(html.contains("<title>Aurelis Companion</title>"));
-        assert!(html.contains("action=\"ui/pause\""));
-        assert!(!html.contains("href=\"/") && !html.contains("action=\"/") && !html.contains("src="));
-        // One script only: it turns UTC times into the viewer's clock. Without it the page still reads (UTC).
-        assert_eq!(html.matches("<script").count(), 1);
-        assert!(html.contains(LOCAL_TIMES_SCRIPT));
-    }
-
-    #[test]
-    fn page_renders_dvr_recordings_and_disk_usage() {
-        let s = test_state(test_config());
-        let html = render(&s.page_view(), true);
-        assert!(html.contains("<h2>DVR Recordings</h2>"));
-        assert!(html.contains("No recordings scheduled or saved."));
-        assert!(html.contains("<tr><th>DVR</th><td>0 MB</td></tr>"));
-        assert!(html.contains("<tr><th>Household DVR</th><td>on</td></tr>"));
-    }
-
-    #[test]
-    fn page_renders_stream_relays_section() {
-        let s = test_state(test_config());
-        let html = render(&s.page_view(), true);
-        assert!(html.contains("<h2>Stream Relays</h2>"));
-        assert!(html.contains("No live stream relays active."));
-    }
-
-    #[test]
-    fn page_says_why_a_capability_is_off_and_shows_busy_reason() {
-        let s = test_state(test_config());
-        s.set_paused(true);
-        s.push_job("<b>x</b>");
-        let html = render(&s.page_view(), true);
-        assert!(html.contains("switched off in the Companion&#39;s options (pictures)"));
-        assert!(html.contains("paused on the status page"));
-        assert!(html.contains("&lt;b&gt;x&lt;/b&gt;"), "job lines are escaped");
-        assert!(html.contains("value=\"resume\""));
-    }
-
-    #[test]
     fn guide_ids_are_cut_to_twelve_characters() {
         // A guide id is an unsalted SHA-256 prefix of a URL that can carry an Xtream login: any LAN viewer
         // sees this page, so it shows only the 12 characters the television prints.
@@ -1534,7 +1132,7 @@ mod tests {
         let s = test_state(test_config());
         let q = crate::lineup::ChannelQuery::default();
         let html = render_lineup(&s.page_view(), &s.lineup, true, &q);
-        assert!(html.contains("<title>Channel Lineup - Aurelis Companion</title>"));
+        assert!(html.contains("<title>Channels · Aurelis Companion</title>"));
         assert!(html.contains("class=\"nav-tab active\""));
         assert!(html.contains("action=\"ui/save_channel_override\""));
         assert!(!html.contains("href=\"/") && !html.contains("action=\"/") && !html.contains("src="));

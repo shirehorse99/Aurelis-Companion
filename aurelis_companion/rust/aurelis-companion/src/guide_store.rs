@@ -1703,7 +1703,7 @@ mod tests {
         let r = rig();
         register_and_wait(&r, "src-1", &format!("{base}/epg.xml")).await;
         let html = crate::status_page::render(&r.state.page_view(), true);
-        assert!(html.contains("<th>Parsed</th>") && html.contains("parsed 3 programmes in "), "{html}");
+        assert!(html.contains("3 programmes, read in "), "{html}");
     }
 
     #[tokio::test]

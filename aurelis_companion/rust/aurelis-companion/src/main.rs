@@ -32,6 +32,10 @@ mod rate_limit;
 mod sources_ui;
 mod state;
 mod status_page;
+mod overview_page;
+mod page_shell;
+#[cfg(test)]
+mod sample_pages;
 mod store;
 pub mod stream_relay;
 pub mod timeshift;
@@ -169,7 +173,7 @@ async fn diagnostics_view(State(state): State<Arc<AppState>>, peer: Option<Conne
     if !lineup_editor_request(peer, &headers) {
         return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Diagnostics is only available from Home Assistant or this machine").into_response();
     }
-    let page = diagnostics_page::render(&state.page_view(), &state.diagnostics, true);
+    let page = diagnostics_page::render(&diagnostics::run_diagnostics(&state, &state.diagnostics).await);
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
 }
 
@@ -237,7 +241,7 @@ async fn protect_request(mut req: Request, next: Next) -> Response {
     }
     let path = req.uri().path();
     let ui_action = path.starts_with("/ui/");
-    let browser_page = matches!(path, "/" | "/lineup" | "/sources" | "/sports-extra" | "/diagnostics" | "/metrics");
+    let browser_page = matches!(path, "/" | "/lineup" | "/sources" | "/sports-extra" | "/ai-models" | "/diagnostics" | "/metrics");
     if (ui_action || browser_page)
         && peer.is_some_and(|ip| !status_page::is_lineup_editor(Some(ip), req.headers().contains_key("x-ingress-path")))
     {
