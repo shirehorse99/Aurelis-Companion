@@ -116,7 +116,11 @@ fn source(id: &str, p: &Provider, connections: u32) -> Source {
 impl House {
     /// A ten-minute programme that finished an hour ago.
     fn ask(&self, sources: Vec<Source>) -> Result<RecordingEntry, (StatusCode, String)> {
-        let start = (self.state.wall_ms() / MIN - 70) * MIN;
+        self.ask_for_one_begun(70, sources)
+    }
+
+    fn ask_for_one_begun(&self, minutes_ago: i64, sources: Vec<Source>) -> Result<RecordingEntry, (StatusCode, String)> {
+        let start = (self.state.wall_ms() / MIN - minutes_ago) * MIN;
         self.state.dvr.queue_download(DownloadRequest {
             channel_id: "itv1".into(), channel_name: "ITV1".into(), title: "Midsomer Murders".into(), description: None,
             start_ms: start, end_ms: start + 10 * MIN, device_name: "Living Room".into(), sources,
@@ -227,11 +231,29 @@ async fn a_provider_that_will_not_send_parts_is_read_from_the_start_again() {
 async fn an_archive_that_holds_part_of_it_is_never_called_finished() {
     let house = house();
     let p = provider(television(4 * MIN), Manner::Well).await;
-    let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+    let asked = house.ask_for_one_begun(200, vec![source("a", &p, 1)]).unwrap();
     step(&house.state).await;
     let done = house.now(&asked.id);
     assert_eq!(done.status, RecordingStatus::Partial);
     assert_eq!(done.failure_reason.as_deref(), Some("the provider has only 4 of its 10 minutes"));
+}
+
+#[tokio::test]
+async fn one_that_has_only_just_finished_is_given_time_to_arrive() {
+    let house = house();
+    let p = provider(television(4 * MIN), Manner::Well).await;
+    let asked = house.ask_for_one_begun(12, vec![source("a", &p, 1)]).unwrap();
+    step(&house.state).await;
+    let waiting = house.now(&asked.id);
+    assert_eq!(waiting.status, RecordingStatus::Scheduled);
+    let job = waiting.download.unwrap();
+    assert_eq!((job.note.as_deref(), job.got_ms), (Some("the provider has only 4 of its 10 minutes"), 4 * MIN), "what came is kept");
+    assert!(job.retry_at_ms > house.state.wall_ms());
+    for _ in 0..RETRY_WAITS_MS.len() {
+        house.state.dvr.note_download(&asked.id, |d| d.retry_at_ms = 0);
+        step(&house.state).await;
+    }
+    assert_eq!(house.now(&asked.id).status, RecordingStatus::Partial, "and not for ever");
 }
 
 #[tokio::test]
@@ -295,6 +317,21 @@ async fn a_refusal_is_tried_again_later_and_not_for_ever() {
     }
     let gave_up = house.now(&asked.id);
     assert_eq!((gave_up.status, gave_up.failure_reason.as_deref()), (RecordingStatus::Failed, Some("the provider refused the stream (HTTP 403 Forbidden)")));
+}
+
+#[tokio::test]
+async fn one_that_is_down_is_passed_over_at_once_for_one_that_is_not() {
+    let (house, whole) = (house(), television(10 * MIN));
+    let good = provider(whole.clone(), Manner::Well).await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut down = source("a", &good, 1);
+    down.urls = vec![format!("http://127.0.0.1:{port}/1.ts"), format!("http://127.0.0.1:{port}/2.ts")];
+    let asked = house.ask(vec![down, source("b", &good, 1)]).unwrap();
+    step(&house.state).await;
+    let next = house.now(&asked.id).download.unwrap();
+    assert_eq!((next.note.as_deref(), next.source, next.retry_at_ms), (Some("trying another provider"), 1, 0));
+    step(&house.state).await;
+    assert_eq!(house.now(&asked.id).status, RecordingStatus::Finished);
 }
 
 #[tokio::test]

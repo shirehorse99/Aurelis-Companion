@@ -243,6 +243,8 @@ async fn fetch(state: &Arc<AppState>, entry: RecordingEntry, source_index: usize
                 url += 1;
                 drops = 0;
             }
+            // One that is down is not worth waiting for while another provider may have it.
+            Ended::Dropped(why) if why == UNREACHABLE && had == 0 && source_index + 1 < job.sources.len() => break Ended::Dropped(why),
             Ended::Dropped(why) if drops < DROP_WAITS_MS.len() => {
                 eprintln!("download {id}: {why}; trying again");
                 tokio::time::sleep(Duration::from_millis(DROP_WAITS_MS[drops])).await;
@@ -291,6 +293,10 @@ fn settle(state: &Arc<AppState>, entry: &RecordingEntry, source: usize, ended: E
     let some = if got > 0 { RecordingStatus::Partial } else { RecordingStatus::Failed };
     match ended {
         Ended::Whole(note) => state.dvr.finish_download(id, RecordingStatus::Finished, note),
+        // One that has only just finished may still be being put away: the rest may come.
+        Ended::Short(why) if state.wall_ms() < entry.scheduled_end_ms + ARCHIVE_SETTLES_MS && (job.attempts as usize) < RETRY_WAITS_MS.len() => {
+            wait(why, state.wall_ms() + RETRY_WAITS_MS[job.attempts as usize], job.attempts + 1, source)
+        }
         Ended::Short(why) | Ended::NoRoom(why) => state.dvr.finish_download(id, some, Some(why)),
         Ended::Cancelled => { let _ = state.dvr.delete(id); }
         Ended::GaveWay(who) => wait(format!("waiting while {who} uses the connection"), 0, job.attempts, source),

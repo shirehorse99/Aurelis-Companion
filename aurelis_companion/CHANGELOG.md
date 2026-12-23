@@ -2,6 +2,13 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.60 — 23 Dec 2026
+
+- When one provider is down, a download goes straight to the next one that has the programme. It used to spend
+  40 seconds on the first.
+- A programme that has only just finished is given time: if only part of it is there, the download waits and
+  comes back for the rest, for up to two hours, before it is called Partial.
+
 ## 0.2.59 — 23 Dec 2026
 
 - A download keeps trying for a day, once an hour, when your provider's server is down. It gave up after two
