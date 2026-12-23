@@ -645,8 +645,12 @@ fn shared_streams(view: &PageView) -> String {
     for r in &view.active_relays {
         let name = r.channel_name.as_deref().or(r.channel_id.as_deref()).unwrap_or(&r.sanitized_url);
         let saved = if r.upstream_streams_saved > 0 { format!(" · {} saved", count(r.upstream_streams_saved, "provider connection", "provider connections")) } else { String::new() };
+        let kept = match r.timeshift_buffer_seconds / 60 {
+            0 => String::new(),
+            n => format!(" · can go back {}", count(n as usize, "minute", "minutes")),
+        };
         h.push_str(&format!(
-            "<li class=\"pair\"><div>{}<div class=\"meta\">{}{saved}</div></div><span class=\"num\">{}</span></li>",
+            "<li class=\"pair\"><div>{}<div class=\"meta\">{}{saved}{kept}</div></div><span class=\"num\">{}</span></li>",
             escape(name), count(r.active_subscribers, "television", "televisions"), size_mb(r.total_bytes_relayed / (1024 * 1024)),
         ));
     }
@@ -726,7 +730,7 @@ fn offers(view: &PageView) -> Vec<(&'static str, &'static str, bool)> {
         ("guideListings", "Sends one channel's TV guide as soon as it is chosen", c.guide_listings),
         ("boxRecordings", "Lists and deletes the televisions' own recordings", c.box_recordings),
         ("streamRelay", "Shares one live stream between televisions", c.stream_relay),
-        ("timeshift", "Pauses and rewinds live television", c.timeshift),
+        ("liveRewind", "Pauses and rewinds live television", c.live_rewind),
         ("tuner", "Shares out the providers' connections", c.tuner),
         ("stage", "Fetches the next episode ahead", c.stage),
         ("transcode", "Converts streams a television cannot play", c.transcode),

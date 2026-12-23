@@ -130,6 +130,9 @@ impl TempDir {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         let p = std::env::temp_dir().join(format!("aurelis-companion-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        // Process numbers come round again, and a run that was stopped leaves its folders behind: a
+        // disk-budget test read the figure an earlier run had saved (23 Dec 2026).
+        let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).expect("temp dir");
         TempDir(p)
     }

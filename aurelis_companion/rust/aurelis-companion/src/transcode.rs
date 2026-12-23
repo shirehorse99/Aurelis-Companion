@@ -123,45 +123,21 @@ pub fn build_ffmpeg_args(stream_url: &str, profile: &str) -> Vec<String> {
 }
 
 fn parse_query_params(query_str: Option<&str>) -> (Option<String>, Option<String>, Option<String>, Option<i64>) {
-    let mut url = None;
-    let mut profile = None;
-    let mut token = None;
-    let mut expires = None;
-
-    if let Some(q) = query_str {
-        for part in q.split('&') {
-            if let Some((k, v)) = part.split_once('=') {
-                match k {
-                    "url" => url = Some(urlencoding_decode(v)),
-                    "profile" => profile = Some(urlencoding_decode(v)),
-                    "token" => token = Some(v.to_string()),
-                    "expires" => expires = v.parse::<i64>().ok(),
-                    _ => {}
-                }
-            }
+    let (mut url, mut profile, mut token, mut expires) = (None, None, None, None);
+    let Ok(parsed) = reqwest::Url::parse(&format!("http://companion/?{}", query_str.unwrap_or_default())) else {
+        return (url, profile, token, expires);
+    };
+    for (k, v) in parsed.query_pairs() {
+        match &*k {
+            "url" => url = Some(v.into_owned()),
+            "profile" => profile = Some(v.into_owned()),
+            // A plus sign sent as it stands reads as a space.
+            "token" => token = Some(v.replace(' ', "+")),
+            "expires" => expires = v.parse::<i64>().ok(),
+            _ => {}
         }
     }
-
     (url, profile, token, expires)
-}
-
-fn urlencoding_decode(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            let h1 = chars.next().unwrap_or('0');
-            let h2 = chars.next().unwrap_or('0');
-            if let Ok(byte) = u8::from_str_radix(&format!("{h1}{h2}"), 16) {
-                result.push(byte as char);
-            }
-        } else if ch == '+' {
-            result.push(' ');
-        } else {
-            result.push(ch);
-        }
-    }
-    result
 }
 
 /// `GET /v1/relay/transcode?url=...&profile=...&token=...&expires=...`

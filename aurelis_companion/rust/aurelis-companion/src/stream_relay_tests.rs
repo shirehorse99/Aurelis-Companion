@@ -1,0 +1,365 @@
+//! The relay as a television meets it: a provider on one side, signed addresses on the other.
+use super::*;
+use crate::household::{Household, TempDir};
+use crate::state::{test_config, test_state};
+use futures_util::StreamExt;
+
+const SECRET: [u8; 32] = [7u8; 32];
+/// Long after these tests are run.
+const EXPIRES: i64 = 9_000_000_000_000;
+
+struct Provider {
+    base: String,
+    open: Arc<AtomicUsize>,
+    asked: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+
+struct Open(Arc<AtomicUsize>);
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Sends any channel as numbered pieces, faster than a real one: every piece differs, so a
+/// lost or repeated one shows.
+async fn provider() -> Provider {
+    let (open, asked, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (o, a, m) = (open.clone(), asked.clone(), most.clone());
+    let app = axum::Router::new().fallback(move || {
+        a.fetch_add(1, Ordering::SeqCst);
+        m.fetch_max(o.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        let held = Open(o.clone());
+        async move {
+            Body::from_stream(futures_util::stream::unfold((0u32, held), |(n, held)| async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Some((Ok::<_, std::io::Error>(piece(n)), (n + 1, held)))
+            }))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Provider { base, open, asked, most }
+}
+
+/// 80 KB that says which one it is, over and over.
+fn piece(n: u32) -> Bytes {
+    Bytes::from(n.to_be_bytes().repeat(20_000))
+}
+
+struct Rig {
+    _dir: TempDir,
+    state: Arc<AppState>,
+    base: String,
+    http: reqwest::Client,
+}
+
+async fn rig(kept: bool) -> Rig {
+    let dir = TempDir::new();
+    Household::create(&dir.0, SECRET).expect("household");
+    let mut config = test_config();
+    config.data_dir = dir.0.clone();
+    config.timeshift_enabled = kept;
+    let state = Arc::new(test_state(config));
+    let app = crate::router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Rig { _dir: dir, state, base, http: reqwest::Client::new() }
+}
+
+fn encoded(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+impl Rig {
+    fn address(&self, path: &str, channel: &str, more: &str) -> String {
+        let token = self.state.stream_relay.generate_stream_token(&SECRET, &url_hash(channel), EXPIRES);
+        format!("{}/v1/relay/{path}?url={}&token={}&expires={EXPIRES}{more}", self.base, encoded(channel), encoded(&token))
+    }
+
+    async fn open(&self, path: &str, channel: &str, more: &str) -> reqwest::Response {
+        self.http.get(self.address(path, channel, more)).send().await.unwrap()
+    }
+
+    async fn info(&self, channel: &str, player: &str) -> serde_json::Value {
+        serde_json::from_str(&self.open("timeshift/info", channel, &format!("&player={player}")).await.text().await.unwrap()).unwrap()
+    }
+}
+
+/// Reads until it has `bytes`, and checks that the numbers in them run on without a gap from `from`.
+async fn read_on(body: &mut (impl StreamExt<Item = reqwest::Result<Bytes>> + Unpin), held: &mut Vec<u8>, bytes: usize) {
+    while held.len() < bytes {
+        let more = tokio::time::timeout(Duration::from_secs(5), body.next()).await.expect("more within 5 s").expect("not ended").unwrap();
+        held.extend_from_slice(&more);
+    }
+}
+
+fn check_unbroken(held: &[u8]) -> u32 {
+    let first = u32::from_be_bytes(held[..4].try_into().unwrap());
+    for (i, four) in held.chunks_exact(4).enumerate() {
+        assert_eq!(u32::from_be_bytes(four.try_into().unwrap()), first + (i / 20_000) as u32, "at byte {}", i * 4);
+    }
+    first
+}
+
+async fn soon(what: &str, mut is: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if is() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("not within 4 s: {what}");
+}
+
+#[tokio::test]
+async fn a_television_that_stops_reading_loses_nothing() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/one.ts?user=a+b&pass=c%26d", p.base);
+    let res = r.open("live", &channel, "&player=tv-1").await;
+    assert_eq!(res.status(), 200);
+    let (mut body, mut held) = (res.bytes_stream(), Vec::new());
+    read_on(&mut body, &mut held, 100_000).await;
+    // Paused: far more goes by than any buffer on the way holds.
+    let relay = r.state.stream_relay.get_relay(&url_hash(&channel)).unwrap();
+    let kept = relay.timeshift.clone().unwrap();
+    soon("16 MB went by", || kept.info().total_bytes > 16_000_000).await;
+    assert_eq!(relay.active_subscribers.load(Ordering::SeqCst), 1, "a paused television is still watching");
+    read_on(&mut body, &mut held, 17_000_000).await;
+    assert_eq!(check_unbroken(&held), 0);
+    assert_eq!(p.asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn two_televisions_share_one_connection() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/one.ts", p.base);
+    let mut a = r.open("live", &channel, "&player=tv-1").await.bytes_stream();
+    let mut held = Vec::new();
+    read_on(&mut a, &mut held, 200_000).await;
+    let mut b = r.open("live", &channel, "&player=tv-2").await.bytes_stream();
+    let mut other = Vec::new();
+    read_on(&mut b, &mut other, 200_000).await;
+    read_on(&mut a, &mut held, 600_000).await;
+    check_unbroken(&held);
+    check_unbroken(&other);
+    assert_eq!(p.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(r.state.stream_relay.active_summaries()[0].upstream_streams_saved, 1);
+}
+
+/// Owner's accounts allow one or two connections. The next channel must not find the last one's still open.
+#[tokio::test]
+async fn the_last_channel_is_closed_before_the_next_is_opened() {
+    let (p, r) = (provider().await, rig(true).await);
+    let mut keep = Vec::new();
+    for n in 0..5 {
+        let res = r.open("live", &format!("{}/{n}.ts", p.base), "&player=tv-1").await;
+        assert_eq!(res.status(), 200);
+        let (mut body, mut held) = (res.bytes_stream(), Vec::new());
+        read_on(&mut body, &mut held, 50_000).await;
+        assert_eq!(check_unbroken(&held), 0, "each from its own beginning");
+        // The player has not hung up on the old one: some take seconds to.
+        keep.push(body);
+    }
+    assert_eq!(p.asked.load(Ordering::SeqCst), 5);
+    assert_eq!(p.most.load(Ordering::SeqCst), 1, "never two at once");
+    // And the old ones have been told.
+    let mut first = keep.remove(0);
+    tokio::time::timeout(Duration::from_secs(2), async { while let Some(Ok(_)) = first.next().await {} }).await.expect("ended");
+}
+
+#[tokio::test]
+async fn going_back_and_to_live_again_asks_the_provider_nothing() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/one.ts", p.base);
+    let mut body = r.open("live", &channel, "&player=tv-1").await.bytes_stream();
+    let mut held = Vec::new();
+    read_on(&mut body, &mut held, 400_000).await;
+    let info = r.info(&channel, "tv-1").await;
+    assert_eq!(info["available"], true);
+    // It has been watching from the beginning.
+    assert_eq!(info["playerStartMs"], info["startMs"]);
+    assert!((0..60_000).contains(&info["playerForMs"].as_i64().unwrap()));
+    assert!(r.info(&channel, "somebody-else").await.get("playerStartMs").is_none());
+    let mut back = r.open("timeshift", &channel, "&player=tv-1&from_ms=0").await.bytes_stream();
+    let mut again = Vec::new();
+    read_on(&mut back, &mut again, 400_000).await;
+    assert_eq!(check_unbroken(&again), 0);
+    let mut live = r.open("live", &channel, "&player=tv-1").await.bytes_stream();
+    let mut now = Vec::new();
+    read_on(&mut live, &mut now, 100_000).await;
+    assert_eq!(p.asked.load(Ordering::SeqCst), 1);
+    let relay = r.state.stream_relay.get_relay(&url_hash(&channel)).unwrap();
+    soon("one watching", || relay.active_subscribers.load(Ordering::SeqCst) == 1).await;
+}
+
+#[tokio::test]
+async fn leaving_closes_the_providers_connection_before_it_answers() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/one.ts", p.base);
+    let mut a = r.open("live", &channel, "&player=tv-1").await.bytes_stream();
+    let mut held = Vec::new();
+    read_on(&mut a, &mut held, 50_000).await;
+    let mut b = r.open("live", &channel, "&player=tv-2").await.bytes_stream();
+    read_on(&mut b, &mut Vec::new(), 50_000).await;
+    assert_eq!(r.open("leave", &channel, "&player=tv-1").await.status(), 200);
+    assert_eq!(p.open.load(Ordering::SeqCst), 1, "somebody else is watching it");
+    assert_eq!(r.open("leave", &channel, "&player=tv-2").await.status(), 200);
+    soon("closed", || p.open.load(Ordering::SeqCst) == 0).await;
+    assert!(r.state.stream_relay.active_summaries().is_empty());
+}
+
+#[tokio::test]
+async fn a_television_that_hangs_up_frees_the_connection_within_seconds() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/one.ts", p.base);
+    let mut a = r.open("live", &channel, "&player=tv-1").await.bytes_stream();
+    read_on(&mut a, &mut Vec::new(), 50_000).await;
+    drop(a);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(p.open.load(Ordering::SeqCst), 1, "a player that comes straight back finds it still there");
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    assert_eq!(p.open.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_channel_that_is_not_kept_still_goes_through() {
+    let (p, r) = (provider().await, rig(false).await);
+    let channel = format!("{}/one.ts", p.base);
+    let mut a = r.open("live", &channel, "").await.bytes_stream();
+    let mut held = Vec::new();
+    read_on(&mut a, &mut held, 400_000).await;
+    check_unbroken(&held);
+    assert_eq!(r.info(&channel, "tv-1").await["available"], false);
+    assert_eq!(r.open("timeshift", &channel, "&from_ms=0").await.status(), 409);
+}
+
+/// 23 Dec 2026: the lease signed the address and the relay checked its fingerprint, so a second
+/// television on the same channel was always refused.
+#[tokio::test]
+async fn the_address_a_shared_lease_gives_is_let_in() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/a+channel%40home?user=a+b", p.base);
+    let ask = |device: &str| crate::tuner::TunerLeaseRequest {
+        device_id: device.into(),
+        device_name: device.into(),
+        provider_id: "p".into(),
+        stream_url: channel.clone(),
+        channel_name: "One".into(),
+        max_connections: 1,
+    };
+    assert!(r.state.tuner.acquire(ask("a"), &SECRET, Some(&r.state.stream_relay)).await.granted);
+    let lease = r.state.tuner.acquire(ask("b"), &SECRET, Some(&r.state.stream_relay)).await;
+    assert!(lease.shared);
+    let res = r.http.get(format!("{}{}", r.base, lease.relay_url.unwrap())).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_the_households_is_refused() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/one.ts", p.base);
+    let good = r.address("live", &channel, "");
+    for (bad, status) in [
+        (good.replace("token=", "token=AAAA"), 401),
+        (good.replace(&EXPIRES.to_string(), "999999"), 401),
+        (good.split("&token").next().unwrap().to_string(), 401),
+        (format!("{}/v1/relay/live", r.base), 400),
+        (good.replace("one", "two"), 401),
+    ] {
+        assert_eq!(r.http.get(&bad).send().await.unwrap().status(), status);
+    }
+    assert_eq!(p.asked.load(Ordering::SeqCst), 0);
+}
+
+/// The same line is in the television's `CompanionClientTest`: two sides that sign differently are
+/// refused without a word on the screen.
+#[test]
+fn the_signature_both_sides_make() {
+    let mgr = StreamRelayManager::new(Arc::new(|| 0), None, false, 0);
+    let token = mgr.generate_stream_token(&SECRET, &url_hash("http://provider.example/live/a+user/p%40ss/1.ts"), 1_800_000_000_000);
+    assert_eq!(token.trim_end_matches('='), "IUETwbcbjOYo1ctYTkSNXSp535Le6qsxqL6xe45ELEc");
+}
+
+/// A provider that sends the same few words for every channel, as this kind.
+async fn page(kind: &'static str, words: &'static str) -> String {
+    let app = axum::Router::new().fallback(move || async move { ([(header::CONTENT_TYPE, kind)], words) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+#[tokio::test]
+async fn a_playlist_is_left_to_the_television_and_counts_against_nobody() {
+    let r = rig(true).await;
+    for (kind, words) in [("application/vnd.apple.mpegurl", "x"), ("text/plain", "\n#EXTM3U\n1.ts"), ("text/html; charset=utf-8", "no")] {
+        let channel = format!("{}/one", page(kind, words).await);
+        let answer = r.open("live", &channel, "&player=tv-1").await;
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY, "{kind}");
+        let why = answer.text().await.unwrap();
+        assert!(why.contains("only the television can follow") || why.contains("sent a page"), "{why}");
+    }
+    assert!(r.state.stream_relay.stepped_aside().is_none());
+    assert!(r.state.stream_relay.cooldown_reason("127.0.0.1").is_none());
+    assert_eq!(not_a_stream("video/mp2t", &[0x47, 0, 0]), None);
+    assert_eq!(not_a_stream("application/octet-stream", b""), None);
+}
+
+/// The first number in the next piece this address gives.
+async fn first_number(r: &Rig, path: &str, channel: &str, more: &str) -> u32 {
+    let mut body = r.open(path, channel, more).await.bytes_stream();
+    let mut held = Vec::new();
+    read_on(&mut body, &mut held, 160_000).await;
+    check_unbroken(&held)
+}
+
+#[tokio::test]
+async fn a_broken_connection_carries_on_and_a_new_opening_does_as_it_is_told() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/one.ts", p.base);
+    let mut body = r.open("timeshift", &channel, "&player=tv-1&opening=1&from_ms=0").await.bytes_stream();
+    let mut held = Vec::new();
+    read_on(&mut body, &mut held, 8_000_000).await;
+    let relay = r.state.stream_relay.get_relay(&url_hash(&channel)).unwrap();
+    let ts = relay.timeshift.clone().unwrap();
+    // As if it had been going for a good while: what the player had got to is what counts.
+    let reached = r.state.stream_relay.players().get("tv-1").unwrap().reached.load(Ordering::SeqCst);
+    assert!(reached >= 8_000_000, "{reached}");
+    assert!(ts.at_of(reached).unwrap() >= ts.at_of(0).unwrap());
+    // The same opening again is asked for where it broke off, whether or not the end was noticed.
+    let (at, stuck) = r.state.stream_relay.come_back("tv-1", Some("1"), &url_hash(&channel)).expect("where it was");
+    assert_eq!(stuck, 1);
+    assert!(at >= ts.at_of(reached).unwrap() - NOT_YET_SHOWN_MS);
+    // It hung up first, and came back after: the same.
+    drop(body);
+    let mut body = r.open("timeshift", &channel, "&player=tv-1&opening=2&from_ms=0").await.bytes_stream();
+    let mut held = Vec::new();
+    read_on(&mut body, &mut held, 1_000_000).await;
+    drop(body);
+    soon("the hang-up noticed", || r.state.stream_relay.players().is_empty()).await;
+    assert!(r.state.stream_relay.come_back("tv-1", Some("2"), &url_hash(&channel)).is_some());
+    assert!(r.state.stream_relay.come_back("tv-1", Some("2"), &url_hash(&channel)).is_none(), "asked for once");
+    // Another opening, or another channel, begins where it says.
+    assert_eq!(first_number(&r, "timeshift", &channel, "&player=tv-1&opening=3&from_ms=0").await, 0);
+    assert_eq!(first_number(&r, "timeshift", &channel, "&player=tv-1&opening=4&from_ms=0").await, 0);
+}
+
+#[test]
+fn an_address_is_read_as_java_writes_it() {
+    let a = asked(Some("url=http%3A%2F%2Fp.example%2Fa%2Bb%2Fc%2540d.ts%3Fx%3D1%26y%3D2&token=ab%2Bc%2Fd&expires=5&player=tv-1&from_ms=77&channel_name=Sky+News"));
+    assert_eq!(a.url.as_deref(), Some("http://p.example/a+b/c%40d.ts?x=1&y=2"));
+    assert_eq!(a.token.as_deref(), Some("ab+c/d"));
+    assert_eq!((a.expires, a.from_ms, a.player.as_deref(), a.channel_name.as_deref()), (Some(5), Some(77), Some("tv-1"), Some("Sky News")));
+    // A token sent with its plus sign bare.
+    assert_eq!(asked(Some("token=ab+c")).token.as_deref(), Some("ab+c"));
+}
+
+#[test]
+fn only_a_box_in_the_house_is_at_home() {
+    assert!(at_home("192.168.3.20") && at_home("10.0.0.4") && at_home("169.254.1.1"));
+    assert!(!at_home("93.184.216.34") && !at_home("provider.example"));
+}

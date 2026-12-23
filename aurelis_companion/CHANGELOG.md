@@ -2,6 +2,20 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.63 — 23 Dec 2026
+
+- **Live channels can be paused and rewound.** While a television shows a channel through the Companion, the last hour
+  of it is kept on this machine's disk. Pause it, go back, and carry on from there, without asking your provider for
+  anything more. How long is kept is the `timeshift_minutes` option. Televisions need the app of 23 December 2026 or
+  later, and it can be switched off on each of them in Settings, Recordings.
+- **Televisions watching the same channel share one connection to your provider.** The Companion was refusing every
+  television that asked, because of a fault in how it checked their requests.
+- A television that goes to another channel gives up the last one's connection before the next is opened, so an
+  account that allows one connection is enough. One that has gone away while paused is let go of too.
+- What is kept is removed as soon as nobody is watching the channel. It never uses the last of the disk, and it is not
+  offered on a machine that runs from an SD card, which writing all day would wear out.
+- The Overview says how far back each shared channel can be gone.
+
 ## 0.2.62 — 23 Dec 2026
 
 - **Every channel has a list to choose its TV guide from**, on the Channels page and in the Spreadsheet view. Type

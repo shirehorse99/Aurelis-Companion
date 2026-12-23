@@ -1300,6 +1300,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/relay/timeshift", get(stream_relay::timeshift_stream_route))
         .route("/v1/relay/timeshift/info", get(stream_relay::timeshift_info_route))
         .route("/v1/relay/pause", post(stream_relay::pause_route))
+        .route("/v1/relay/leave", get(stream_relay::leave_route))
         .route("/v1/relay/transcode", get(transcode::transcode_stream_route))
         .route("/v1/relay/probe", get(transcode::probe_route))
         .route("/v1/notifications/push", post(homeassistant::handle_push_notification))

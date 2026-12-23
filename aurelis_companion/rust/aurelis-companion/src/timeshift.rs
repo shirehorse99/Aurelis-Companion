@@ -1,29 +1,41 @@
-//! Rolling Live Timeshift Buffer: manages circular segmented ring buffers on disk
-//! for live stream rewind and extended pause/resume without local TV flash wear.
+//! What a live channel has shown lately, kept on disk so that a television can pause it, go back and
+//! catch up again. Every television is served from here, one at the newest end included: a paused one
+//! stops reading, and carries on from the very next byte however long that was.
 
 use crate::state::WallClock;
-use crate::stream_relay::ActiveRelay;
+use crate::ts_file::{after_header, body, clock_of, is_whole_picture, pid, starts, Clock, Programme, PACKET, SECOND};
 use axum::body::Bytes;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::watch;
 
 pub const SEGMENT_TARGET_DURATION_MS: i64 = 4_000; // 4 seconds per timeshift segment
+/// The most one read hands over.
+const BLOCK: u64 = 256 * 1024;
+/// A television joining a channel already kept starts this far from its newest end, at a whole
+/// picture: enough for its player to fill up at once.
+pub const JOIN_BEHIND_MS: i64 = 3_000;
+/// How far back a whole picture is looked for before starting without one.
+const PICTURE_WITHIN_MS: i64 = 10_000;
+/// A place in the stream is noted at every whole picture, and at least this often without one.
+const MARK_EVERY_MS: i64 = 1_000;
+/// Kept free on the disk whatever is being kept: the oldest part goes first.
+pub const KEEP_FREE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+const ROOM_CHECK_MS: i64 = 30_000;
+/// However short of room, this much of a channel is kept, or a television at its newest end would
+/// have the file deleted under it.
+const FEWEST_SEGMENTS: usize = 8;
 
-#[derive(Clone, Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TimeshiftSegment {
-    pub seq: u64,
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub path: PathBuf,
-    pub bytes: u64,
-}
+/// Free bytes on the disk that holds a folder.
+pub type Room = Arc<dyn Fn(&Path) -> Result<u64, String> + Send + Sync>;
 
+/// What a television is told about the part of a channel that is kept. The times are the channel's
+/// own clock, laid along the wall clock from when it was opened: only their differences mean anything.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimeshiftInfo {
@@ -35,22 +47,150 @@ pub struct TimeshiftInfo {
     pub segment_count: usize,
     pub total_bytes: u64,
     pub retention_minutes: u64,
+    /// Where the asking player's stream began.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player_start_ms: Option<i64>,
+    /// How long ago that was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player_for_ms: Option<i64>,
 }
 
-struct ActiveSegment {
-    seq: u64,
+struct Segment {
+    /// Its first byte's place in the whole stream.
+    from: u64,
+    bytes: u64,
     start_ms: i64,
     end_ms: i64,
     path: PathBuf,
-    bytes: u64,
-    file: File,
 }
 
-struct TimeshiftInner {
+/// A place the stream can be started from, and what the channel's clock said there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Mark {
+    pos: u64,
+    at: i64,
+    picture: bool,
+}
+
+/// Follows the stream as it is written, for its clock, its tables and its whole pictures.
+#[derive(Default)]
+struct Scan {
+    held: Vec<u8>,
+    programme: Programme,
+    clock: Clock,
+    clocked: bool,
+    epoch_ms: i64,
+    now_ms: i64,
+    tables: Vec<u8>,
+    contents: Vec<u8>,
+    contents_next: Vec<u8>,
+    look: Option<(Mark, u8, Vec<u8>)>,
+}
+
+impl Scan {
+    /// The channel's clock now.
+    fn at(&self) -> i64 {
+        if self.clocked { self.epoch_ms + self.clock.now * 1000 / SECOND } else { self.now_ms }
+    }
+
+    fn feed(&mut self, end: u64, chunk: &[u8], now_ms: i64, marks: &mut VecDeque<Mark>) {
+        self.now_ms = now_ms;
+        self.held.extend_from_slice(chunk);
+        let from = end - self.held.len() as u64;
+        let held = std::mem::take(&mut self.held);
+        let mut i = 0;
+        // One byte more than a packet: where the next one starts is what shows this one is in step.
+        while held.len() - i > PACKET {
+            if held[i] != 0x47 || held[i + PACKET] != 0x47 {
+                i += 1;
+                continue;
+            }
+            self.packet(from + i as u64, &held[i..i + PACKET], marks);
+            i += PACKET;
+        }
+        self.held = held[i..].to_vec();
+        let at = self.at();
+        if marks.back().is_none_or(|m| at - m.at >= MARK_EVERY_MS) && self.look.is_none() {
+            marks.push_back(Mark { pos: from + i as u64, at, picture: false });
+        }
+    }
+
+    fn packet(&mut self, pos: u64, p: &[u8], marks: &mut VecDeque<Mark>) {
+        let id = pid(p);
+        if id == 0 {
+            self.programme.read(p);
+            self.tables = p.to_vec();
+            return;
+        }
+        if self.programme.tables == Some(id) {
+            self.programme.read(p);
+            if starts(p) && !self.contents_next.is_empty() {
+                self.contents = std::mem::take(&mut self.contents_next);
+            }
+            // The list of what is in the stream is a packet or two; a stream that never starts a new
+            // one is not collected for ever.
+            if starts(p) || (!self.contents_next.is_empty() && self.contents_next.len() < 16 * PACKET) {
+                self.contents_next.extend_from_slice(p);
+            }
+            return;
+        }
+        if self.programme.clock == Some(id) {
+            if let Some(raw) = clock_of(p) {
+                self.clock.tick(raw);
+                if !self.clocked {
+                    // Its clock takes over from the arrival times where those stand, so that time
+                    // never runs backwards.
+                    self.clocked = true;
+                    self.epoch_ms = self.now_ms;
+                }
+            }
+        }
+        let Some((_, kind)) = self.programme.picture.filter(|v| v.0 == id) else { return };
+        if starts(p) {
+            self.settle(marks);
+            self.look = Some((Mark { pos, at: self.at(), picture: true }, kind, Vec::new()));
+        }
+        if let Some((_, _, seen)) = &mut self.look {
+            seen.extend_from_slice(&p[if starts(p) { after_header(p) } else { body(p) }..]);
+            if seen.len() >= 1024 {
+                self.settle(marks);
+            }
+        }
+    }
+
+    fn settle(&mut self, marks: &mut VecDeque<Mark>) {
+        if let Some((mark, kind, seen)) = self.look.take() {
+            if is_whole_picture(&seen, kind) {
+                marks.push_back(mark);
+            }
+        }
+    }
+
+    /// What a player needs before anything else when it starts part of the way in.
+    fn opening(&self) -> Vec<u8> {
+        let contents = if self.contents.is_empty() { &self.contents_next } else { &self.contents };
+        if self.tables.is_empty() || contents.is_empty() { Vec::new() } else { [&self.tables[..], contents].concat() }
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    segments: VecDeque<Segment>,
+    file: Option<File>,
+    end: u64,
+    kept: u64,
     next_seq: u64,
-    segments: VecDeque<TimeshiftSegment>,
-    active: Option<ActiveSegment>,
-    total_bytes: u64,
+    scan: Scan,
+    marks: VecDeque<Mark>,
+    room_checked_ms: i64,
+}
+
+enum Place {
+    /// In this file, `left` bytes from there to the end of what is written in it.
+    Here { from: u64, left: u64, path: PathBuf },
+    /// No longer kept: the oldest place that is.
+    Gone(u64),
+    Newest,
 }
 
 pub struct TimeshiftBuffer {
@@ -58,9 +198,10 @@ pub struct TimeshiftBuffer {
     pub dir: PathBuf,
     pub retention_ms: u64,
     wall: WallClock,
-    inner: Arc<RwLock<TimeshiftInner>>,
-    new_segment_notify: Arc<Notify>,
-    closed: Arc<AtomicBool>,
+    room: Room,
+    inner: RwLock<Inner>,
+    end_tx: watch::Sender<u64>,
+    ended: AtomicBool,
 }
 
 /// Removes stale timeshift directories from previous server runs.
@@ -73,139 +214,190 @@ pub fn cleanup_stale_timeshift(data_dir: &Path) {
 
 impl TimeshiftBuffer {
     pub fn new(key: &str, data_dir: &Path, retention_minutes: u64, wall: WallClock) -> std::io::Result<Arc<Self>> {
-        let dir = data_dir.join("timeshift").join(key);
+        Self::with_room(key, data_dir, retention_minutes, wall, Arc::new(crate::host::free_disk_bytes))
+    }
+
+    pub fn with_room(key: &str, data_dir: &Path, retention_minutes: u64, wall: WallClock, room: Room) -> std::io::Result<Arc<Self>> {
+        // A folder of its own each time: a television may still be reading what an earlier opening of
+        // the same channel left.
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let n = OPENED.fetch_add(1, Ordering::Relaxed);
+        let dir = data_dir.join("timeshift").join(format!("{}-{n}", &key[..key.len().min(16)]));
         if dir.exists() {
             let _ = fs::remove_dir_all(&dir);
         }
         fs::create_dir_all(&dir)?;
-
-        let retention_ms = retention_minutes.max(1) * 60 * 1000;
         Ok(Arc::new(Self {
             key: key.to_string(),
             dir,
-            retention_ms,
+            retention_ms: retention_minutes.max(1) * 60 * 1000,
             wall,
-            inner: Arc::new(RwLock::new(TimeshiftInner {
-                next_seq: 1,
-                segments: VecDeque::new(),
-                active: None,
-                total_bytes: 0,
-            })),
-            new_segment_notify: Arc::new(Notify::new()),
-            closed: Arc::new(AtomicBool::new(false)),
+            room,
+            inner: RwLock::default(),
+            end_tx: watch::channel(0).0,
+            ended: AtomicBool::new(false),
         }))
     }
 
     pub fn write_chunk(&self, chunk: &[u8]) -> std::io::Result<()> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.ended.load(Ordering::SeqCst) || chunk.is_empty() {
             return Ok(());
         }
         let now = (self.wall)();
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-
-        let need_rotate = match &inner.active {
-            None => true,
-            Some(act) => (now - act.start_ms) >= SEGMENT_TARGET_DURATION_MS,
-        };
-
-        if need_rotate {
-            if let Some(mut old_act) = inner.active.take() {
-                let _ = old_act.file.flush();
-                let seg = TimeshiftSegment {
-                    seq: old_act.seq,
-                    start_ms: old_act.start_ms,
-                    end_ms: old_act.end_ms,
-                    path: old_act.path,
-                    bytes: old_act.bytes,
-                };
-                inner.segments.push_back(seg);
-                self.new_segment_notify.notify_waiters();
+        let end = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let inner = &mut *guard;
+            if inner.end == 0 {
+                inner.scan.epoch_ms = now;
+                inner.marks.push_back(Mark { pos: 0, at: now, picture: false });
             }
+            if inner.file.is_none() || inner.segments.back().is_none_or(|s| now - s.start_ms >= SEGMENT_TARGET_DURATION_MS) {
+                let path = self.dir.join(format!("seg_{:08}.ts", inner.next_seq));
+                inner.next_seq += 1;
+                inner.file = Some(OpenOptions::new().create(true).append(true).open(&path)?);
+                inner.segments.push_back(Segment { from: inner.end, bytes: 0, start_ms: now, end_ms: now, path });
+                self.prune(inner, now);
+            }
+            if let Some(file) = &mut inner.file {
+                file.write_all(chunk)?;
+            }
+            inner.end += chunk.len() as u64;
+            inner.kept += chunk.len() as u64;
+            if let Some(last) = inner.segments.back_mut() {
+                last.bytes += chunk.len() as u64;
+                last.end_ms = now;
+            }
+            inner.scan.feed(inner.end, chunk, now, &mut inner.marks);
+            inner.end
+        };
+        self.end_tx.send_replace(end);
+        Ok(())
+    }
 
-            let seq = inner.next_seq;
-            inner.next_seq += 1;
-            let file_name = format!("seg_{:08}_{}.ts", seq, now);
-            let path = self.dir.join(&file_name);
-            let file = OpenOptions::new().create(true).write(true).append(true).open(&path)?;
-            inner.active = Some(ActiveSegment {
-                seq,
-                start_ms: now,
-                end_ms: now,
-                path,
-                bytes: 0,
-                file,
-            });
+    fn prune(&self, inner: &mut Inner, now: i64) {
+        let mut short = 0;
+        if now - inner.room_checked_ms >= ROOM_CHECK_MS {
+            inner.room_checked_ms = now;
+            short = (self.room)(&self.dir).map_or(0, |free| KEEP_FREE_BYTES.saturating_sub(free));
         }
-
-        if let Some(act) = &mut inner.active {
-            act.file.write_all(chunk)?;
-            act.bytes += chunk.len() as u64;
-            act.end_ms = now;
-            inner.total_bytes += chunk.len() as u64;
-        }
-
-        // Prune segments that have aged past the retention window
-        let cutoff_ms = now.saturating_sub(self.retention_ms as i64);
-        while let Some(front) = inner.segments.front() {
-            if front.end_ms < cutoff_ms && inner.segments.len() > 1 {
-                let old = inner.segments.pop_front().unwrap();
-                inner.total_bytes = inner.total_bytes.saturating_sub(old.bytes);
-                let _ = fs::remove_file(&old.path);
-            } else {
+        let too_old = now.saturating_sub(self.retention_ms as i64);
+        while inner.segments.len() > 1 {
+            let old = &inner.segments[0];
+            let for_room = short > 0 && inner.segments.len() > FEWEST_SEGMENTS;
+            if old.end_ms >= too_old && !for_room {
                 break;
             }
+            short = short.saturating_sub(old.bytes);
+            inner.kept -= old.bytes;
+            let _ = fs::remove_file(&old.path);
+            inner.segments.pop_front();
         }
-
-        Ok(())
+        let oldest = inner.segments.front().map_or(0, |s| s.from);
+        while inner.marks.front().is_some_and(|m| m.pos < oldest) {
+            inner.marks.pop_front();
+        }
     }
 
     pub fn info(&self) -> TimeshiftInfo {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let count = inner.segments.len() + if inner.active.is_some() { 1 } else { 0 };
-        let start_ms = inner.segments.front().map(|s| s.start_ms)
-            .or_else(|| inner.active.as_ref().map(|a| a.start_ms))
-            .unwrap_or(0);
-        let end_ms = inner.active.as_ref().map(|a| a.end_ms)
-            .or_else(|| inner.segments.back().map(|s| s.end_ms))
-            .unwrap_or(0);
-        let duration_seconds = (end_ms.saturating_sub(start_ms) / 1000).max(0) as u64;
+        let end_ms = if inner.end == 0 { 0 } else { inner.scan.at() };
+        let start_ms = inner.marks.front().map_or(end_ms, |m| m.at);
         TimeshiftInfo {
-            available: count > 0,
+            available: inner.end > 0,
             key: self.key.clone(),
             start_ms,
             end_ms,
-            duration_seconds,
-            segment_count: count,
-            total_bytes: inner.total_bytes,
+            duration_seconds: (end_ms - start_ms).max(0) as u64 / 1000,
+            segment_count: inner.segments.len(),
+            total_bytes: inner.kept,
             retention_minutes: self.retention_ms / (60 * 1000),
+            player_start_ms: None,
+            player_for_ms: None,
         }
     }
 
     pub fn buffer_seconds(&self) -> u64 {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let start_ms = inner.segments.front().map(|s| s.start_ms)
-            .or_else(|| inner.active.as_ref().map(|a| a.start_ms))
-            .unwrap_or(0);
-        let end_ms = inner.active.as_ref().map(|a| a.end_ms)
-            .or_else(|| inner.segments.back().map(|s| s.end_ms))
-            .unwrap_or(0);
-        (end_ms.saturating_sub(start_ms) / 1000).max(0) as u64
+        self.info().duration_seconds
     }
 
-    pub fn segments_from(&self, from_ms: i64) -> (Vec<TimeshiftSegment>, Option<u64>) {
+    /// When the channel's clock began, once anything has come.
+    pub fn epoch_ms(&self) -> Option<i64> {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        if inner.segments.is_empty() {
-            return (Vec::new(), inner.active.as_ref().map(|a| a.seq));
+        (inner.end > 0).then_some(inner.scan.epoch_ms)
+    }
+
+    /// When a place in the channel went out, by the channel's clock.
+    pub fn at_of(&self, pos: u64) -> Option<i64> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let before = inner.marks.partition_point(|m| m.pos <= pos);
+        before.checked_sub(1).and_then(|i| inner.marks.get(i)).or(inner.marks.front()).map(|m| m.at)
+    }
+
+    /// A reader for a television that wants the channel as it goes out, and where on the channel's
+    /// clock it starts (none: at the very beginning).
+    pub fn read_live(self: &Arc<Self>) -> (Reader, Option<i64>) {
+        let newest = {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let at = inner.scan.at();
+            let whole = inner.segments.front().is_none_or(|s| s.from == 0);
+            (!whole || (inner.end > 0 && at - inner.scan.epoch_ms > JOIN_BEHIND_MS)).then_some(at)
+        };
+        match newest {
+            Some(at) => {
+                let (reader, from) = self.read_from(at - JOIN_BEHIND_MS);
+                (reader, Some(from))
+            }
+            None => (self.reader(0, Vec::new()), None),
         }
-
-        let start_idx = inner.segments.iter().position(|s| s.end_ms >= from_ms).unwrap_or(0);
-        let segs: Vec<TimeshiftSegment> = inner.segments.iter().skip(start_idx).cloned().collect();
-        let active_seq = inner.active.as_ref().map(|a| a.seq);
-        (segs, active_seq)
     }
 
+    /// A reader from a time on the channel's clock: the last whole picture before it, or the oldest
+    /// that is kept. Returns where it really starts.
+    pub fn read_from(self: &Arc<Self>, at_ms: i64) -> (Reader, i64) {
+        let (mark, opening) = {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let before = inner.marks.partition_point(|m| m.at <= at_ms);
+            let picture = inner.marks.range(..before).rev().take_while(|m| at_ms - m.at <= PICTURE_WITHIN_MS).find(|m| m.picture);
+            // Before anything that is kept: the first whole picture that is, if it is near the start.
+            let first = || {
+                let oldest = inner.marks.front()?;
+                inner.marks.iter().take_while(|m| m.at - oldest.at <= PICTURE_WITHIN_MS).find(|m| m.picture).or(Some(oldest))
+            };
+            let mark = picture.or_else(|| before.checked_sub(1).and_then(|i| inner.marks.get(i))).or_else(first).copied();
+            (mark.unwrap_or(Mark { pos: inner.segments.front().map_or(0, |s| s.from), at: at_ms, picture: false }), inner.scan.opening())
+        };
+        (self.reader(mark.pos, if mark.pos == 0 { Vec::new() } else { opening }), mark.at)
+    }
+
+    fn reader(self: &Arc<Self>, pos: u64, opening: Vec<u8>) -> Reader {
+        Reader { buffer: self.clone(), pos, opening, open: None, end: self.end_tx.subscribe() }
+    }
+
+    fn place(&self, pos: u64) -> Place {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if pos >= inner.end {
+            return Place::Newest;
+        }
+        let after = inner.segments.partition_point(|s| s.from <= pos);
+        match after.checked_sub(1).and_then(|i| inner.segments.get(i)) {
+            Some(s) => Place::Here { from: s.from, left: s.from + s.bytes - pos, path: s.path.clone() },
+            None => {
+                let oldest = inner.segments.front().map_or(inner.end, |s| s.from);
+                Place::Gone(inner.marks.iter().find(|m| m.picture && m.pos >= oldest).map_or(oldest, |m| m.pos))
+            }
+        }
+    }
+
+    /// Nothing more is coming. Televisions behind the newest end still get what is left; the folder
+    /// goes with the last of them.
+    pub fn finish(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+        self.end_tx.send_modify(|_| {});
+    }
+
+    /// Ends it for everybody at once, and deletes it.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        self.finish();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -216,90 +408,71 @@ impl Drop for TimeshiftBuffer {
     }
 }
 
-/// Spawns an async reader task that streams historical timeshift segments starting from `from_ms`,
-/// and once caught up to the live edge, seamlessly hands off to the live broadcast channel.
-pub fn spawn_timeshift_reader(
-    timeshift: Arc<TimeshiftBuffer>,
-    relay: Arc<ActiveRelay>,
-    from_ms: i64,
-    tx: mpsc::Sender<Result<Bytes, std::convert::Infallible>>,
-) {
-    tokio::spawn(async move {
-        let (segments, _active_seq) = timeshift.segments_from(from_ms);
+/// One television's place in the kept part of a channel.
+pub struct Reader {
+    buffer: Arc<TimeshiftBuffer>,
+    pos: u64,
+    opening: Vec<u8>,
+    open: Option<(u64, Arc<File>)>,
+    end: watch::Receiver<u64>,
+}
 
-        let mut buf = vec![0u8; 64 * 1024];
-        for seg in segments {
-            if let Ok(mut file) = File::open(&seg.path) {
-                loop {
-                    match file.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let chunk = Bytes::copy_from_slice(&buf[..n]);
-                            if tx.send(Ok(chunk)).await.is_err() {
-                                return;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-            }
+impl Reader {
+    /// How far into the channel it has read.
+    pub fn pos(&self) -> u64 {
+        self.pos
+    }
+
+    /// The next piece, waiting for it at the newest end. None once the channel has stopped coming
+    /// and everything kept of it has been read.
+    pub async fn next(&mut self) -> Option<Bytes> {
+        if !self.opening.is_empty() {
+            return Some(Bytes::from(std::mem::take(&mut self.opening)));
         }
-
-        // Seamless transition to live edge broadcast
-        let mut rx_broadcast = relay.broadcast_tx.subscribe();
         loop {
-            match rx_broadcast.recv().await {
-                Ok(chunk) => {
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        return;
+            // In this order, or an ending between the two would never be seen.
+            self.end.borrow_and_update();
+            let ended = self.buffer.ended.load(Ordering::SeqCst);
+            match self.buffer.place(self.pos) {
+                Place::Newest if ended => return None,
+                Place::Newest => self.end.changed().await.ok()?,
+                Place::Gone(oldest) => {
+                    eprintln!("live rewind {}: a television was further back than is kept; it goes on from the oldest part", self.buffer.key);
+                    self.pos = oldest;
+                }
+                Place::Here { from, left, path } => {
+                    let (pos, known) = (self.pos, self.open.take().filter(|(f, _)| *f == from).map(|(_, file)| file));
+                    let read = tokio::task::spawn_blocking(move || -> std::io::Result<(Arc<File>, Vec<u8>)> {
+                        let file = match known {
+                            Some(file) => file,
+                            None => Arc::new(File::open(path)?),
+                        };
+                        let mut bytes = vec![0; left.min(BLOCK) as usize];
+                        file.read_exact_at(&mut bytes, pos - from)?;
+                        Ok((file, bytes))
+                    }).await.ok()?;
+                    match read {
+                        Ok((file, bytes)) => {
+                            self.open = Some((from, file));
+                            self.pos += bytes.len() as u64;
+                            return Some(Bytes::from(bytes));
+                        }
+                        // Deleted between finding it and opening it: look again. With the whole
+                        // folder gone there is nothing to look for.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.buffer.dir.exists() => tokio::task::yield_now().await,
+                        Err(e) => {
+                            if !ended {
+                                eprintln!("live rewind {}: the kept part cannot be read: {e}", self.buffer.key);
+                            }
+                            return None;
+                        }
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return,
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timeshift_buffer_rotates_and_prunes() {
-        let t = crate::household::TempDir::new();
-        let wall_ms = Arc::new(std::sync::atomic::AtomicI64::new(1_000_000));
-        let wall: WallClock = {
-            let w = wall_ms.clone();
-            Arc::new(move || w.load(Ordering::Relaxed))
-        };
-
-        let ts = TimeshiftBuffer::new("test_key", &t.0, 1, wall.clone()).unwrap();
-
-        // Write chunk at t = 1,000,000
-        ts.write_chunk(&[1, 2, 3, 4]).unwrap();
-
-        // Move time by 5,000 ms (> SEGMENT_TARGET_DURATION_MS)
-        wall_ms.store(1_005_000, Ordering::Relaxed);
-        ts.write_chunk(&[5, 6, 7, 8]).unwrap();
-
-        let info = ts.info();
-        assert_eq!(info.segment_count, 2);
-        assert_eq!(info.total_bytes, 8);
-        assert!(info.available);
-
-        let (segs, _) = ts.segments_from(1_000_000);
-        assert_eq!(segs.len(), 1); // 1 completed segment
-        assert_eq!(segs[0].bytes, 4);
-
-        // Move time past retention (1 min = 60,000 ms)
-        wall_ms.store(1_070_000, Ordering::Relaxed);
-        ts.write_chunk(&[9, 10]).unwrap();
-
-        // Old segment should be pruned
-        let info_after = ts.info();
-        assert_eq!(info_after.segment_count, 2); // 1 completed + 1 active
-        assert_eq!(info_after.total_bytes, 6); // 4 bytes was pruned
-    }
-}
+#[path = "timeshift_tests.rs"]
+mod tests;

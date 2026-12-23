@@ -200,11 +200,13 @@ impl TunerStore {
             let lease_id = format!("lease_{}_{}", req.device_id, now);
             let relay_url = if let Some(relay) = stream_relay {
                 let expires_at_ms = now + (3600 * 4 * 1000); // 4 hour relay token
-                let token = relay.generate_stream_token(secret, &req.stream_url, expires_at_ms);
+                // Signed over the address's fingerprint, as the televisions sign theirs and the relay
+                // checks it. Signed over the address itself, every shared channel was refused.
+                let token = relay.generate_stream_token(secret, &crate::stream_relay::url_hash(&req.stream_url), expires_at_ms);
                 Some(format!(
                     "/v1/relay/live?url={}&token={}&expires={}",
                     urlencoding_encode(&req.stream_url),
-                    token,
+                    urlencoding_encode(&token),
                     expires_at_ms
                 ))
             } else {

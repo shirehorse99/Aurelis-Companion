@@ -107,7 +107,7 @@ pub fn times(p: &[u8]) -> Option<(usize, Option<usize>)> {
 }
 
 /// Where the stream's own bytes start in a packet that starts a PES.
-fn after_header(p: &[u8]) -> usize {
+pub fn after_header(p: &[u8]) -> usize {
     let b = body(p);
     if b + 9 > PACKET { PACKET } else { (b + 9 + p[b + 8] as usize).min(PACKET) }
 }
@@ -267,6 +267,15 @@ pub fn read(from: impl Read, mut go_on: impl FnMut(u64) -> Result<(), String>) -
     Ok(out)
 }
 
+/// Whether these first bytes of a picture are of one that needs no other to be shown.
+pub fn is_whole_picture(seen: &[u8], kind: u8) -> bool {
+    seen.windows(4).any(|w| w[..3] == [0, 0, 1] && match kind {
+        0x1b => matches!(w[3] & 0x1f, 5 | 7),
+        0x24 => matches!(w[3] >> 1 & 0x3f, 16..=21 | 32 | 33),
+        _ => w[3] == 0xb3,
+    })
+}
+
 /// Looks at the first bytes of a picture for the marks of one that needs no other.
 #[derive(Default)]
 struct Look {
@@ -287,12 +296,7 @@ impl Look {
 
     fn settle(&mut self, keys: &mut Vec<Key>) {
         let Some(key) = self.at.take() else { return };
-        let whole = self.seen.windows(4).any(|w| w[..3] == [0, 0, 1] && match self.kind {
-            0x1b => matches!(w[3] & 0x1f, 5 | 7),
-            0x24 => matches!(w[3] >> 1 & 0x3f, 16..=21 | 32 | 33),
-            _ => w[3] == 0xb3,
-        });
-        if whole {
+        if is_whole_picture(&self.seen, self.kind) {
             keys.push(key);
         }
         self.seen.clear();

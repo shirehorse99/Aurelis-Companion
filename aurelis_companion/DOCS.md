@@ -29,6 +29,12 @@ television boxes share work. It does six things:
   the provider may refuse it. When it refuses three times in a row the Companion stops offering the
   relay for six hours and says why on its Overview page, and the televisions play directly. To stop
   it altogether, set the `stream_relay` option to `false`.
+* **Pauses and rewinds live television.** A channel played through the Companion is kept on this machine's
+  disk while it is watched, for the last 60 minutes, so a television can pause it, go back, and carry on
+  where it left off. It is removed when nobody is watching the channel any more. An hour of one HD channel
+  is about 4 GB. Change how long is kept with `timeshift_minutes`, or switch it off with `timeshift`. It
+  needs `stream_relay`, and it is not offered on a machine that keeps its data on an SD card or eMMC,
+  because it writes all the time a television is on.
 * **Downloads guides once.** It fetches your guide (XMLTV) files itself, on their own schedule, and
   hands the copy to each box, so the boxes do not each download the same large file.
 * **Keeps a copy of the master television's household settings.** The master box puts its settings

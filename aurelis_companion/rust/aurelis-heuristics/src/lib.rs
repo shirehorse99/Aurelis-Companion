@@ -522,7 +522,28 @@ pub mod channel_name_keys {
 
     /// Mirrors `ChannelNameKeys.normalizeForMatch`.
     pub fn normalize_for_match(name: &str) -> String {
-        normalize_words_for_match(name).join("")
+        keep_guide_name(name, normalize_words_for_match(name).join(""))
+    }
+
+    /// Mirrors `ChannelNameKeys.keepGuideName`: a guide id whose name the rules dropped keeps it.
+    /// "gold.uk" and "5.uk" were both keyed "uk", and U&Gold printed Channel 5's evening.
+    fn keep_guide_name(raw: &str, key: String) -> String {
+        if key.len() != 2 {
+            return key;
+        }
+        let id = raw.trim();
+        let Some((base, tail)) = id.split_once('@').map_or(id, |(id, _)| id).rsplit_once('.') else {
+            return key;
+        };
+        if id.contains(char::is_whitespace) || base.is_empty() || !tail.eq_ignore_ascii_case(&key) {
+            return key;
+        }
+        let named = normalize_words_for_match(base).join("");
+        if !named.is_empty() {
+            return named;
+        }
+        let bare: String = base.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+        if bare.is_empty() { key } else { bare }
     }
 
     /// Mirrors `ChannelNameKeys.normalizeWordsForMatch`.
@@ -1043,6 +1064,17 @@ mod tests {
     fn fold_decorations_strips_unicode_symbols() {
         assert_eq!(channel_name_keys::fold_decorations("BBC One Wales HD ◉"), "BBC One Wales HD  ");
         assert_eq!(channel_name_keys::fold_decorations("RTÉ One"), "RTE One");
+    }
+
+    #[test]
+    fn a_guide_id_never_shrinks_to_its_country() {
+        // U&Gold printed Channel 5's evening: "gold.uk" and "5.uk" were both "uk" (.16, 23 Dec 2026).
+        for (id, key) in [
+            ("gold.uk", "gold"), ("5.uk", "channel5"), ("raw.us", "raw"), ("gold.uk@HD", "gold"), ("hd.uk", "hd"),
+            ("quest.uk", "quest"), ("GoldRadio.uk", "goldradio"), ("sky.3835", "sky3835"), ("uk", "uk"), ("UK HD", "uk"),
+        ] {
+            assert_eq!(channel_name_keys::normalize_for_match(id), key, "{id}");
+        }
     }
 
     #[test]

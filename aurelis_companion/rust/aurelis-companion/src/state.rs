@@ -286,6 +286,7 @@ impl AppState {
         apply_stage(&mut card, self.config.stage_enabled, inner.paused, &inner.facts);
         apply_stream_relay(&mut card, self.config.stream_relay, inner.paused, self.stream_relay.stepped_aside());
         apply_timeshift(&mut card, self.config.timeshift_enabled, inner.paused);
+        apply_live_rewind(&mut card);
         apply_transcode(&mut card, self.config.transcode_enabled, inner.paused);
         apply_tuner(&mut card, self.config.tuner_enabled, inner.paused);
         apply_homeassistant(&mut card, self.config.homeassistant_enabled, inner.paused, self.ha.notifications_enabled());
@@ -326,6 +327,7 @@ impl AppState {
                 apply_stage(&mut card, self.config.stage_enabled, inner.paused, &inner.facts);
                 apply_stream_relay(&mut card, self.config.stream_relay, inner.paused, self.stream_relay.stepped_aside());
                 apply_timeshift(&mut card, self.config.timeshift_enabled, inner.paused);
+                apply_live_rewind(&mut card);
                 apply_transcode(&mut card, self.config.transcode_enabled, inner.paused);
                 apply_tuner(&mut card, self.config.tuner_enabled, inner.paused);
                 apply_homeassistant(&mut card, self.config.homeassistant_enabled, inner.paused, self.ha.notifications_enabled());
@@ -744,6 +746,26 @@ fn apply_timeshift(card: &mut Card, enabled: bool, paused: bool) {
     }
 }
 
+pub const LIVE_REWIND_SD_REASON: &str = "this machine keeps its data on an SD card or eMMC, which writing every channel to all day would wear out";
+
+/// Televisions send every channel they show through here only when this is on: it takes the shared
+/// streams, somewhere to keep them, and a disk that can be written to all day.
+fn apply_live_rewind(card: &mut Card) {
+    let c = &card.capabilities;
+    let why = if !c.stream_relay {
+        card.declined.get("streamRelay").cloned()
+    } else if !c.timeshift {
+        card.declined.get("timeshift").cloned()
+    } else {
+        card.host.on_sd_card.then(|| LIVE_REWIND_SD_REASON.to_string())
+    };
+    card.capabilities.live_rewind = why.is_none() && c.stream_relay && c.timeshift;
+    match why {
+        Some(why) => card.declined.insert("liveRewind".to_string(), why),
+        None => card.declined.remove("liveRewind"),
+    };
+}
+
 pub const TRANSCODE_OFF_REASON: &str = "switched off in the Companion's options (transcode)";
 
 fn apply_transcode(card: &mut Card, enabled: bool, paused: bool) {
@@ -919,10 +941,18 @@ mod tests {
         let c = s.card();
         assert!(!c.capabilities.timeshift);
         assert_eq!(c.declined.get("timeshift").map(String::as_str), Some(TIMESHIFT_OFF_REASON));
+        assert!(!c.capabilities.live_rewind);
+        assert_eq!(c.declined.get("liveRewind").map(String::as_str), Some(TIMESHIFT_OFF_REASON));
 
         let s2 = test_state(test_config());
-        assert!(s2.card().capabilities.timeshift);
+        assert!(s2.card().capabilities.timeshift && s2.card().capabilities.live_rewind);
+        s2.lock().facts.on_sd_card = true;
+        let on_sd = s2.card();
+        assert!(on_sd.capabilities.timeshift && !on_sd.capabilities.live_rewind);
+        assert_eq!(on_sd.declined.get("liveRewind").map(String::as_str), Some(LIVE_REWIND_SD_REASON));
+        s2.lock().facts.on_sd_card = false;
         s2.set_paused(true);
+        assert!(!s2.card().capabilities.live_rewind);
         assert!(!s2.card().capabilities.timeshift);
         assert_eq!(s2.card().declined.get("timeshift").map(String::as_str), Some(PAUSED_RUNNER_REASON));
     }

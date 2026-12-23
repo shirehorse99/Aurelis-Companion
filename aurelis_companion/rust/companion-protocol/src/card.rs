@@ -76,6 +76,10 @@ pub struct Capabilities {
     /// `/v1/guide_listings`: one guide channel's programmes, for a channel whose TV guide was just chosen (0.2.62).
     #[serde(default)]
     pub guide_listings: bool,
+    /// `/v1/relay/live?player=`: a live channel is kept as it goes through, so that its television can stop
+    /// reading for as long as it likes, go back and return to live (0.2.63).
+    #[serde(default)]
+    pub live_rewind: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,7 +106,7 @@ mod tests {
 
     const EXAMPLE: &str = r#"{"protocol":[1],"version":"0.1.0","host":{"arch":"amd64","ramMb":3870,"freeRamMb":1410,"diskFreeMb":402000,"onSdCard":false,"benchScore":812,"label":"Intel NUC (HA OS)"},
  "state":"available","busyReason":null,"paired":true,"householdFingerprint":"a1b2c3",
- "capabilities":{"aiStore":true,"guideStore":true,"pictureStore":false,"aiRunner":false,"heavyPass":false,"dvr":false,"streamRelay":false,"timeshift":false,"transcode":false,"stage":false,"tuner":false,"homeassistant":false,"notifications":false,"lineup":false,"pictureSizes":false,"broadcasters":false,"dvrDownload":false,"boxRecordings":false,"guideListings":false},
+ "capabilities":{"aiStore":true,"guideStore":true,"pictureStore":false,"aiRunner":false,"heavyPass":false,"dvr":false,"streamRelay":false,"timeshift":false,"transcode":false,"stage":false,"tuner":false,"homeassistant":false,"notifications":false,"lineup":false,"pictureSizes":false,"broadcasters":false,"dvrDownload":false,"boxRecordings":false,"guideListings":false,"liveRewind":false},
  "declined":{"pictureStore":"turned off until the household enables it","aiRunner":"stage 2","heavyPass":"stage 3"},
  "disk":{"budgetMb":20480,"usedMb":{"ai":3,"guide":180,"picture":0,"dvr":0,"stage":0}},"assessedAtMs":0,"householdBundleAtMs":null}"#;
 

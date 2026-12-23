@@ -1,7 +1,11 @@
 //! Multi-Room Stream Relay & Concurrent Fan-Out: allows multiple televisions and DVR captures
 //! in the household to share a single upstream IPTV provider connection over LAN.
+//!
+//! What comes in is kept for a while (`timeshift.rs`) and every television is served from there, so
+//! each can pause, go back and catch up on its own while the provider sees one connection.
 
 use crate::state::AppState;
+use crate::timeshift::{Reader, TimeshiftBuffer, TimeshiftInfo};
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
@@ -11,7 +15,7 @@ use hmac::{Hmac, Mac};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
@@ -39,6 +43,29 @@ pub const HOST_COOLDOWN_MAX_MS: i64 = 10 * 60_000;
 pub const MAX_UPSTREAM_PER_HOST: usize = 2;
 /// Waits before each reconnect after a flowing stream drops, in seconds; then the relay stops.
 pub const RECONNECT_WAITS_S: [u64; 3] = [2, 5, 10];
+/// A stream that has flowed this long since its last drop has its reconnects back: a channel left on
+/// all evening drops now and then, and four drops in five hours is not a provider refusing.
+pub const FLOWING_AGAIN: Duration = Duration::from_secs(60);
+/// The most connections to one box in the house (an aerial tuner) at once. It has no account to
+/// lock, says itself when it is full, and is left out of the refusals above.
+pub const MAX_AT_HOME: usize = 4;
+/// The grace period for a player that gives its name: it comes back under it within a moment or not at all.
+const NAMED_GRACE_SECS: u64 = 3;
+/// How long a new connection waits for the one it replaces to be closed.
+const LET_GO: Duration = Duration::from_secs(1);
+/// After the disk would not take what is kept, channels go through without being kept for this long.
+const DISK_TROUBLE_MS: i64 = 10 * 60_000;
+/// A player whose connection broke asks again within this time, or it has gone.
+const LEFT_OFF: Duration = Duration::from_secs(120);
+/// What a television had been sent but not yet shown when its connection broke, about.
+const NOT_YET_SHOWN_MS: i64 = 3_000;
+/// Nearer than this to the newest, a player that comes back to a live channel is given it live.
+const AS_GOOD_AS_LIVE_MS: i64 = 10_000;
+
+/// Whether an address is a box on the household's own network.
+pub fn at_home(host: &str) -> bool {
+    host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private() || ip.is_link_local())
+}
 
 /// The provider a stream belongs to, by host name.
 pub fn host_of(url: &str) -> String {
@@ -46,6 +73,37 @@ pub fn host_of(url: &str) -> String {
 }
 
 type HmacSha256 = Hmac<Sha256>;
+
+impl LeftOff {
+    fn of(p: Player) -> Option<LeftOff> {
+        let relay = &p.guard.relay;
+        let ts = relay.timeshift.as_ref()?;
+        let at_ms = ts.at_of(p.reached.load(Ordering::Relaxed))?;
+        let moved_on = at_ms - p.started_ms.or_else(|| ts.epoch_ms())? >= AS_GOOD_AS_LIVE_MS;
+        Some(LeftOff {
+            opening: p.opening?,
+            key: relay.key.clone(),
+            at_ms,
+            stuck: if moved_on { 0 } else { p.stuck + 1 },
+            since: Instant::now(),
+        })
+    }
+}
+
+/// Why something a provider sent is not a stream that can be kept and passed on, if it is not: a
+/// playlist only names the pieces, which the television has to fetch itself.
+fn not_a_stream(content_type: &str, first: &[u8]) -> Option<&'static str> {
+    let kind = content_type.to_ascii_lowercase();
+    let text = first.trim_ascii_start();
+    if kind.contains("mpegurl") || text.starts_with(b"#EXTM3U") {
+        return Some("this channel comes as a playlist, which only the television can follow");
+    }
+    if kind.contains("dash+xml") || text.starts_with(b"<MPD") {
+        return Some("this channel comes in pieces, which only the television can follow");
+    }
+    (kind.starts_with("text/html") || text.starts_with(b"<!DOCTYPE") || text.starts_with(b"<html"))
+        .then_some("the provider sent a page, not a channel")
+}
 
 pub struct ActiveRelay {
     pub key: String,
@@ -61,20 +119,69 @@ pub struct ActiveRelay {
     pub recent_chunks: Arc<RwLock<VecDeque<Bytes>>>,
     pub recent_bytes: Arc<AtomicUsize>,
     pub stop_tx: watch::Sender<bool>,
-    pub has_paused_subscriber: Arc<std::sync::atomic::AtomicBool>,
-    pub timeshift: Option<Arc<crate::timeshift::TimeshiftBuffer>>,
+    pub timeshift: Option<Arc<TimeshiftBuffer>>,
+    /// True once the provider's connection is closed.
+    pub over_tx: watch::Sender<bool>,
+    /// Watched by a player that gives its name, and so says when it has gone.
+    pub named: AtomicBool,
     /// Why the relay stopped, once it has: televisions waiting for it are told at once.
     pub failure: Arc<RwLock<Option<String>>>,
 }
 
+impl ActiveRelay {
+    fn unwatched(&self) -> bool {
+        self.active_subscribers.load(Ordering::SeqCst) == 0
+    }
+
+    fn why_stopped(&self) -> Option<String> {
+        self.failure.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 pub struct SubscriberGuard {
     relay: Arc<ActiveRelay>,
+    released: AtomicBool,
+}
+
+impl SubscriberGuard {
+    /// Stops counting this television, once however often it is asked.
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.relay.active_subscribers.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
-        self.relay.active_subscribers.fetch_sub(1, Ordering::SeqCst);
+        self.release();
     }
+}
+
+/// One television's player and what it is watching through here. A player shows one channel at a
+/// time, so the next one it asks for ends this one at once: the provider's connection must not be
+/// held for a channel that has been left while the player is refused the one it went to.
+struct Player {
+    number: u64,
+    guard: Arc<SubscriberGuard>,
+    /// Where on the channel's clock its stream began; none is the channel's very beginning.
+    started_ms: Option<i64>,
+    since: Instant,
+    end_tx: watch::Sender<bool>,
+    /// The television's own number for this opening of the channel, and how far it has been sent.
+    opening: Option<String>,
+    reached: Arc<AtomicU64>,
+    stuck: u32,
+}
+
+/// Where a player had got to when its connection broke. Its software asks for the same address again
+/// by itself, and that must not take the viewer back to where the address began, nor on to live.
+struct LeftOff {
+    opening: String,
+    key: String,
+    at_ms: i64,
+    stuck: u32,
+    since: Instant,
 }
 
 pub struct StreamRelayManager {
@@ -90,6 +197,10 @@ pub struct StreamRelayManager {
     refusals_file: Option<std::path::PathBuf>,
     /// Per provider host: not to be asked again before this time, and refusals in a row.
     cooldowns: std::sync::Mutex<HashMap<String, (i64, u32)>>,
+    players: std::sync::Mutex<HashMap<String, Player>>,
+    left_off: std::sync::Mutex<HashMap<String, LeftOff>>,
+    next_player: AtomicU64,
+    disk_trouble_until: AtomicI64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -177,7 +288,76 @@ impl StreamRelayManager {
             last_success_ms: AtomicI64::new(last_success),
             refusals_file,
             cooldowns: std::sync::Mutex::new(HashMap::new()),
+            players: std::sync::Mutex::new(HashMap::new()),
+            left_off: std::sync::Mutex::new(HashMap::new()),
+            next_player: AtomicU64::new(1),
+            disk_trouble_until: AtomicI64::new(0),
         })
+    }
+
+    fn players(&self) -> std::sync::MutexGuard<'_, HashMap<String, Player>> {
+        self.players.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The player is about to be given something else: what it was watching ends now.
+    pub fn let_go(&self, player: &str) {
+        self.end_player(player);
+    }
+
+    fn end_player(&self, player: &str) -> Option<Arc<ActiveRelay>> {
+        let p = self.players().remove(player)?;
+        p.guard.release();
+        p.end_tx.send_replace(true);
+        Some(p.guard.relay.clone())
+    }
+
+    /// The player is going somewhere that does not come through here, to the provider itself perhaps:
+    /// its channel is closed now, not after the grace period, unless somebody else is watching it.
+    pub async fn leave(&self, player: &str) {
+        let Some(relay) = self.end_player(player).filter(|r| r.unwatched()) else { return };
+        let mut over = relay.over_tx.subscribe();
+        relay.stop_tx.send_replace(true);
+        let _ = tokio::time::timeout(LET_GO, over.wait_for(|over| *over)).await;
+    }
+
+    /// Notes what a player is watching. Its number tells this stream from a later one of the same player.
+    fn note_player(&self, player: &str, mut noted: Player) -> u64 {
+        noted.guard.relay.named.store(true, Ordering::Relaxed);
+        noted.number = self.next_player.fetch_add(1, Ordering::Relaxed);
+        let number = noted.number;
+        self.players().insert(player.to_string(), noted);
+        number
+    }
+
+    /// The player's stream is over. Where it had got to is kept a while, in case it comes back.
+    fn forget_player(&self, player: &str, number: u64) {
+        let mut players = self.players();
+        if players.get(player).is_some_and(|p| p.number == number) {
+            let gone = players.remove(player);
+            drop(players);
+            if let Some(left) = gone.and_then(LeftOff::of) {
+                let mut kept = self.left_off.lock().unwrap_or_else(|e| e.into_inner());
+                kept.retain(|_, l| l.since.elapsed() < LEFT_OFF);
+                kept.insert(player.to_string(), left);
+            }
+        }
+    }
+
+    /// Ends what the player was watching, and says where to carry on from when this is the same
+    /// opening of the same channel again: its connection broke, nobody chose anything.
+    fn come_back(&self, player: &str, opening: Option<&str>, key: &str) -> Option<(i64, u32)> {
+        let watching = self.players().remove(player);
+        let left = match watching {
+            Some(p) => {
+                p.guard.release();
+                p.end_tx.send_replace(true);
+                LeftOff::of(p)
+            }
+            None => self.left_off.lock().unwrap_or_else(|e| e.into_inner()).remove(player),
+        }?;
+        (Some(left.opening.as_str()) == opening && left.key == key && left.since.elapsed() < LEFT_OFF)
+            // Breaking off at the same spot again and again, a little more of it is left out each time.
+            .then(|| (left.at_ms + (left.stuck.saturating_sub(1) as i64 * 2 - 1) * NOT_YET_SHOWN_MS, left.stuck))
     }
 
     /// Why this provider must not be asked now, or `None`.
@@ -303,22 +483,29 @@ impl StreamRelayManager {
                     if let Some(why) = self.cooldown_reason(&host) {
                         return Err(why);
                     }
+                    // A channel nobody is watching any more gives its connection up to this one, and
+                    // this one waits until it is closed: many accounts have a single line.
+                    let left: Vec<Arc<ActiveRelay>> = write.values()
+                        .filter(|r| r.unwatched() && host_of(&r.upstream_url) == host).cloned().collect();
+                    let mut closing = Vec::new();
+                    for relay in left {
+                        write.remove(&relay.key);
+                        closing.push(relay.over_tx.subscribe());
+                        relay.stop_tx.send_replace(true);
+                    }
                     let held = write.values().filter(|r| host_of(&r.upstream_url) == host).count();
-                    if held >= MAX_UPSTREAM_PER_HOST {
+                    if held >= if at_home(&host) { MAX_AT_HOME } else { MAX_UPSTREAM_PER_HOST } {
                         return Err(format!("the Companion already holds {held} connections to {host}; play this one directly"));
                     }
                     let (broadcast_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
                     let (stop_tx, stop_rx) = watch::channel(false);
                     let now = (self.wall)();
-                    let timeshift = if let Some(dir) = &self.timeshift_dir {
-                        if self.timeshift_minutes > 0 {
-                            crate::timeshift::TimeshiftBuffer::new(&key, dir, self.timeshift_minutes, self.wall.clone()).ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let kept_in = self.timeshift_dir.as_ref()
+                        .filter(|_| self.timeshift_minutes > 0 && now >= self.disk_trouble_until.load(Ordering::Relaxed));
+                    let timeshift = kept_in.and_then(|dir| {
+                        TimeshiftBuffer::new(&key, dir, self.timeshift_minutes, self.wall.clone())
+                            .map_err(|e| eprintln!("live rewind {key}: nothing can be kept in {}: {e}", dir.display())).ok()
+                    });
 
                     let new_relay = Arc::new(ActiveRelay {
                         key: key.clone(),
@@ -334,8 +521,9 @@ impl StreamRelayManager {
                         recent_chunks: Arc::new(RwLock::new(VecDeque::new())),
                         recent_bytes: Arc::new(AtomicUsize::new(0)),
                         stop_tx,
-                        has_paused_subscriber: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                         timeshift,
+                        over_tx: watch::channel(false).0,
+                        named: AtomicBool::new(false),
                         failure: Arc::new(RwLock::new(None)),
                     });
                     write.insert(key.clone(), new_relay.clone());
@@ -344,6 +532,11 @@ impl StreamRelayManager {
                     let mgr = self.clone();
                     let r = new_relay.clone();
                     tokio::spawn(async move {
+                        let _ = tokio::time::timeout(LET_GO, async {
+                            for over in &mut closing {
+                                let _ = over.wait_for(|over| *over).await;
+                            }
+                        }).await;
                         run_upstream_ingest(mgr, r, stop_rx).await;
                     });
 
@@ -362,17 +555,16 @@ impl StreamRelayManager {
         };
 
         let rx = relay.broadcast_tx.subscribe();
-        let guard = SubscriberGuard { relay: relay.clone() };
+        let guard = SubscriberGuard { relay: relay.clone(), released: AtomicBool::new(false) };
 
         Ok((pre_roll, rx, guard))
     }
 
-    pub fn remove_relay(&self, key: &str) {
+    /// Takes a finished relay off the list. A newer one of the same channel stays.
+    fn remove_relay(&self, relay: &Arc<ActiveRelay>) {
         let mut write = self.relays.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = write.remove(key) {
-            if let Some(ts) = &r.timeshift {
-                ts.close();
-            }
+        if write.get(&relay.key).is_some_and(|r| Arc::ptr_eq(r, relay)) {
+            write.remove(&relay.key);
         }
     }
 
@@ -384,9 +576,17 @@ impl StreamRelayManager {
             write.drain().map(|(_, relay)| relay).collect()
         };
         for relay in drained {
+            relay.stop_tx.send_replace(true);
             if let Some(ts) = &relay.timeshift {
                 ts.close();
             }
+        }
+        // Somebody well behind may still be reading a channel that has already stopped.
+        for (_, p) in self.players().drain() {
+            if let Some(ts) = &p.guard.relay.timeshift {
+                ts.close();
+            }
+            p.end_tx.send_replace(true);
         }
         self.cooldowns.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.refusals.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -404,16 +604,18 @@ impl StreamRelayManager {
         read.get(key).cloned()
     }
 
-    pub fn set_paused_subscriber(&self, key: &str, paused: bool) {
-        let read = self.relays.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(relay) = read.get(key) {
-            relay.has_paused_subscriber.store(paused, Ordering::SeqCst);
+    pub fn timeshift_info(&self, key: &str, player: Option<&str>) -> Option<TimeshiftInfo> {
+        let watching = player.and_then(|p| self.players().get(p).map(|p| (p.guard.relay.clone(), p.started_ms, p.since)));
+        if let Some((relay, started, since)) = watching.filter(|(relay, _, _)| relay.key == key) {
+            if let Some(ts) = &relay.timeshift {
+                return Some(TimeshiftInfo {
+                    player_start_ms: started.or_else(|| ts.epoch_ms()),
+                    player_for_ms: Some(since.elapsed().as_millis() as i64),
+                    ..ts.info()
+                });
+            }
         }
-    }
-
-    pub fn timeshift_info(&self, key: &str) -> Option<crate::timeshift::TimeshiftInfo> {
-        let read = self.relays.read().unwrap_or_else(|e| e.into_inner());
-        read.get(key).and_then(|r| r.timeshift.as_ref().map(|ts| ts.info()))
+        self.get_relay(key).and_then(|r| r.timeshift.as_ref().map(|ts| ts.info()))
     }
 
     pub fn active_summaries(&self) -> Vec<RelaySummary> {
@@ -457,8 +659,12 @@ async fn run_upstream_ingest(
     let mut reconnects = 0u32;
     let mut why_stopped: Option<String> = None;
     let host = host_of(&relay.upstream_url);
+    let ours = at_home(&host);
 
     'outer: loop {
+        if *stop_rx.borrow() {
+            break 'outer;
+        }
         if reconnects > 0 {
             // A pause before every reconnect, longer each time; never straight back.
             let Some(wait) = RECONNECT_WAITS_S.get(reconnects as usize - 1) else { break 'outer };
@@ -466,7 +672,7 @@ async fn run_upstream_ingest(
                 _ = tokio::time::sleep(Duration::from_secs(*wait)) => {},
                 _ = stop_rx.changed() => break 'outer,
             }
-            if relay.active_subscribers.load(Ordering::Relaxed) == 0 && !relay.has_paused_subscriber.load(Ordering::Relaxed) {
+            if relay.unwatched() {
                 break 'outer;
             }
         }
@@ -478,7 +684,11 @@ async fn run_upstream_ingest(
             .header("User-Agent", "VLC/3.0.18 LibVLC/3.0.18")
             .header("Accept", "*/*");
 
-        let failed = match req.send().await {
+        let answer = tokio::select! {
+            answer = req.send() => answer,
+            _ = stop_rx.changed() => break 'outer,
+        };
+        let failed = match answer {
             Ok(r) if r.status().is_success() => Ok(r),
             Ok(r) => Err(format!("the provider answered HTTP {}", r.status())),
             Err(e) => Err(format!("the provider could not be reached: {}", crate::guide_store::describe_err(e))),
@@ -490,17 +700,21 @@ async fn run_upstream_ingest(
                 // Before any bytes, a refusal is final: the televisions go direct at once rather
                 // than wait while the relay knocks on the provider (a refused provider is often
                 // one at its connection limit, and every retry is another connection).
-                manager.note_host_refusal(&host);
-                if relay.upstream_bytes_received.load(Ordering::Relaxed) == 0 {
-                    manager.note_refusal(&why);
+                if !ours {
+                    manager.note_host_refusal(&host);
+                    if relay.upstream_bytes_received.load(Ordering::Relaxed) == 0 {
+                        manager.note_refusal(&why);
+                    }
                 }
                 why_stopped = Some(why);
                 break 'outer;
             }
         };
 
+        let content_type = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
         let mut stream = resp.bytes_stream();
         let mut idle_since: Option<Instant> = None;
+        let connected = Instant::now();
 
         loop {
             tokio::select! {
@@ -512,19 +726,28 @@ async fn run_upstream_ingest(
                         Some(Ok(chunk)) => {
                             let len = chunk.len();
                             if relay.upstream_bytes_received.load(Ordering::Relaxed) == 0 {
+                                // The provider has answered, so this counts against nobody.
+                                if let Some(why) = not_a_stream(&content_type, &chunk) {
+                                    why_stopped = Some(why.into());
+                                    break 'outer;
+                                }
+                            }
+                            if relay.upstream_bytes_received.load(Ordering::Relaxed) == 0 && !ours {
                                 manager.note_success();
                                 manager.note_host_success(&host);
                             }
                             relay.upstream_bytes_received.fetch_add(len as u64, Ordering::Relaxed);
                             relay.last_chunk_at_ms.store((manager.wall)(), Ordering::Relaxed);
 
-                            // Append to rolling timeshift buffer
+                            // Every television is served from what is kept, when it is kept.
                             if let Some(ts) = &relay.timeshift {
-                                let _ = ts.write_chunk(&chunk);
-                            }
-
-                            // Append to pre-roll buffer
-                            {
+                                if let Err(e) = ts.write_chunk(&chunk) {
+                                    eprintln!("live rewind {}: the disk would not take it: {e}", relay.key);
+                                    manager.disk_trouble_until.store((manager.wall)() + DISK_TROUBLE_MS, Ordering::Relaxed);
+                                    why_stopped = Some(format!("the Companion's disk would not take the stream: {e}"));
+                                    break 'outer;
+                                }
+                            } else {
                                 let mut recent = relay.recent_chunks.write().unwrap_or_else(|e| e.into_inner());
                                 recent.push_back(chunk.clone());
                                 let mut total = relay.recent_bytes.fetch_add(len, Ordering::Relaxed) + len;
@@ -538,11 +761,10 @@ async fn run_upstream_ingest(
                             }
 
                             let sub_count = relay.active_subscribers.load(Ordering::Relaxed);
-                            let is_paused = relay.has_paused_subscriber.load(Ordering::Relaxed);
-                            if sub_count > 0 || is_paused {
+                            if sub_count > 0 {
                                 idle_since = None;
-                                if sub_count > 0 {
-                                    relay.total_bytes_relayed.fetch_add((len * sub_count) as u64, Ordering::Relaxed);
+                                relay.total_bytes_relayed.fetch_add((len * sub_count) as u64, Ordering::Relaxed);
+                                if relay.timeshift.is_none() {
                                     let _ = relay.broadcast_tx.send(chunk);
                                 }
                             } else {
@@ -550,7 +772,8 @@ async fn run_upstream_ingest(
                                 match idle_since {
                                     None => idle_since = Some(now),
                                     Some(since) => {
-                                        if now.duration_since(since).as_secs() >= IDLE_GRACE_PERIOD_SECS {
+                                        let named = relay.named.load(Ordering::Relaxed);
+                                        if now.duration_since(since).as_secs() >= if named { NAMED_GRACE_SECS } else { IDLE_GRACE_PERIOD_SECS } {
                                             break 'outer;
                                         }
                                     }
@@ -573,8 +796,11 @@ async fn run_upstream_ingest(
             }
         }
 
-        if relay.active_subscribers.load(Ordering::Relaxed) == 0 && !relay.has_paused_subscriber.load(Ordering::Relaxed) {
+        if relay.unwatched() {
             break 'outer;
+        }
+        if connected.elapsed() >= FLOWING_AGAIN {
+            reconnects = 0;
         }
         reconnects += 1;
         if reconnects > MAX_RECONNECTS {
@@ -586,44 +812,165 @@ async fn run_upstream_ingest(
     // (to the direct stream it holds as a fallback) instead of waiting on a silent connection.
     *relay.failure.write().unwrap_or_else(|e| e.into_inner()) =
         Some(why_stopped.unwrap_or_else(|| "the relay stopped".into()));
-    let _ = relay.stop_tx.send(true);
-    manager.remove_relay(&relay.key);
+    manager.remove_relay(&relay);
+    // One that is behind live still gets what was kept.
+    if let Some(ts) = &relay.timeshift {
+        ts.finish();
+    }
+    relay.over_tx.send_replace(true);
+    relay.stop_tx.send_replace(true);
 }
 
-fn parse_relay_query(query_str: Option<&str>) -> (Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>) {
-    let mut url = None;
-    let mut channel_id = None;
-    let mut channel_name = None;
-    let mut token = None;
-    let mut expires = None;
+/// What a stream address asks for. A television writes it with Java's `URLEncoder`, so every escape
+/// is read, not only the few a plain address needs.
+#[derive(Debug, Default)]
+struct Asked {
+    url: Option<String>,
+    token: Option<String>,
+    expires: Option<i64>,
+    channel_id: Option<String>,
+    channel_name: Option<String>,
+    /// Which player is asking: one shows one channel at a time.
+    player: Option<String>,
+    /// Its own number for this opening: the same one again is the same viewing, broken off.
+    opening: Option<String>,
+    from_ms: Option<i64>,
+}
 
-    if let Some(q) = query_str {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                match k {
-                    "url" => {
-                        let decoded = v.replace("%3A", ":").replace("%2F", "/").replace("%3F", "?").replace("%3D", "=").replace("%26", "&");
-                        url = Some(decoded);
-                    }
-                    "channel_id" => channel_id = Some(v.to_string()),
-                    "channel_name" => channel_name = Some(v.to_string()),
-                    "token" => {
-                        let dec = v.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=");
-                        token = Some(dec);
-                    }
-                    "expires" => expires = v.parse::<i64>().ok(),
-                    _ => {}
-                }
-            }
+fn asked(query: Option<&str>) -> Asked {
+    let mut out = Asked::default();
+    let Ok(parsed) = reqwest::Url::parse(&format!("http://companion/?{}", query.unwrap_or_default())) else { return out };
+    for (k, v) in parsed.query_pairs() {
+        let v = v.into_owned();
+        match &*k {
+            "url" => out.url = Some(v),
+            // A plus sign sent as it stands reads as a space.
+            "token" => out.token = Some(v.replace(' ', "+")),
+            "expires" => out.expires = v.parse().ok(),
+            "channel_id" => out.channel_id = Some(v),
+            "channel_name" => out.channel_name = Some(v),
+            "player" => out.player = Some(v).filter(|p| !p.is_empty() && p.len() <= 64),
+            "opening" => out.opening = Some(v).filter(|o| !o.is_empty() && o.len() <= 64),
+            "from_ms" => out.from_ms = v.parse().ok(),
+            _ => {}
         }
     }
-    (url, channel_id, channel_name, token, expires)
+    out
 }
 
-pub async fn live_relay_route(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-) -> Response {
+/// The channel an address asks for, once it is shown to come from a paired television. A refusal is
+/// logged with its reason and never with the address, which carries the household's login.
+fn admitted(state: &AppState, asked: &Asked, what: &str) -> Result<(String, String), Response> {
+    let refuse = |status: StatusCode, why: &str| {
+        eprintln!("stream relay: refused a request for {what}: {why}");
+        (status, why.to_string()).into_response()
+    };
+    let Some(url) = asked.url.clone().filter(|u| !u.trim().is_empty()) else {
+        return Err(refuse(StatusCode::BAD_REQUEST, "missing 'url' parameter"));
+    };
+    let (Some(token), Some(expires)) = (&asked.token, asked.expires) else {
+        return Err(refuse(StatusCode::UNAUTHORIZED, "the address is not signed"));
+    };
+    let Some(secret) = state.auth.household_secret() else {
+        return Err(refuse(StatusCode::UNAUTHORIZED, "this Companion is not paired"));
+    };
+    let key = url_hash(&url);
+    let now = state.wall_ms();
+    if now > expires {
+        return Err(refuse(StatusCode::UNAUTHORIZED, "the address has run out"));
+    }
+    if !state.stream_relay.verify_stream_token(&secret, &key, token, expires, now) {
+        return Err(refuse(StatusCode::UNAUTHORIZED, "the signature is not this household's"));
+    }
+    Ok((url, key))
+}
+
+fn video(rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::convert::Infallible>>) -> Response {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "video/mp2t"),
+            (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
+            (header::CONNECTION, "keep-alive"),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+fn no_stream(status: StatusCode, why: &str) -> Response {
+    eprintln!("stream relay: nothing to send: {why}");
+    (status, format!("Companion relay: {why}")).into_response()
+}
+
+/// Who is watching, and for which time of asking.
+struct Viewer {
+    player: Option<String>,
+    opening: Option<String>,
+    stuck: u32,
+}
+
+/// Serves one television from what is kept of the channel, at its own pace.
+async fn send_kept(state: &Arc<AppState>, mut reader: Reader, started_ms: Option<i64>, guard: SubscriberGuard, by: Viewer) -> Response {
+    let relay = guard.relay.clone();
+    // Answer only once there is something to play. Answering 200 at once and then sending nothing
+    // while the provider refused left every player buffering until its own timeout on every
+    // channel change (26 Nov 2026). A refusal now reaches the television within seconds as a 502,
+    // and its player switches to the direct stream.
+    let first = match tokio::time::timeout(FIRST_BYTES_WAIT, reader.next()).await {
+        Ok(Some(first)) => first,
+        Ok(None) => return no_stream(StatusCode::BAD_GATEWAY, &relay.why_stopped().unwrap_or_else(|| "the relay stopped".into())),
+        Err(_) => return no_stream(StatusCode::GATEWAY_TIMEOUT, &format!("no video from the provider within {} s", FIRST_BYTES_WAIT.as_secs())),
+    };
+    let guard = Arc::new(guard);
+    let (end_tx, mut end_rx) = watch::channel(false);
+    // Held here for a player that gave no name, so that its stream is not ended by the sender going.
+    let unnamed = by.player.is_none().then(|| end_tx.clone());
+    let reached = Arc::new(AtomicU64::new(reader.pos()));
+    let known = by.player.map(|p| {
+        let noted = Player { number: 0, guard: guard.clone(), started_ms, since: Instant::now(), end_tx, opening: by.opening, reached: reached.clone(), stuck: by.stuck };
+        let number = state.stream_relay.note_player(&p, noted);
+        (p, number)
+    });
+    // A paused television takes nothing, so little is held for it here; the rest waits on the disk.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let manager = state.stream_relay.clone();
+    // Paused for longer than is kept, there is nothing left to come back to, and a television
+    // switched off while paused would hold the provider's connection for good.
+    let patience = Duration::from_millis(relay.timeshift.as_ref().map_or(0, |ts| ts.retention_ms)).max(Duration::from_secs(60));
+    tokio::spawn(async move {
+        let _unnamed = unnamed;
+        let mut piece = Some(first);
+        while let Some(bytes) = piece {
+            tokio::select! {
+                _ = end_rx.wait_for(|end| *end) => break,
+                sent = tokio::time::timeout(patience, tx.send(Ok(bytes))) => match sent {
+                    Ok(Ok(())) => reached.store(reader.pos(), Ordering::Relaxed),
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        eprintln!("live rewind {}: a television paused for longer than is kept was let go", relay.key);
+                        break;
+                    }
+                },
+            }
+            piece = tokio::select! {
+                // The television hung up, or its player went to another channel: let go now, not
+                // when the next piece fails to send.
+                _ = tx.closed() => None,
+                _ = end_rx.wait_for(|end| *end) => None,
+                piece = reader.next() => piece,
+            };
+        }
+        guard.release();
+        if let Some((player, number)) = known {
+            manager.forget_player(&player, number);
+        }
+    });
+    video(rx)
+}
+
+pub async fn live_relay_route(State(state): State<Arc<AppState>>, req: Request) -> Response {
     if !state.config.stream_relay {
         return (StatusCode::SERVICE_UNAVAILABLE, "stream relay is disabled").into_response();
     }
@@ -632,45 +979,39 @@ pub async fn live_relay_route(
     if let Some(why) = state.stream_relay.stepped_aside() {
         return (StatusCode::SERVICE_UNAVAILABLE, format!("Companion relay: {why}")).into_response();
     }
-
-    let (url_opt, channel_id, channel_name, token_opt, expires_opt) = parse_relay_query(req.uri().query());
-    let Some(upstream_url) = url_opt else {
-        return (StatusCode::BAD_REQUEST, "missing 'url' parameter").into_response();
+    let asked = asked(req.uri().query());
+    let (upstream_url, key) = match admitted(&state, &asked, "a live channel") {
+        Ok(ok) => ok,
+        Err(refused) => return refused,
     };
-
-    let key = url_hash(&upstream_url);
-
-    // Verify authentication: either valid HMAC stream token or paired household secret
-    let authorized = match (token_opt, expires_opt) {
-        (Some(token), Some(expires)) => {
-            if let Some(secret) = state.auth.household_secret() {
-                state.stream_relay.verify_stream_token(&secret, &key, &token, expires, state.wall_ms())
-            } else {
-                false
-            }
-        }
-        _ => false,
-    };
-
-    if !authorized {
-        return (StatusCode::UNAUTHORIZED, "invalid or expired stream token").into_response();
-    }
-
-    let (mut pre_roll, mut rx_broadcast, guard) = match state.stream_relay.subscribe(&upstream_url, channel_id, channel_name).await {
+    let back = asked.player.as_ref().and_then(|p| state.stream_relay.come_back(p, asked.opening.as_deref(), &key));
+    let (pre_roll, rx_broadcast, guard) = match state.stream_relay.subscribe(&upstream_url, asked.channel_id, asked.channel_name).await {
         Ok(t) => t,
-        Err(e) => return (StatusCode::BAD_GATEWAY, format!("failed to subscribe: {e}")).into_response(),
+        Err(e) => return no_stream(StatusCode::BAD_GATEWAY, &e),
     };
+    match guard.relay.timeshift.clone() {
+        Some(ts) => {
+            // One that was paused or well behind when its connection broke is not thrown on to live.
+            let behind = back.filter(|(at, _)| ts.epoch_ms().is_some() && ts.info().end_ms - at > AS_GOOD_AS_LIVE_MS + NOT_YET_SHOWN_MS);
+            let (reader, started_ms) = match behind {
+                Some((at, _)) => from_time(&ts, at),
+                None => ts.read_live(),
+            };
+            let by = Viewer { player: asked.player, opening: asked.opening, stuck: behind.map_or(0, |(_, stuck)| stuck) };
+            send_kept(&state, reader, started_ms, guard, by).await
+        }
+        None => send_unkept(pre_roll, rx_broadcast, guard).await,
+    }
+}
+
+/// A channel that is not being kept: each piece goes to whoever is reading when it comes.
+async fn send_unkept(mut pre_roll: Vec<Bytes>, mut rx_broadcast: broadcast::Receiver<Bytes>, guard: SubscriberGuard) -> Response {
     let relay = guard.relay.clone();
     let mut stopped = relay.stop_tx.subscribe();
-
-    // Answer only once there is something to play. Answering 200 at once and then sending nothing
-    // while the provider refused left every player buffering until its own timeout on every
-    // channel change (26 Nov 2026). A refusal now reaches the television within seconds as a 502,
-    // and its player switches to the direct stream.
     if pre_roll.is_empty() {
         let first = tokio::time::timeout(FIRST_BYTES_WAIT, async {
             loop {
-                if let Some(why) = relay.failure.read().unwrap_or_else(|e| e.into_inner()).clone() {
+                if let Some(why) = relay.why_stopped() {
                     return Err(why);
                 }
                 tokio::select! {
@@ -686,19 +1027,11 @@ pub async fn live_relay_route(
         }).await;
         match first {
             Ok(Ok(chunk)) => pre_roll.push(chunk),
-            Ok(Err(why)) => {
-                drop(guard);
-                return (StatusCode::BAD_GATEWAY, format!("Companion relay: {why}")).into_response();
-            }
-            Err(_) => {
-                drop(guard);
-                return (StatusCode::GATEWAY_TIMEOUT, format!("Companion relay: no video from the provider within {} s", FIRST_BYTES_WAIT.as_secs())).into_response();
-            }
+            Ok(Err(why)) => return no_stream(StatusCode::BAD_GATEWAY, &why),
+            Err(_) => return no_stream(StatusCode::GATEWAY_TIMEOUT, &format!("no video from the provider within {} s", FIRST_BYTES_WAIT.as_secs())),
         }
     }
-
-    let (tx, rx_mpsc) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
-
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
         let _guard = guard; // Drops when this task ends, decrementing active subscribers
         for chunk in pre_roll {
@@ -708,7 +1041,6 @@ pub async fn live_relay_route(
         }
         loop {
             tokio::select! {
-                // The television hung up: let go now, not when the next chunk fails to send.
                 _ = tx.closed() => break,
                 // The relay finished: end this television's stream so its player moves on.
                 _ = stopped.changed() => break,
@@ -725,21 +1057,7 @@ pub async fn live_relay_route(
             }
         }
     });
-
-    let stream = futures_util::stream::unfold(rx_mpsc, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    });
-
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "video/mp2t"),
-            (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
-            (header::CONNECTION, "keep-alive"),
-        ],
-        Body::from_stream(stream),
-    )
-        .into_response()
+    video(rx)
 }
 
 pub async fn status_route(
@@ -757,215 +1075,72 @@ pub async fn status_route(
     ).into_response()
 }
 
-fn parse_timeshift_query(query_str: Option<&str>) -> (Option<String>, Option<i64>, Option<String>, Option<i64>, Option<String>, Option<String>) {
-    let mut url = None;
-    let mut from_ms = None;
-    let mut token = None;
-    let mut expires = None;
-    let mut channel_id = None;
-    let mut channel_name = None;
-
-    if let Some(q) = query_str {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                match k {
-                    "url" => {
-                        let decoded = v.replace("%3A", ":").replace("%2F", "/").replace("%3F", "?").replace("%3D", "=").replace("%26", "&");
-                        url = Some(decoded);
-                    }
-                    "from_ms" => from_ms = v.parse::<i64>().ok(),
-                    "token" => {
-                        let dec = v.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=");
-                        token = Some(dec);
-                    }
-                    "expires" => expires = v.parse::<i64>().ok(),
-                    "channel_id" => channel_id = Some(v.to_string()),
-                    "channel_name" => channel_name = Some(v.to_string()),
-                    _ => {}
-                }
-            }
-        }
+/// `GET /v1/relay/timeshift?...&from_ms=`: the channel from a time on its own clock. One that is not
+/// being kept any more starts as it goes out.
+pub async fn timeshift_stream_route(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let asked = asked(req.uri().query());
+    let (upstream_url, key) = match admitted(&state, &asked, "part of a channel already shown") {
+        Ok(ok) => ok,
+        Err(refused) => return refused,
+    };
+    if !state.config.stream_relay {
+        return (StatusCode::SERVICE_UNAVAILABLE, "stream relay is disabled").into_response();
     }
-    (url, from_ms, token, expires, channel_id, channel_name)
+    let back = asked.player.as_ref().and_then(|p| state.stream_relay.come_back(p, asked.opening.as_deref(), &key));
+    let (_, _, guard) = match state.stream_relay.subscribe(&upstream_url, asked.channel_id, asked.channel_name).await {
+        Ok(t) => t,
+        Err(e) => return no_stream(StatusCode::BAD_GATEWAY, &e),
+    };
+    let Some(ts) = guard.relay.timeshift.clone() else {
+        return no_stream(StatusCode::CONFLICT, "nothing is being kept of this channel");
+    };
+    let (reader, started_ms) = match back.map(|(at, _)| at).or(asked.from_ms).filter(|_| ts.epoch_ms().is_some()) {
+        Some(from) => from_time(&ts, from),
+        None => ts.read_live(),
+    };
+    let by = Viewer { player: asked.player, opening: asked.opening, stuck: back.map_or(0, |(_, stuck)| stuck) };
+    send_kept(&state, reader, started_ms, guard, by).await
 }
 
-pub async fn timeshift_stream_route(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-) -> Response {
-    let (url_opt, from_ms_opt, token_opt, expires_opt, channel_id, channel_name) = parse_timeshift_query(req.uri().query());
-    let Some(upstream_url) = url_opt else {
-        return (StatusCode::BAD_REQUEST, "missing 'url' parameter").into_response();
-    };
-    let from_ms = from_ms_opt.unwrap_or(0);
-
-    let key = url_hash(&upstream_url);
-    let authorized = match (token_opt, expires_opt) {
-        (Some(token), Some(expires)) => {
-            if let Some(secret) = state.auth.household_secret() {
-                state.stream_relay.verify_stream_token(&secret, &key, &token, expires, state.wall_ms())
-            } else {
-                false
-            }
-        }
-        _ => false,
-    };
-
-    if !authorized {
-        return (StatusCode::UNAUTHORIZED, "invalid or expired stream token").into_response();
-    }
-
-    // Ensure relay is active or start it
-    let relay = match state.stream_relay.get_relay(&key) {
-        Some(r) => r,
-        None => {
-            // Subscribe to initiate the relay if not already running
-            match state.stream_relay.subscribe(&upstream_url, channel_id, channel_name).await {
-                Ok((_, _, _)) => match state.stream_relay.get_relay(&key) {
-                    Some(r) => r,
-                    None => return (StatusCode::BAD_GATEWAY, "failed to start stream relay").into_response(),
-                },
-                Err(e) => return (StatusCode::BAD_GATEWAY, format!("failed to subscribe: {e}")).into_response(),
-            }
-        }
-    };
-
-    let timeshift = match &relay.timeshift {
-        Some(ts) => ts.clone(),
-        None => return (StatusCode::BAD_REQUEST, "timeshift is disabled on this Companion").into_response(),
-    };
-
-    relay.active_subscribers.fetch_add(1, Ordering::SeqCst);
-    let guard = SubscriberGuard { relay: relay.clone() };
-
-    let (tx, rx_mpsc) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
-
-    let ts = timeshift.clone();
-    let r = relay.clone();
-    tokio::spawn(async move {
-        let _guard = guard;
-        crate::timeshift::spawn_timeshift_reader(ts, r, from_ms, tx);
-    });
-
-    let stream = futures_util::stream::unfold(rx_mpsc, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    });
-
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "video/mp2t"),
-            (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
-            (header::CONNECTION, "keep-alive"),
-        ],
-        Body::from_stream(stream),
-    )
-        .into_response()
+fn from_time(ts: &Arc<TimeshiftBuffer>, at_ms: i64) -> (Reader, Option<i64>) {
+    let (reader, at) = ts.read_from(at_ms);
+    (reader, Some(at))
 }
 
-pub async fn timeshift_info_route(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-) -> Response {
-    let (url_opt, _, token_opt, expires_opt, _, _) = parse_timeshift_query(req.uri().query());
-    let Some(upstream_url) = url_opt else {
-        return (StatusCode::BAD_REQUEST, "missing 'url' parameter").into_response();
+pub async fn timeshift_info_route(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let asked = asked(req.uri().query());
+    let (_, key) = match admitted(&state, &asked, "what is kept of a channel") {
+        Ok(ok) => ok,
+        Err(refused) => return refused,
     };
-
-    let key = url_hash(&upstream_url);
-    let authorized = match (token_opt, expires_opt) {
-        (Some(token), Some(expires)) => {
-            if let Some(secret) = state.auth.household_secret() {
-                state.stream_relay.verify_stream_token(&secret, &key, &token, expires, state.wall_ms())
-            } else {
-                false
-            }
-        }
-        _ => false,
+    let body = match state.stream_relay.timeshift_info(&key, asked.player.as_deref()) {
+        Some(info) => serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string()),
+        None => serde_json::json!({ "available": false, "reason": "nothing is being kept of this channel" }).to_string(),
     };
-
-    if !authorized {
-        return (StatusCode::UNAUTHORIZED, "invalid or expired stream token").into_response();
-    }
-
-    match state.stream_relay.timeshift_info(&key) {
-        Some(info) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string()),
-        )
-            .into_response(),
-        None => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({
-                "available": false,
-                "reason": "no active timeshift buffer for this stream"
-            })
-            .to_string(),
-        )
-            .into_response(),
-    }
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-fn parse_pause_query(query_str: Option<&str>) -> (Option<String>, Option<bool>, Option<String>, Option<i64>) {
-    let mut url = None;
-    let mut paused = None;
-    let mut token = None;
-    let mut expires = None;
-
-    if let Some(q) = query_str {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                match k {
-                    "url" => {
-                        let decoded = v.replace("%3A", ":").replace("%2F", "/").replace("%3F", "?").replace("%3D", "=").replace("%26", "&");
-                        url = Some(decoded);
-                    }
-                    "paused" => paused = match v {
-                        "true" | "1" => Some(true),
-                        _ => Some(false),
-                    },
-                    "token" => {
-                        let dec = v.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=");
-                        token = Some(dec);
-                    }
-                    "expires" => expires = v.parse::<i64>().ok(),
-                    _ => {}
-                }
-            }
-        }
+/// `GET /v1/relay/leave?...&player=`: answered once the provider's connection is closed, so that the
+/// television can go to the provider itself without being one connection too many.
+pub async fn leave_route(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let asked = asked(req.uri().query());
+    if let Err(refused) = admitted(&state, &asked, "leaving a channel") {
+        return refused;
     }
-    (url, paused, token, expires)
-}
-
-pub async fn pause_route(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-) -> Response {
-    let (url_opt, paused_opt, token_opt, expires_opt) = parse_pause_query(req.uri().query());
-    let Some(upstream_url) = url_opt else {
-        return (StatusCode::BAD_REQUEST, "missing 'url' parameter").into_response();
-    };
-
-    let key = url_hash(&upstream_url);
-    let authorized = match (token_opt, expires_opt) {
-        (Some(token), Some(expires)) => {
-            if let Some(secret) = state.auth.household_secret() {
-                state.stream_relay.verify_stream_token(&secret, &key, &token, expires, state.wall_ms())
-            } else {
-                false
-            }
-        }
-        _ => false,
-    };
-
-    if !authorized {
-        return (StatusCode::UNAUTHORIZED, "invalid or expired stream token").into_response();
+    if let Some(player) = &asked.player {
+        state.stream_relay.leave(player).await;
     }
-
-    state.stream_relay.set_paused_subscriber(&key, paused_opt.unwrap_or(false));
     (StatusCode::OK, "ok").into_response()
+}
+
+/// `POST /v1/relay/pause`: what televisions up to 23 Dec 2026 say when they pause. Nothing is done
+/// with it. A paused player keeps its connection, which is what holds the channel; this used to hold
+/// it as well, and for good when the television was switched off without another word.
+pub async fn pause_route(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    match admitted(&state, &asked(req.uri().query()), "a pause") {
+        Ok(_) => (StatusCode::OK, "ok").into_response(),
+        Err(refused) => refused,
+    }
 }
 
 #[cfg(test)]
@@ -1171,3 +1346,6 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "stream_relay_tests.rs"]
+mod whole;
