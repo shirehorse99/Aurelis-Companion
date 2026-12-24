@@ -225,6 +225,35 @@ async fn a_television_that_hangs_up_frees_the_connection_within_seconds() {
     assert_eq!(p.open.load(Ordering::SeqCst), 0);
 }
 
+/// `.246`, 24 Dec 2026: the third of three quick jumps closed the old stream and needed four and a half seconds to open
+/// the new one. By then the channel had been let go, and half an hour of it.
+#[tokio::test]
+async fn a_slow_jump_finds_what_was_kept() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/one.ts", p.base);
+    let mut a = r.open("live", &channel, "&player=tv-1").await.bytes_stream();
+    read_on(&mut a, &mut Vec::new(), 50_000).await;
+    let start = r.info(&channel, "tv-1").await["startMs"].as_i64().unwrap();
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
+    let mut b = r.open("timeshift", &channel, &format!("&player=tv-1&from_ms={start}")).await.bytes_stream();
+    let mut held = Vec::new();
+    read_on(&mut b, &mut held, 50_000).await;
+    assert_eq!(check_unbroken(&held), 0, "from the start of what was kept");
+    assert_eq!(p.asked.load(Ordering::SeqCst), 1, "the provider was not asked again");
+}
+
+#[test]
+fn a_channel_nobody_reads_is_given_up_unless_somebody_is_on_the_way_back() {
+    let s = Duration::from_secs;
+    assert!(!is_given_up(s(2), true, None));
+    assert!(is_given_up(s(3), true, None));
+    assert!(!is_given_up(s(3), true, Some(s(4))), "part way through a jump");
+    assert!(is_given_up(s(15), true, Some(s(16))), "it never came");
+    assert!(!is_given_up(s(5), false, None), "one that gave no name has longer");
+    assert!(is_given_up(s(12), false, None));
+}
+
 /// `.246`, 24 Dec 2026: going back to live, the player closed its connection and then said that it was
 /// leaving. By then nobody knew it here, and the aerial tuner it wanted was held for three seconds more.
 #[tokio::test]

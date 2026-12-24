@@ -239,3 +239,27 @@ async fn an_unpaired_companion_deletes_it_under_whoever_is_reading() {
     r.kept.close();
     assert!(tokio::time::timeout(Duration::from_secs(2), reader.next()).await.expect("ends").is_none());
 }
+
+/// `READ_TS=<file> cargo test -p aurelis-companion --release what_a_real_channel_gives -- --ignored --nocapture`: the breaks the live
+/// listener finds in a recording of a channel, given to it as a channel is, and when it first says each.
+#[test]
+#[ignore]
+fn what_a_real_channel_gives() {
+    use std::io::Read;
+    let mut file = std::fs::File::open(std::env::var("READ_TS").unwrap()).unwrap();
+    let (mut scan, mut marks, mut end, mut said) = (Scan::default(), VecDeque::new(), 0u64, 0);
+    let mut chunk = vec![0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut chunk).unwrap();
+        if n == 0 { break; }
+        end += n as u64;
+        scan.feed(end, &chunk[..n], end as i64 / 420, &mut marks);
+        let found = scan.breaks(&marks);
+        if found.len() != said {
+            said = found.len();
+            println!("at {:.0} s: {:?}", scan.at() as f64 / 1000.0, found);
+        }
+    }
+    println!("heard to {:?}, clear {}, {:?}", scan.listener.now().map(|t| t / SECOND), scan.listener.is_clear(), scan.no_breaks_because());
+    println!("{} silences, {} marks, the first sent at {:?}", scan.listener.silences().len(), marks.len(), marks.iter().find(|m| m.picture));
+}

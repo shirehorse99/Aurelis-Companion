@@ -120,7 +120,11 @@ fn classify_sport(title: &str) -> SportKind {
     let padded = format!(" {} ", t);
     if t.contains("extended highlights") {
         SportKind::ExtendedHighlights
-    } else if t.contains("match highlights") || t.contains("highlights") || t.contains("goal rush") {
+    } else if t.contains("match highlights")
+        || t.contains("highlights")
+        || t.contains("goal rush")
+        || (!padded.contains(" vs ") && !padded.contains(" @ ") && !padded.contains(" v ") && is_compilation(&t))
+    {
         SportKind::Highlights
     } else if t.contains("full match") || t.contains("full replay") || t.contains("classic match") {
         SportKind::FullReplay
@@ -129,6 +133,40 @@ fn classify_sport(title: &str) -> SportKind {
     } else {
         SportKind::Other
     }
+}
+
+/// Mirrors `compilationRegex` in SportsModels.kt: "Best Goals 2013/14", "Greatest Tries", "50 Great Moments". `t` is lower case.
+fn is_compilation(t: &str) -> bool {
+    const OF: [&str; 13] = [
+        "goals", "tries", "saves", "knockouts", "wickets", "sixes", "catches", "moments", "finishes", "dunks", "touchdowns", "season", "month",
+    ];
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let words: Vec<&str> = t.split(' ').collect();
+    let opens = |i: usize| -> Option<usize> {
+        let first = words[i].rsplit(|c: char| !word(c)).next().unwrap_or("");
+        let next = words.get(i + 1).copied().unwrap_or("");
+        match first {
+            "best" | "greatest" | "great" => Some(i + 1),
+            "top" if !next.is_empty() && next.chars().all(|c| c.is_ascii_digit()) => Some(i + 2),
+            "all" if next == "the" => Some(i + 2),
+            "goal" | "goals" if next == "of" && words.get(i + 2) == Some(&"the") => Some(i + 3),
+            _ => None,
+        }
+    };
+    (0..words.len()).filter_map(opens).any(|from| {
+        for step in 0..3 {
+            let Some(w) = words.get(from + step) else { return false };
+            let head = w.split(|c: char| !word(c)).next().unwrap_or("");
+            if OF.contains(&head) || head == "year" {
+                return true;
+            }
+            // Only whole words may stand between the two.
+            if head.len() != w.len() || w.is_empty() {
+                return false;
+            }
+        }
+        false
+    })
 }
 
 /// Mirrors `EpgGridCompute.visibleProgrammesForRow`. Window start/end are owned by
@@ -822,6 +860,18 @@ mod tests {
         assert!(slot.has_reminder);
         assert!(slot.is_recording_scheduled);
         assert!(slot.is_sports_programme);
+    }
+
+    // Mirrors SportProgramClassifierTest.classify_aCompilationIsHighlightsHoweverOldItsSeason.
+    #[test]
+    fn a_compilation_is_highlights_however_old_its_season() {
+        for title in ["Premier League: Best Goals 2013/14", "Greatest Premier League Goals", "Top 20 Tries", "Goals of the Season 2019/20", "50 Greatest Ashes Moments"] {
+            assert_eq!(classify_sport(title), SportKind::Highlights, "{title}");
+        }
+        assert_eq!(classify_sport("Great Britain v Goals United"), SportKind::LiveMatch);
+        for title in ["The Great North Run", "Great British Menu", "Best of Friends", "All the", "Top"] {
+            assert_eq!(classify_sport(title), SportKind::Other, "{title}");
+        }
     }
 
     #[test]

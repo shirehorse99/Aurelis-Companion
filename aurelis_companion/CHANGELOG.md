@@ -2,6 +2,12 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.68 — 24 Dec 2026
+
+- Skipping quickly through a channel that is behind live no longer loses what was kept. The television closes one stream before it opens the next; when that took more than three seconds, the channel was let go in between.
+- **The log is worth reading.** The questions every television asks all day long are no longer written down one by one, so what
+  happened to a recording or a paused channel stays in it for days, not minutes. Anything refused, failed or slow is still there.
+
 ## 0.2.67 — 24 Dec 2026
 
 - **The AI work box has proper columns.** They keep their width whatever is in them, and the reason for a refusal has a row of

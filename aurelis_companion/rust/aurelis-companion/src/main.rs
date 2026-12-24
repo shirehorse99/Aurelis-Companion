@@ -1422,15 +1422,34 @@ async fn tracing_middleware(req: Request, next: Next) -> Response {
     let duration = start.elapsed().as_secs_f64();
     let status = response.status().as_u16();
 
-    tracing::info!(
-        method = %method,
-        path = route.as_ref().map_or("unmatched", MatchedPath::as_str),
-        status = status,
-        duration_ms = duration * 1000.0,
-        "http request"
-    );
+    let path = route.as_ref().map_or("unmatched", MatchedPath::as_str);
+    if worth_a_line(path, status, duration) {
+        tracing::info!(method = %method, path = path, status = status, duration_ms = duration * 1000.0, "http request");
+    } else {
+        // Below what a normal run prints; RUST_LOG=trace brings them back.
+        tracing::trace!(method = %method, path = path, status = status, duration_ms = duration * 1000.0, "http request");
+    }
 
     response
+}
+
+/// Whether a request is worth a line in the log. Five televisions ask these every few seconds all day, and a log of nothing else had
+/// pushed out what happened to a paused channel an hour before (24 Dec 2026). One that was refused, failed or was slow always is.
+fn worth_a_line(path: &str, status: u16, seconds: f64) -> bool {
+    const ROUTINE: [&str; 17] = [
+        "/healthz", "/metrics", "/v1/card", "/v1/challenge", "/v1/device/seen", "/v1/notifications/poll", "/v1/notifications/active",
+        "/v1/tv/commands", "/v1/tv/state", "/v1/tv/states", "/v1/tuner/heartbeat", "/v1/tuner/status", "/v1/relay/status",
+        "/v1/relay/timeshift/info", "/v1/dvr/boxes/report", "/v1/ai/get", "/v1/ai/jobs/:id",
+    ];
+    // Held open on purpose until something changes, so its time says nothing.
+    if path == "/v1/lineup/tv/overrides" {
+        return status >= 400;
+    }
+    // "Not here yet" is the ordinary answer to a television looking for something the house may have.
+    if status == 404 && matches!(path, "/v1/ai/get" | "/v1/picture/get" | "/v1/ai/jobs/:id") {
+        return false;
+    }
+    status >= 400 || seconds > 2.0 || !ROUTINE.contains(&path)
 }
 
 /// Ctrl-C, or SIGTERM (what `docker stop` sends to PID 1).
@@ -2151,5 +2170,16 @@ mod tests {
     async fn garbage_pause_body_is_a_400_not_a_panic() {
         let (status, _, _) = send(pause_req(None, "\u{0}&&=&to=")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn the_log_keeps_what_went_wrong_and_drops_the_all_day_questions() {
+        assert!(!worth_a_line("/v1/notifications/poll", 200, 0.004));
+        assert!(!worth_a_line("/v1/lineup/tv/overrides", 200, 25.0), "it waits on purpose");
+        assert!(!worth_a_line("/v1/ai/get", 404, 0.002), "a miss is the usual answer");
+        assert!(worth_a_line("/v1/notifications/poll", 401, 0.004), "a refusal is always worth reading");
+        assert!(worth_a_line("/v1/card", 200, 3.5), "so is a slow answer");
+        assert!(worth_a_line("/v1/relay/timeshift", 200, 0.01));
+        assert!(worth_a_line("/v1/picture/get", 502, 0.2));
     }
 }

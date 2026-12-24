@@ -51,6 +51,10 @@ pub const FLOWING_AGAIN: Duration = Duration::from_secs(60);
 pub const MAX_AT_HOME: usize = 4;
 /// The grace period for a player that gives its name: it comes back under it within a moment or not at all.
 const NAMED_GRACE_SECS: u64 = 3;
+/// A television asks what is kept just before it goes back or forward in it. The player closes one stream before it
+/// opens the next, and one that was slow to stop took four and a half seconds over it: the channel was let go in between,
+/// and with it the half hour that was kept (`.246`, 24 Dec 2026). One that is leaving says so, and is not waited for.
+const JUMP_GRACE_SECS: u64 = 15;
 /// How long a new connection waits for the one it replaces to be closed.
 const LET_GO: Duration = Duration::from_secs(1);
 /// After the disk would not take what is kept, channels go through without being kept for this long.
@@ -124,6 +128,8 @@ pub struct ActiveRelay {
     pub over_tx: watch::Sender<bool>,
     /// Watched by a player that gives its name, and so says when it has gone.
     pub named: AtomicBool,
+    /// When a television last asked what is kept of it.
+    asked_at: std::sync::Mutex<Option<Instant>>,
     /// Why the relay stopped, once it has: televisions waiting for it are told at once.
     pub failure: Arc<RwLock<Option<String>>>,
 }
@@ -527,6 +533,7 @@ impl StreamRelayManager {
                         timeshift,
                         over_tx: watch::channel(false).0,
                         named: AtomicBool::new(false),
+                        asked_at: std::sync::Mutex::new(None),
                         failure: Arc::new(RwLock::new(None)),
                     });
                     write.insert(key.clone(), new_relay.clone());
@@ -608,6 +615,9 @@ impl StreamRelayManager {
     }
 
     pub fn timeshift_info(&self, key: &str, player: Option<&str>) -> Option<TimeshiftInfo> {
+        if let (Some(relay), true) = (self.get_relay(key), player.is_some()) {
+            *relay.asked_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         let watching = player.and_then(|p| self.players().get(p).map(|p| (p.guard.relay.clone(), p.started_ms, p.since)));
         if let Some((relay, started, since)) = watching.filter(|(relay, _, _)| relay.key == key) {
             if let Some(ts) = &relay.timeshift {
@@ -776,7 +786,8 @@ async fn run_upstream_ingest(
                                     None => idle_since = Some(now),
                                     Some(since) => {
                                         let named = relay.named.load(Ordering::Relaxed);
-                                        if now.duration_since(since).as_secs() >= if named { NAMED_GRACE_SECS } else { IDLE_GRACE_PERIOD_SECS } {
+                                        let asked = relay.asked_at.lock().unwrap_or_else(|e| e.into_inner()).map(|at| now.saturating_duration_since(at));
+                                        if is_given_up(now.duration_since(since), named, asked) {
                                             break 'outer;
                                         }
                                     }
@@ -822,6 +833,12 @@ async fn run_upstream_ingest(
     }
     relay.over_tx.send_replace(true);
     relay.stop_tx.send_replace(true);
+}
+
+/// Whether a channel nobody is reading is let go of. `asked` is how long ago a television asked what is kept of it.
+fn is_given_up(idle: Duration, named: bool, asked: Option<Duration>) -> bool {
+    let grace = if named { NAMED_GRACE_SECS } else { IDLE_GRACE_PERIOD_SECS };
+    idle.as_secs() >= grace && asked.is_none_or(|ago| ago.as_secs() >= JUMP_GRACE_SECS)
 }
 
 /// What a stream address asks for. A television writes it with Java's `URLEncoder`, so every escape
