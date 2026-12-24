@@ -142,6 +142,8 @@ pub struct PageView {
     /// The newest AI jobs (the runner's), newest first.
     pub ai_jobs: Vec<crate::ai_jobs::JobSummary>,
     pub ai_refusals: Vec<crate::ai_jobs::AttemptRecord>,
+    /// Finished AI pieces that no television has fetched in good time: how many, and when the first was finished.
+    pub ai_uncollected: Option<(usize, u64)>,
     /// Wall time when the view was taken, for the jobs' ages.
     pub now_ms: i64,
     /// The Betfair relay's last call (never its headers or body), if any since start.
@@ -343,6 +345,7 @@ impl AppState {
             devices: inner.devices.values().cloned().collect(),
             ai_jobs,
             ai_refusals: self.ai_jobs.last_refusals(),
+            ai_uncollected: self.ai_jobs.uncollected(),
             now_ms,
             betfair_last: self.betfair.last_call(),
             guides: self.guides.page_rows(&self.stores.guide),

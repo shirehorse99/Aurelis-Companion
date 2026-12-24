@@ -2,6 +2,13 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.71 — 24 Dec 2026
+
+- **Finished AI work no longer lies here uncollected.** The Companion now remembers which television asked for each piece and
+  tells it what is ready, so a piece is still collected when a reply was lost or the television restarted. This needs the
+  television app of the same day; an older one is served as before.
+- The Overview says when finished pieces have not been collected within twenty minutes, how many there are and for how long.
+
 ## 0.2.70 — 24 Dec 2026
 
 - **AI work starts again sooner after a quiet spell.** When the only AI provider that is answering goes quiet, it is tried again

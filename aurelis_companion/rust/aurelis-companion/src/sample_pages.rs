@@ -31,6 +31,7 @@ pub fn job(now: i64, label: &str, state: JobState, mins: i64, provider: Option<&
         queued_at_ms: (now - mins * MIN) as u64,
         provider: provider.map(Into::into),
         reason: reason.map(Into::into),
+        finished_at_ms: (state == JobState::Done).then_some((now - (mins - 1) * MIN) as u64),
     }
 }
 
@@ -77,6 +78,7 @@ fn a_busy_house(state: &AppState) -> PageView {
         job(now, "sport-ledger", JobState::Done, 46, Some("openrouter"), None),
         job(now, "movie-critic-rail", JobState::Failed, 80, Some("glm"), Some("every provider refused; last cohere: HTTP 429: {\"error\":{\"message\":\"You are using a Trial key, which is limited to 1000 API calls / month. You can continue to use the Tr…")),
     ];
+    v.ai_uncollected = Some((2, (now - 43 * MIN) as u64));
     v.ai_refusals = vec![AttemptRecord { at_ms: (now - 80 * MIN) as u64, provider: "glm".into(), http_code: Some(429), detail: Some("Rate limit reached for requests".into()), free: true, outcome: AttemptOutcome::Failed }];
     v.jobs = (0..30).map(|i| (now - i * 9_000, format!("Betfair listMarketBook: HTTP 200 in {} ms", 70 + i))).collect();
     v.jobs.extend([

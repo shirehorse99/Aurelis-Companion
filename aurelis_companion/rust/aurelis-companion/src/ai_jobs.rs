@@ -13,7 +13,7 @@ use crate::bundle_store::{write_atomic, MAX_CLOCK_LEAD_MS};
 use crate::guide_store::one_line;
 use crate::state::{AppState, WallClock};
 use axum::body::Bytes;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
@@ -34,6 +34,8 @@ pub const MAX_OPEN_JOBS: usize = 200;
 pub const MAX_KEPT_JOBS: usize = 1000;
 /// How long a finished job waits for its television to collect it.
 pub const RESULT_KEPT_MS: u64 = 48 * 3_600_000;
+/// Finished work older than this has been missed: a television asks every two minutes, and every ten while it plays.
+pub const COLLECTED_BY_MS: u64 = 20 * 60_000;
 /// The Companion never shortens the free-slot wait below this (the owner's rule, `FREE_SLOT_WAIT_MS`),
 /// except for a job that says `payNow` outright: a newspaper piece at its press, which the free
 /// providers have already had time to answer (owner, 22 Dec 2026). A short `freeSlotWaitMs` alone
@@ -79,6 +81,23 @@ pub struct JobHeader {
     /// count of such pieces and stops asking for them at its own limit.
     #[serde(default)]
     pub pay_now: bool,
+    /// Which television asked (a digest of its own id), so it can be told which jobs are its own.
+    /// None from one before 24 Dec 2026.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<String>,
+}
+
+/// One of a television's own jobs, as `GET /v1/ai/jobs/mine` lists it: enough to know what to fetch, and no answer in it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnJob {
+    pub id: String,
+    pub state: JobState,
+    pub label: String,
+    pub cache_key: String,
+    pub expires_at_ms: u64,
+    pub paid_allowed: bool,
+    pub decision_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -185,6 +204,8 @@ pub struct JobSummary {
     /// The provider that answered, or else the last one asked; none before the first attempt.
     pub provider: Option<String>,
     pub reason: Option<String>,
+    /// When it was written, or given up on. What the Overview says has waited to be collected counts from here.
+    pub finished_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -206,6 +227,9 @@ pub struct Submitted {
     pub paid_allowed: bool,
     /// Whether the job now held for the key pays without the free-slot wait.
     pub pay_now: bool,
+    /// The job already held was asked for by this same television, whose first reply was lost. Told only that
+    /// somebody had asked, it took its own piece for another's and nobody ever cleared it (24 Dec 2026).
+    pub yours: bool,
 }
 
 /// A job ready to run. The keys stay sealed until the runner calls [`RunnableJob::open`].
@@ -264,6 +288,11 @@ pub fn scrub_detail(s: &str) -> String {
         None => s.to_string(),
     };
     one_line(&kept, DETAIL_MAX_CHARS)
+}
+
+/// What a television calls itself here: a short digest, never a name. Anything else is as good as none.
+fn is_asker(who: &str) -> bool {
+    !who.is_empty() && who.len() <= 64 && who.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Checks a job's JSON and returns its header. The refusal names the field that is wrong.
@@ -347,6 +376,7 @@ pub fn parse_job(plain: &[u8]) -> Result<JobHeader, Refusal> {
         expires_at_ms,
         paid_allowed,
         free_slot_wait_ms,
+        asked_by: text("askedBy").filter(|w| is_asker(w)).map(str::to_string),
         attempt_count: attempts.len(),
     })
 }
@@ -469,6 +499,7 @@ impl JobStore {
                     queued_at_ms: rec.queued_at_ms,
                     provider: rec.provider(),
                     reason: Some(scrub_detail(&reason)),
+                    finished_at_ms: rec.finished_at_ms,
                 };
                 remove_file(&self.dir, &sealed_name(&id));
                 remove_file(&self.dir, &json_name(&id));
@@ -533,7 +564,8 @@ impl JobStore {
                 inner.hurried.push(id.clone());
             }
             let rec = &inner.jobs[&id];
-            return Ok(Submitted { id, queued_at_ms: rec.queued_at_ms, existing: true, paid_allowed: rec.header.paid_allowed, pay_now: rec.header.pay_now });
+            let yours = header.asked_by.is_some() && rec.header.asked_by == header.asked_by;
+            return Ok(Submitted { id, queued_at_ms: rec.queued_at_ms, existing: true, paid_allowed: rec.header.paid_allowed, pay_now: rec.header.pay_now, yours });
         }
         let open = inner.jobs.values().filter(|r| matches!(r.state, JobState::Queued | JobState::Running)).count();
         if open >= MAX_OPEN_JOBS {
@@ -564,7 +596,28 @@ impl JobStore {
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("the job could not be kept: {why}"));
         }
         inner.jobs.insert(id.clone(), rec);
-        Ok(Submitted { id, queued_at_ms: now, existing: false, paid_allowed, pay_now })
+        Ok(Submitted { id, queued_at_ms: now, existing: false, paid_allowed, pay_now, yours: true })
+    }
+
+    /// Every job `who` asked for that is still held, oldest first. This is the record a television puts its own right by:
+    /// a reply it never got, a list it lost and a clearing up that failed all show here as a job it does not expect.
+    pub fn asked_for_by(&self, who: &str) -> Vec<OwnJob> {
+        let now = self.now();
+        let mut inner = self.lock();
+        self.sweep(&mut inner, now);
+        let mut own: Vec<&Record> = inner.jobs.values().filter(|r| r.header.asked_by.as_deref() == Some(who)).collect();
+        own.sort_by(|a, b| a.queued_at_ms.cmp(&b.queued_at_ms).then_with(|| a.id.cmp(&b.id)));
+        own.into_iter()
+            .map(|r| OwnJob {
+                id: r.id.clone(),
+                state: r.state,
+                label: r.header.label.clone(),
+                cache_key: r.header.cache_key.clone(),
+                expires_at_ms: r.header.expires_at_ms,
+                paid_allowed: r.header.paid_allowed,
+                decision_only: r.header.decision_only,
+            })
+            .collect()
     }
 
     /// Jobs told to pay now since the last call, for the runner to look at again at once.
@@ -765,6 +818,22 @@ impl JobStore {
         all
     }
 
+    /// Finished pieces nobody has fetched within [COLLECTED_BY_MS]: how many, and when the first was finished.
+    /// 22 of them lay here through the evening of 24 Dec 2026 and only a person counting could have known.
+    pub fn uncollected(&self) -> Option<(usize, u64)> {
+        let now = self.now();
+        let mut inner = self.lock();
+        self.sweep(&mut inner, now);
+        let late: Vec<u64> = inner
+            .jobs
+            .values()
+            .filter(|r| r.state == JobState::Done)
+            .filter_map(|r| r.finished_at_ms)
+            .filter(|at| now.saturating_sub(*at) >= COLLECTED_BY_MS)
+            .collect();
+        late.iter().min().map(|first| (late.len(), *first))
+    }
+
     pub fn recent(&self, n: usize) -> Vec<JobSummary> {
         let now = self.now();
         let mut inner = self.lock();
@@ -780,6 +849,7 @@ impl JobStore {
                 queued_at_ms: r.queued_at_ms,
                 provider: r.provider(),
                 reason: r.reason.clone(),
+                finished_at_ms: r.finished_at_ms,
             })
             .chain(inner.tombstones.iter().cloned())
             .collect();
@@ -837,6 +907,7 @@ pub async fn submit_route(State(state): State<Arc<AppState>>, Extension(session)
             let mut v = serde_json::json!({ "id": s.id, "queuedAtMs": s.queued_at_ms, "paidAllowed": s.paid_allowed, "payNow": s.pay_now });
             if s.existing {
                 v["existing"] = Value::Bool(true);
+                v["yours"] = Value::Bool(s.yours);
             }
             session.sealed_json(status, &v)
         }
@@ -857,6 +928,20 @@ pub async fn get_route(State(state): State<Arc<AppState>>, Extension(session): E
         },
         None => session.sealed_reason(StatusCode::NOT_FOUND, NO_SUCH_JOB),
     }
+}
+
+#[derive(serde::Deserialize)]
+pub struct MineQuery {
+    #[serde(default)]
+    by: String,
+}
+
+/// `GET /v1/ai/jobs/mine?by=…`: one small answer in place of a question for every job a television is waiting on.
+pub async fn mine_route(State(state): State<Arc<AppState>>, Extension(session): Extension<Session>, Query(q): Query<MineQuery>) -> Response {
+    if !is_asker(&q.by) {
+        return session.sealed_reason(StatusCode::BAD_REQUEST, "'by' must say which television is asking");
+    }
+    session.sealed_json(StatusCode::OK, &serde_json::json!({ "jobs": state.ai_jobs.asked_for_by(&q.by) }))
 }
 
 pub async fn delete_route(State(state): State<Arc<AppState>>, Extension(session): Extension<Session>, UrlPath(id): UrlPath<String>) -> Response {
@@ -1184,6 +1269,68 @@ mod tests {
         let again = reopened.next_runnable(T0 as u64).expect("due");
         assert_eq!(again.id, running.id, "the earliest-queued job runs again");
         assert!(a["id"] != b["id"]);
+    }
+
+    fn answered(r: &Rig, id: &str) {
+        r.state.ai_jobs.finish(
+            id,
+            Outcome::Done(JobResult { provider: "groq".into(), model: "llama".into(), kind: "openai".into(), http_code: 200, body: "{\"words\":\"the answer\"}".into(), answered_at_ms: r.now.load(Ordering::SeqCst) as u64 }),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_television_is_told_which_jobs_are_its_own() {
+        let r = rig();
+        let by = |key: &str, who: &str| {
+            let mut j = job(key);
+            j["askedBy"] = json!(who);
+            j
+        };
+        let (s, first) = r.submit(&by("k", "tv-a")).await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        // The reply is lost, and the same television asks again: the job is still its own to collect and clear.
+        let (s, again) = r.submit(&by("k", "tv-a")).await;
+        assert_eq!((s, &again["id"], &again["existing"], &again["yours"]), (StatusCode::OK, &first["id"], &json!(true), &json!(true)), "{again}");
+        for other in [by("k", "tv-b"), job("k")] {
+            assert_eq!(r.submit(&other).await.1["yours"], json!(false), "somebody else's question stays theirs");
+        }
+        let mine = |who: &str| format!("{PATH}/mine?by={who}");
+        let id = first["id"].as_str().unwrap().to_string();
+        let (s, v) = r.call("GET", &mine("tv-a"), b"").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["jobs"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!((&v["jobs"][0]["id"], &v["jobs"][0]["state"], &v["jobs"][0]["cacheKey"]), (&json!(id), &json!("queued"), &json!("k")));
+        assert!(!v.to_string().contains(KEY) && !v.to_string().contains(URL), "a list says nothing of what a job carries");
+        assert_eq!(r.call("GET", &mine("tv-b"), b"").await.1, json!({ "jobs": [] }));
+        assert_eq!(r.call("GET", &mine(""), b"").await.0, StatusCode::BAD_REQUEST);
+
+        r.state.ai_jobs.next_runnable(T0 as u64).unwrap();
+        answered(&r, &id);
+        let (_, v) = r.call("GET", &mine("tv-a"), b"").await;
+        assert_eq!(v["jobs"][0]["state"], "done");
+        assert!(!v.to_string().contains("the answer"), "the answer is fetched by its id");
+        // Who asked outlives a restart of the Companion.
+        assert_eq!(JobStore::open(&r.dir.0, Arc::new(|| T0)).asked_for_by("tv-a").len(), 1);
+        assert_eq!(r.authed("DELETE", &format!("{PATH}/{id}"), b"").await.0, StatusCode::NO_CONTENT);
+        assert_eq!(r.call("GET", &mine("tv-a"), b"").await.1, json!({ "jobs": [] }));
+    }
+
+    #[tokio::test]
+    async fn finished_work_left_lying_is_counted() {
+        let r = rig();
+        for k in ["a", "b", "c"] {
+            r.submit(&job(k)).await;
+        }
+        assert_eq!(r.state.ai_jobs.uncollected(), None, "work still being asked for is nobody's to collect");
+        let first = r.state.ai_jobs.next_runnable(T0 as u64).unwrap().id;
+        answered(&r, &first);
+        r.advance(COLLECTED_BY_MS as i64 - 1);
+        assert_eq!(r.state.ai_jobs.uncollected(), None);
+        r.advance(1);
+        assert_eq!(r.state.ai_jobs.uncollected(), Some((1, T0 as u64)));
+        assert_eq!(r.state.page_view().ai_uncollected, Some((1, T0 as u64)));
+        r.state.ai_jobs.delete(&first);
+        assert_eq!(r.state.ai_jobs.uncollected(), None, "collected");
     }
 
     #[tokio::test]

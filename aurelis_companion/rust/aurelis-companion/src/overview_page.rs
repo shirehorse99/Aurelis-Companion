@@ -544,6 +544,13 @@ fn with_note(cells: &str, note: &str, columns: usize) -> String {
 
 fn ai_work(view: &PageView) -> String {
     let mut h = String::from("<h2 id=\"ai\">AI work</h2>");
+    if let Some((n, since)) = view.ai_uncollected {
+        h.push_str(&format!(
+            "<p>{} not been collected by a television yet, the first finished {} ago. A television that is off collects its own when it is next on.</p>",
+            if n == 1 { "1 finished piece has".to_string() } else { format!("{} finished pieces have", grouped(n as u64)) },
+            age(view.now_ms, since),
+        ));
+    }
     if view.ai_jobs.is_empty() {
         h.push_str("<p>No AI work held. A piece leaves this list once a television has collected it.</p>");
     } else {
@@ -1047,6 +1054,18 @@ mod tests {
         assert!(html.contains("<tr class=\"note\"><td colspan=\"5\">Waiting 1 h · Every provider refused: HTTP 429</td></tr>"), "{html}");
         assert!(html.contains("<tr class=\"noted\"><td>Copy desk: corrections</td><td class=\"\">1</td>"), "the first column holds the name alone: {html}");
         assert!(html.contains("<th>For</th><th>Asked for</th><th>Written by</th><th>State</th>"));
+    }
+
+    #[test]
+    fn finished_work_nobody_collects_is_said() {
+        let s = test_state(test_config());
+        let mut view = s.page_view();
+        assert!(!ai_work(&view).contains("collected by a television yet"), "said only when there is some");
+        view.ai_uncollected = Some((22, (view.now_ms - 6 * 3_600_000) as u64));
+        let html = ai_work(&view);
+        assert!(html.contains("<p>22 finished pieces have not been collected by a television yet, the first finished 6 h ago."), "{html}");
+        view.ai_uncollected = Some((1, (view.now_ms - 25 * 60_000) as u64));
+        assert!(ai_work(&view).contains("<p>1 finished piece has not been collected by a television yet, the first finished 25 min ago."));
     }
 
     #[test]
