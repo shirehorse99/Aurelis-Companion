@@ -39,9 +39,10 @@ const OPENROUTER_MODELS: &str = "https://openrouter.ai/api/v1/models";
 /// and note the date beside it, as `AiModelNameGuardTest` does on the television.
 pub const PREFERENCE: &[(&str, &[&str])] = &[
     // console.groq.com/docs/models (3 and 10 Oct 2026): gpt-oss-120b replaced llama-3.3-70b.
-    // 20 Dec 2026: qwen/qwen3.8-27b is the stronger free model (AA 20.1 against 3.8) but is a
-    // Preview model, so gpt-oss-120b stays second as the production fallback.
-    ("groq", &["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]),
+    // 24 Dec 2026: gpt-oss-120b is the production model (GA, not Preview) and stays first.
+    // qwen/qwen3.8-27b is stronger (AA 20.1 against 3.8) but is a Preview model — Groq calls
+    // it evaluation-only and may withdraw it — so it is second, not the default.
+    ("groq", &["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]),
     // 21 Dec 2026: 3.8 Flash is the free default (AA 40.9, ~500 requests a day shared with
     // the Flash and Flash-Lite models). 3.5 Flash-Lite is the lighter fallback; 4 Hydrogen
     // (AA 51) and Helium (AA 55) are stronger but observed at 20 requests a day.
@@ -431,6 +432,17 @@ mod tests {
         assert_eq!(gemini[1], "gemini-3.5-flash-lite");
         assert!(gemini.contains(&"gemini-4-hydrogen"));
         assert!(gemini.contains(&"gemini-helium"));
+    }
+
+    #[test]
+    fn groq_order_starts_with_the_production_model_not_the_preview() {
+        let groq = PREFERENCE
+            .iter()
+            .find(|(provider, _)| *provider == "groq")
+            .map(|(_, order)| *order)
+            .expect("groq must be on the board");
+        assert_eq!(groq[0], "openai/gpt-oss-120b");
+        assert_eq!(groq[1], "qwen/qwen3.8-27b");
     }
 
     #[test]

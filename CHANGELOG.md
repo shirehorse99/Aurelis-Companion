@@ -2,6 +2,10 @@
 
 All notable changes to Aurelis Companion are documented here.
 
+## [Unreleased]
+
+- **Groq's default model is now `openai/gpt-oss-120b`, the production model, not `qwen/qwen3.8-27b`.** Both are free at 100 requests a day, but Groq labels Qwen a Preview model and may withdraw it. The board recommends gpt-oss first and keeps Qwen as the preview upgrade.
+
 ## [0.2.26] - 2026-12-05
 
 - Keep Norway distinct from No country when channel names contain No Event or No Guarantee.
