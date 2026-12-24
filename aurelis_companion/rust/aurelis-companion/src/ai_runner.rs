@@ -12,6 +12,8 @@
 //!   was waiting by then and ahead of everything handed over later, so nothing waits for the queue to
 //!   run dry. (It used to: new work kept a pass from ending, and a piece due again at 19:00 had not
 //!   been asked at 21:32.) A piece at its press goes to the front at once.
+//! * A job with no other free provider awake may ask a resting one that works again within three
+//!   minutes: a rest spares the queue a minute somebody else can use, and there is nobody else.
 //! * Before anything is paid for, a job waits once for a resting free provider and asks it again.
 //! * Out of credit (402, exhausted 429) or a refused key (401/403) parks that provider and key for
 //!   six hours, for every job; the walk moves on.
@@ -72,6 +74,11 @@ pub const BACKOFF_CAP_MS: u64 = 15 * 60_000;
 /// (`AiChatClient.RATE_LIMIT_COOLDOWN_MS`), doubling to half an hour.
 pub const SILENT_FIRST_MS: u64 = 3 * 60_000;
 pub const SILENT_CAP_MS: u64 = 30 * 60_000;
+/// A provider that has answered within this long is one that works, and its silence a quiet spell.
+pub const WORKS_FOR_MS: u64 = 3_600_000;
+/// The longest a provider that works is left alone while there is nobody else to ask. A rest spares
+/// the queue a minute that somebody else could use; with nobody else, it only makes the queue stand.
+pub const ALONE_CAP_MS: u64 = 3 * 60_000;
 /// Jev has a queue to itself and a page waits 45 s for it, so its rests are short.
 pub const CHECKS_REST_FIRST_MS: u64 = 5_000;
 pub const CHECKS_REST_CAP_MS: u64 = 2 * 60_000;
@@ -309,6 +316,8 @@ struct Park {
 #[derive(Clone, Copy)]
 struct Rest {
     until_ms: u64,
+    /// When it may be asked again by a piece that has no other free provider to ask.
+    alone_until_ms: u64,
     /// Failures in a row, for the ladder; an answer ends the count.
     failures: u32,
     http_code: Option<u16>,
@@ -330,8 +339,8 @@ struct Wait {
     next_try_ms: u64,
     /// When this job last had its turn: it stands behind everything that was waiting by then.
     turn_ms: Option<u64>,
-    /// It has waited once for a resting free provider although it was allowed to pay.
-    was_patient: bool,
+    /// Allowed to pay, it met a resting free provider and waits for the whole of that one rest.
+    patient_until_ms: Option<u64>,
     /// Attempts (by index) the provider refused as a request (a plain failure, e.g. a 400 for an
     /// unknown model), with what it said: sending them again would bring the same answer.
     failed: HashMap<usize, String>,
@@ -343,6 +352,8 @@ struct Wait {
 pub struct RunnerMemory {
     parks: Mutex<HashMap<String, Park>>,
     rests: Mutex<HashMap<String, Rest>>,
+    /// When each provider key last answered.
+    answers: Mutex<HashMap<String, u64>>,
     waits: Mutex<HashMap<String, Wait>>,
 }
 
@@ -353,6 +364,10 @@ impl RunnerMemory {
 
     fn rests(&self) -> MutexGuard<'_, HashMap<String, Rest>> {
         self.rests.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn answers(&self) -> MutexGuard<'_, HashMap<String, u64>> {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn waits(&self) -> MutexGuard<'_, HashMap<String, Wait>> {
@@ -396,20 +411,34 @@ impl RunnerMemory {
         };
         let ladder = first.saturating_mul(1u64 << (failures - 1).min(20)).min(cap);
         let length = asked_for_ms.map_or(ladder, |ms| ms.min(PARK_MS)).max(REST_LEAST_MS);
-        let rest = Rest { until_ms: now_ms + length, failures, http_code, may_knock: !silent && asked_for_ms.is_none() };
+        let works = self.answers().get(key).is_some_and(|at| now_ms.saturating_sub(*at) < WORKS_FOR_MS);
+        let alone = if works && asked_for_ms.is_none() {
+            length.min(BACKOFF_FIRST_MS.saturating_mul(1u64 << (failures - 1).min(20)).min(ALONE_CAP_MS))
+        } else {
+            length
+        };
+        let rest = Rest { until_ms: now_ms + length, alone_until_ms: now_ms + alone, failures, http_code, may_knock: !silent && asked_for_ms.is_none() };
         rests.insert(key.to_string(), rest);
         rest
     }
 
     /// It answered: the next failure is a first one again.
-    fn awake(&self, key: &str) {
+    fn awake(&self, key: &str, now_ms: u64) {
         self.rests().remove(key);
+        self.answered(key, now_ms);
     }
 
-    /// True the first time a job that may pay finds a free provider only resting: it waits for it
-    /// once. After that it may pay.
-    fn waits_once(&self, id: &str) -> bool {
-        !std::mem::replace(&mut self.waits().entry(id.to_string()).or_default().was_patient, true)
+    /// It is known to have answered at `at_ms`.
+    fn answered(&self, key: &str, at_ms: u64) {
+        let mut answers = self.answers();
+        let last = answers.entry(key.to_string()).or_default();
+        *last = at_ms.max(*last);
+    }
+
+    /// Whether a job that may pay still waits for a free provider that is only resting: for the whole
+    /// of the first such rest it meets (`until_ms`), however often the provider is tried meanwhile.
+    fn is_patient(&self, id: &str, now_ms: u64, until_ms: u64) -> bool {
+        now_ms < *self.waits().entry(id.to_string()).or_default().patient_until_ms.get_or_insert(until_ms)
     }
 
     fn turn(&self, id: &str) -> Option<u64> {
@@ -424,11 +453,14 @@ impl RunnerMemory {
         self.waits().entry(id.to_string()).or_default().failed.insert(index, said.to_string());
     }
 
-    /// The job has had its turn and waits until `at_ms`.
-    fn wait_until(&self, id: &str, now_ms: u64, at_ms: u64) -> u64 {
+    /// The job waits until `at_ms`. It has had its turn if somebody was `asked`; one that nobody could
+    /// be asked for keeps its place, so what is tried next is another piece and not the last one again.
+    fn wait_until(&self, id: &str, now_ms: u64, at_ms: u64, asked: bool) -> u64 {
         let mut waits = self.waits();
         let w = waits.entry(id.to_string()).or_default();
-        w.turn_ms = Some(now_ms);
+        if asked {
+            w.turn_ms = Some(now_ms);
+        }
         w.next_try_ms = at_ms.max(now_ms + REST_LEAST_MS);
         w.next_try_ms
     }
@@ -448,6 +480,7 @@ impl RunnerMemory {
     pub fn clear(&self) {
         self.parks().clear();
         self.rests().clear();
+        self.answers().clear();
         self.waits().clear();
     }
 }
@@ -586,8 +619,16 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
     let mut paid_wait_past_expiry = false;
     // The earliest a resting provider may be asked again; and, among the free ones, whether there is one.
     let mut rested: Option<(u64, String)> = None;
-    let mut free_resting = false;
-    let mut patient: Option<bool> = None;
+    let mut free_resting: Option<u64> = None;
+    let mut asked = false;
+    // No free provider is awake for this piece, so asking one that works costs nobody anything. (A page
+    // is waiting for a piece at its press, which does not spend another minute on a quiet one.)
+    let started = now_of(clock);
+    let alone = !header.pay_now
+        && !attempts.iter().enumerate().any(|(i, a)| {
+            let pk = park_key(a);
+            a.free && memory.parked(&pk, started).is_none() && memory.resting(&pk, started).is_none() && memory.failed_earlier(&id, i).is_none()
+        });
 
     for (index, a) in attempts.iter().enumerate() {
         let now = now_of(clock);
@@ -626,16 +667,20 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
             paid_not_allowed = true;
             continue;
         }
+        // When this piece may ask a resting provider again. A paid one always rests in full.
+        let rest_over = |rest: &Rest| if a.free && !header.pay_now { rest.alone_until_ms } else { rest.until_ms };
         // Busy a moment ago, for this piece or another: not asked, and not worth a line in the record.
-        if let Some(rest) = memory.resting(&pk, now).filter(|rest| !(header.pay_now && rest.may_knock)) {
-            free_resting |= a.free;
-            earliest(&mut rested, rest.until_ms, format!("{}: {}", a.provider, rest.why()));
+        if let Some(rest) = memory.resting(&pk, now).filter(|rest| !(header.pay_now && rest.may_knock) && !(alone && now >= rest_over(rest))) {
+            if a.free {
+                free_resting = Some(free_resting.map_or(rest.until_ms, |t| t.min(rest.until_ms)));
+            }
+            earliest(&mut rested, rest_over(&rest), format!("{}: {}", a.provider, rest.why()));
             continue;
         }
         if !a.free {
             if now < paid_from {
                 let why = format!("waiting for a free provider until {}", hh_mm(paid_from));
-                if !free_resting {
+                if free_resting.is_none() {
                     record(AttemptOutcome::Skipped, None, Some(why.clone()));
                 }
                 if before_expiry(paid_from) {
@@ -645,8 +690,8 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
                 }
                 continue;
             }
-            // Patience before money: a free provider that is only resting is waited for once.
-            if free_resting && !header.pay_now && *patient.get_or_insert_with(|| memory.waits_once(&id)) {
+            // Patience before money: a free provider that is only resting is waited for, one rest long.
+            if free_resting.is_some_and(|until| !header.pay_now && memory.is_patient(&id, now, until)) {
                 continue;
             }
             // Never buy what the house already holds: another television (or an earlier answer)
@@ -668,11 +713,12 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
         let out = sender.send(&a.url, &headers, &body, CALL_TIMEOUT).await;
         drop(headers);
         report.sent += 1;
+        asked = true;
         let at = now_of(clock);
         last_heard = (a.provider.clone(), out.http_code);
 
         if let (Some(code @ 200..=299), false) = (out.http_code, out.oversized) {
-            memory.awake(&pk);
+            memory.awake(&pk, at);
             report.note(clock, log_line(&a.provider, &label, "answered", Some(code)));
             record(AttemptOutcome::Answered, Some(code), None);
             store.finish(&id, Outcome::Done(JobResult { provider: a.provider.clone(), model: a.model.clone(), kind: a.kind.clone(), http_code: code, body: out.body, answered_at_ms: at }));
@@ -707,9 +753,15 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
                 // It rests for the whole queue, and the walk goes on: a free provider below costs
                 // nothing (owner, 16 Dec 2026), and a paid one asks above whether to wait first.
                 let asked_for = out.retry_after_ms.or_else(|| stated_wait_ms(&out.body));
+                // The jobs remember who answered across a restart, which this memory does not.
+                if let Some(t) = store.last_answer(&a.provider) {
+                    memory.answered(&pk, t);
+                }
                 let rest = memory.rest(&pk, at, out.http_code, out.timed_out, header.decision_only, asked_for);
-                free_resting |= a.free;
-                earliest(&mut rested, rest.until_ms, format!("{}: {said}", a.provider));
+                if a.free {
+                    free_resting = Some(free_resting.map_or(rest.until_ms, |t| t.min(rest.until_ms)));
+                }
+                earliest(&mut rested, rest_over(&rest), format!("{}: {said}", a.provider));
             }
             class @ (FailureClass::Park | FailureClass::AuthPark) => {
                 let why = if class == FailureClass::Park { "out of credit" } else { "the key was refused" };
@@ -731,13 +783,13 @@ async fn run_job<S: Sender, H: HouseAnswers>(memory: &RunnerMemory, store: &JobS
     let now = now_of(clock);
     if let Some((again, heard)) = rested {
         // A park may end, or the paid wait be over, before the provider is rested.
-        let next = memory.wait_until(&id, now, wake.as_ref().map_or(again, |(t, _)| again.min(*t)));
+        let next = memory.wait_until(&id, now, wake.as_ref().map_or(again, |(t, _)| again.min(*t)), asked);
         store.requeue(&id, &format!("waiting to ask again at {} after {heard}", hh_mm(next)));
         report.waiting += 1;
         return;
     }
     if let Some((t, why)) = wake {
-        memory.wait_until(&id, now, t);
+        memory.wait_until(&id, now, t, asked);
         store.requeue(&id, &why);
         report.waiting += 1;
         return;
@@ -847,11 +899,14 @@ mod tests {
         calls: Mutex<Vec<Call>>,
         /// Moves the clock on by this much during every call (a slow provider).
         each_call_takes_ms: AtomicI64,
+        /// Providers that answer in five seconds, but for these spells (from, until) when they keep us
+        /// for the whole minute and give nothing.
+        spells: Mutex<HashMap<String, Vec<(i64, i64)>>>,
     }
 
     impl FakeSender {
         fn new(now: Arc<AtomicI64>) -> FakeSender {
-            FakeSender { now, replies: Mutex::new(HashMap::new()), calls: Mutex::new(Vec::new()), each_call_takes_ms: AtomicI64::new(0) }
+            FakeSender { now, replies: Mutex::new(HashMap::new()), calls: Mutex::new(Vec::new()), each_call_takes_ms: AtomicI64::new(0), spells: Mutex::new(HashMap::new()) }
         }
         fn reply(&self, url: &str, code: u16, body: &str) {
             self.replies.lock().unwrap().entry(url.to_string()).or_default().push_back(SendOutcome { http_code: Some(code), body: body.to_string(), ..Default::default() });
@@ -859,6 +914,10 @@ mod tests {
         /// The provider keeps us for the whole minute and gives nothing.
         fn silent(&self, url: &str) {
             self.replies.lock().unwrap().entry(url.to_string()).or_default().push_back(SendOutcome { http_code: None, body: "no reply within 60 s".into(), timed_out: true, ..Default::default() });
+        }
+        /// It answers whatever it is sent, but for these spells.
+        fn answers_but_for(&self, url: &str, spells: &[(i64, i64)]) {
+            self.spells.lock().unwrap().insert(url.to_string(), spells.to_vec());
         }
         fn calls(&self) -> Vec<Call> {
             self.calls.lock().unwrap().clone()
@@ -872,6 +931,16 @@ mod tests {
         async fn send(&self, url: &str, headers: &[(String, String)], body: &str, timeout: Duration) -> SendOutcome {
             assert_eq!(timeout, CALL_TIMEOUT);
             self.calls.lock().unwrap().push(Call { url: url.into(), headers: headers.to_vec(), body: body.into(), at_ms: self.now.load(Ordering::SeqCst) });
+            if let Some(spells) = self.spells.lock().unwrap().get(url) {
+                let at = self.now.load(Ordering::SeqCst);
+                let silent = spells.iter().any(|(from, until)| (*from..*until).contains(&at));
+                self.now.fetch_add(if silent { 60_000 } else { 5_000 }, Ordering::SeqCst);
+                return if silent {
+                    SendOutcome { http_code: None, body: "no reply within 60 s".into(), timed_out: true, ..Default::default() }
+                } else {
+                    SendOutcome { http_code: Some(200), body: "{}".into(), ..Default::default() }
+                };
+            }
             self.now.fetch_add(self.each_call_takes_ms.load(Ordering::SeqCst), Ordering::SeqCst);
             self.replies
                 .lock()
@@ -1596,7 +1665,8 @@ mod tests {
         let m = RunnerMemory::default();
         let mut now = 1_000_000u64;
         let mut lengths = |code: Option<u16>, silent: bool, checks: bool, n: usize| -> Vec<u64> {
-            m.awake("k");
+            m.awake("k", 0);
+            m.answers().clear();
             (0..n)
                 .map(|_| {
                     let rest = m.rest("k", now, code, silent, checks, None);
@@ -1615,6 +1685,27 @@ mod tests {
         assert_eq!(m.rest("said", 0, Some(429), false, false, Some(864_000)).until_ms, 864_000);
         assert_eq!(m.rest("said", 0, Some(429), false, false, Some(u64::MAX)).until_ms, PARK_MS);
         assert_eq!(m.rest("said", 0, Some(429), false, false, Some(0)).until_ms, REST_LEAST_MS);
+    }
+
+    /// How soon a provider may be asked again by a piece that has nobody else.
+    #[test]
+    fn with_nobody_else_only_one_that_works_is_asked_again_sooner() {
+        let alone = |answered_at: Option<u64>, now: u64, code: Option<u16>, silent: bool, checks: bool, said: Option<u64>| -> Vec<u64> {
+            let m = RunnerMemory::default();
+            if let Some(t) = answered_at {
+                m.awake("k", t);
+            }
+            (0..6).map(|_| (m.rest("k", now, code, silent, checks, said).alone_until_ms - now) / 1000).collect()
+        };
+        let now = 10 * WORKS_FOR_MS;
+        assert_eq!(alone(Some(now - 60_000), now, None, true, false, None), [30, 60, 120, 180, 180, 180]);
+        assert_eq!(alone(Some(now - 60_000), now, Some(503), false, false, None), [30, 60, 120, 180, 180, 180]);
+        // It said how long itself, it has not answered for an hour, or it never has: the whole rest.
+        assert_eq!(alone(Some(now - 60_000), now, Some(429), false, false, Some(864_000)), [864; 6]);
+        assert_eq!(alone(Some(now - WORKS_FOR_MS), now, None, true, false, None), [180, 360, 720, 1440, 1800, 1800]);
+        assert_eq!(alone(None, now, None, true, false, None), [180, 360, 720, 1440, 1800, 1800]);
+        // Never longer than the rest itself: a fact check's are short already.
+        assert_eq!(alone(Some(now - 60_000), now, None, true, true, None), [5, 10, 20, 40, 80, 120]);
     }
 
     /// Both are the words of 24 Dec 2026. Each was asked for every piece all day.
@@ -1686,5 +1777,159 @@ mod tests {
         assert_eq!(got.iter().filter(|(p, ..)| p == "groq").count(), 12, "each time it was asked is there");
         assert_eq!(got.iter().filter(|(p, ..)| p == "cohere").count(), 1, "being passed over is said once: {got:?}");
         assert!(r.store.get(&id).unwrap().reason.unwrap().contains("waiting to ask again at"));
+    }
+
+    const MIN: i64 = 60_000;
+    const ALWAYS: (i64, i64) = (0, i64::MAX);
+
+    /// A piece whose calls can be told from another's.
+    fn marked(r: &Rig, key: &str, paid_allowed: bool, mut attempts: Vec<Value>) -> Value {
+        attempts.iter_mut().for_each(|a| a["body"] = json!(format!("{{\"piece\":\"{key}\"}}")));
+        piece(r, key, paid_allowed, attempts)
+    }
+
+    fn router_then_glm() -> Vec<Value> {
+        vec![attempt("openrouter", ROUTER, true, "bearer", OTHER_FREE_KEY), attempt("glm", GLM, true, "bearer", FREE_KEY)]
+    }
+
+    /// The runner's own loop: a pass every quarter of a minute, or at once when the last had more to do.
+    async fn run_until(r: &Rig, memory: &RunnerMemory, until: i64) {
+        while r.now.load(Ordering::SeqCst) < until {
+            if !run_once(memory, &r.store, &SECRET, &r.sender, &r.clock).await.more {
+                r.advance(PASS_EVERY.as_millis() as i64);
+            }
+        }
+    }
+
+    /// 24 Dec 2026, 22:12: GLM wrote eleven pieces in three minutes and was the only one answering. Then
+    /// it went quiet, and with nobody else to ask the queue stood still for longer after each try. However
+    /// long a provider that works is quiet, the queue goes on within four minutes of its coming back.
+    #[tokio::test]
+    async fn the_only_provider_that_answers_is_soon_asked_again_after_a_quiet_spell() {
+        for quiet_min in [1i64, 3, 5, 9, 14, 22, 31, 44] {
+            let r = rig();
+            let (from, back) = (T0 + 3 * MIN, T0 + (3 + quiet_min) * MIN);
+            r.sender.answers_but_for(ROUTER, &[ALWAYS]);
+            r.sender.answers_but_for(GLM, &[(from, back)]);
+            for i in 0..60 {
+                r.submit(&marked(&r, &format!("p{i}"), false, router_then_glm()));
+            }
+            run_until(&r, &r.memory, back + 5 * MIN).await;
+            let asked: Vec<Call> = r.sender.calls().into_iter().filter(|c| c.url == GLM).collect();
+            assert!(asked.iter().any(|c| c.at_ms < from), "it had been answering");
+            let again = asked.iter().find(|c| c.at_ms >= back).unwrap_or_else(|| panic!("quiet for {quiet_min} min: not asked within 5 min of coming back"));
+            assert!(again.at_ms - back <= 4 * MIN, "quiet for {quiet_min} min: asked {} s after it was back", (again.at_ms - back) / 1000);
+            // A turn is being asked, so no piece is tried twice while others have had no turn at all.
+            let quiet: Vec<&String> = asked.iter().filter(|c| (from..back).contains(&c.at_ms)).map(|c| &c.body).collect();
+            assert_eq!(quiet.iter().collect::<std::collections::HashSet<_>>().len(), quiet.len(), "one slow piece kept its place at the front: {quiet:?}");
+        }
+    }
+
+    /// The other half of the rule: while somebody else is writing, each try costs them a minute.
+    #[tokio::test]
+    async fn a_quiet_provider_takes_few_minutes_from_one_that_is_writing() {
+        let r = rig();
+        r.sender.answers_but_for(ROUTER, &[(T0 + 1, i64::MAX)]);
+        r.sender.answers_but_for(GLM, &[]);
+        for i in 0..60 {
+            r.submit(&marked(&r, &format!("p{i}"), false, router_then_glm()));
+            run_until(&r, &r.memory, T0 + (i + 1) * MIN).await;
+        }
+        assert_eq!(r.sender.calls()[0].url, ROUTER, "it answered once, so it is one that works");
+        let lost = r.sender.calls_to(ROUTER) - 1;
+        assert!(lost <= 5, "{lost} minutes of the hour lost on it");
+        assert!(r.store.counts().done >= 59, "{:?}", r.store.counts());
+    }
+
+    /// A provider nobody has had an answer from is not asked more often for being the last one left: each
+    /// try is taken from its free allowance.
+    #[tokio::test]
+    async fn one_that_has_never_answered_is_not_asked_more_often_for_being_the_last() {
+        let r = rig();
+        r.sender.answers_but_for(ROUTER, &[ALWAYS]);
+        for i in 0..20 {
+            r.submit(&marked(&r, &format!("p{i}"), false, vec![attempt("openrouter", ROUTER, true, "bearer", OTHER_FREE_KEY)]));
+        }
+        run_until(&r, &r.memory, T0 + HOUR).await;
+        assert!(r.sender.calls_to(ROUTER) <= 5, "asked {} times", r.sender.calls_to(ROUTER));
+    }
+
+    /// An update restarts the Companion, and one put in during a quiet spell must not forget who works.
+    #[tokio::test]
+    async fn a_restart_does_not_forget_which_provider_works() {
+        let r = rig();
+        r.sender.answers_but_for(GLM, &[(T0 + MIN, T0 + 30 * MIN)]);
+        r.submit(&marked(&r, "before", false, vec![attempt("glm", GLM, true, "bearer", FREE_KEY)]));
+        run_until(&r, &r.memory, T0 + 2 * MIN).await;
+        for i in 0..20 {
+            r.submit(&marked(&r, &format!("p{i}"), false, vec![attempt("glm", GLM, true, "bearer", FREE_KEY)]));
+        }
+        run_until(&r, &RunnerMemory::default(), T0 + 35 * MIN).await;
+        let again = r.sender.calls().into_iter().find(|c| c.at_ms >= T0 + 30 * MIN).expect("asked again");
+        assert!(again.at_ms <= T0 + 34 * MIN, "asked {} s after it was back", (again.at_ms - T0 - 30 * MIN) / 1000);
+    }
+
+    /// Trying a free provider sooner must never mean paying sooner.
+    #[tokio::test]
+    async fn asking_a_free_provider_sooner_never_brings_money_forward() {
+        let r = rig();
+        let both = || vec![attempt("glm", GLM, true, "bearer", FREE_KEY), attempt("paid", PAID, false, "bearer", PAID_KEY)];
+        let quiet_from = T0 + 3 * HOUR;
+        r.sender.answers_but_for(GLM, &[(quiet_from, i64::MAX)]);
+        r.sender.answers_but_for(PAID, &[]);
+        r.advance(3 * HOUR - MIN);
+        r.submit(&marked(&r, "works", false, vec![attempt("glm", GLM, true, "bearer", FREE_KEY)]));
+        r.pass().await;
+        r.now.store(quiet_from, Ordering::SeqCst);
+        let mut late = marked(&r, "late", true, both());
+        late["dueAtMs"] = json!(T0);
+        r.submit(&late);
+        run_until(&r, &r.memory, quiet_from + 20 * MIN).await;
+        let calls = r.sender.calls();
+        let paid = calls.iter().position(|c| c.url == PAID).expect("it may pay in the end");
+        assert!(calls[paid].at_ms - quiet_from >= MIN + SILENT_FIRST_MS as i64, "paid {} s after the first try", (calls[paid].at_ms - quiet_from) / 1000);
+        assert!(calls[..paid].iter().filter(|c| c.at_ms >= quiet_from).count() >= 2, "and the free one was asked again first");
+        assert_eq!(calls.iter().filter(|c| c.url == PAID).count(), 1);
+    }
+
+    /// A page is waiting: the piece does not spend another minute on a provider known to be quiet.
+    #[tokio::test]
+    async fn a_piece_at_its_press_spends_no_minute_on_a_quiet_provider() {
+        let r = rig();
+        r.sender.answers_but_for(GLM, &[(T0 + MIN, i64::MAX)]);
+        r.sender.answers_but_for(PAID, &[]);
+        r.submit(&marked(&r, "works", false, vec![attempt("glm", GLM, true, "bearer", FREE_KEY)]));
+        run_until(&r, &r.memory, T0 + 2 * MIN).await;
+        r.submit(&marked(&r, "finds-out", false, vec![attempt("glm", GLM, true, "bearer", FREE_KEY)]));
+        r.pass().await;
+        r.advance(45_000);
+        let before = r.sender.calls().len();
+        let mut press = marked(&r, "press", true, vec![attempt("glm", GLM, true, "bearer", FREE_KEY), attempt("paid", PAID, false, "bearer", PAID_KEY)]);
+        press["payNow"] = json!(true);
+        r.submit(&press);
+        r.pass().await;
+        assert_eq!(r.sender.calls()[before].url, PAID);
+    }
+
+    /// A press that has nobody to pay waits for the free one without being looked at every second.
+    #[tokio::test]
+    async fn a_press_with_nobody_to_pay_waits_quietly() {
+        let r = rig();
+        r.sender.answers_but_for(GLM, &[(T0 + MIN, i64::MAX)]);
+        r.submit(&marked(&r, "works", false, vec![attempt("glm", GLM, true, "bearer", FREE_KEY)]));
+        run_until(&r, &r.memory, T0 + 2 * MIN).await;
+        // The paid provider has no credit left.
+        r.sender.reply(PAID, 402, "insufficient balance");
+        let mut press = marked(&r, "press", true, vec![attempt("glm", GLM, true, "bearer", FREE_KEY), attempt("paid", PAID, false, "bearer", PAID_KEY)]);
+        press["payNow"] = json!(true);
+        r.submit(&press);
+        r.pass().await;
+        assert_eq!((r.sender.calls_to(GLM), r.sender.calls_to(PAID)), (2, 1));
+        let mut taken = 0;
+        for _ in 0..100 {
+            taken += r.pass().await.taken;
+            r.advance(1_000);
+        }
+        assert!(taken <= 1, "looked at {taken} times in 100 s");
     }
 }

@@ -735,6 +735,13 @@ impl JobStore {
         c
     }
 
+    /// When this provider last answered a job that is still held. It is on disk, so it outlives a restart.
+    pub fn last_answer(&self, provider: &str) -> Option<u64> {
+        let inner = self.lock();
+        let attempts = inner.jobs.values().flat_map(|r| &r.attempts);
+        attempts.filter(|a| a.provider == provider && a.outcome == AttemptOutcome::Answered).map(|a| a.at_ms).max()
+    }
+
     /// The newest `n` jobs, live ones and those removed unread, newest first.
     /// Each provider's latest refusal across the held jobs (failed or parked), newest first: the
     /// provider's own words with keys already removed when recorded. Shown on the status page so a

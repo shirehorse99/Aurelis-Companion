@@ -2,6 +2,14 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.70 — 24 Dec 2026
+
+- **AI work starts again sooner after a quiet spell.** When the only AI provider that is answering goes quiet, it is tried again
+  after half a minute, then after one, two and at most three minutes. It had been left alone for up to half an hour, with nobody
+  else to do the work. While another provider is writing, a quiet one is still left alone for longer.
+- Each try goes to a different piece, so one slow piece cannot stay at the front.
+- Nothing is paid for any sooner because of this, and the limit of 10 paid pieces an edition is unchanged.
+
 ## 0.2.69 — 24 Dec 2026
 
 - **AI work no longer piles up.** A piece that was refused once could wait hours before it was asked again, because new work
