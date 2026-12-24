@@ -1278,7 +1278,7 @@ mod tests {
         submit_to(&state.ai_jobs, &job(true, vec![attempt("paid", PAID, false, "bearer", PAID_KEY)]));
         run_once(&RunnerMemory::default(), &state.ai_jobs, &SECRET, &sender, &clock).await;
         let page = crate::status_page::render(&state.page_view(), true);
-        let want = format!("waiting for a free provider until {}", hh_mm((T0 + 3 * HOUR) as u64));
+        let want = format!("Waiting for a free provider until {}", hh_mm((T0 + 3 * HOUR) as u64));
         assert!(page.contains("queued") && page.contains(&want), "{page}");
     }
 

@@ -2,6 +2,16 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.67 — 24 Dec 2026
+
+- **The AI work box has proper columns.** They keep their width whatever is in them, and the reason for a refusal has a row of
+  its own, in the provider's words and not in code.
+- **The TV guides box says how often each guide is checked**, when it was last read, and why the last check failed. Two guides
+  of the same name are told apart, and no address is printed.
+- The channel count and the sports picture checks read rightly.
+- Premier Sports' own schedule names its matches, so that the televisions' Sports guide can.
+- A guide listed twice for one provider goes by itself once your main television has the app of 24 December 2026.
+
 ## 0.2.66 — 24 Dec 2026
 
 - **Advert breaks are marked in recordings.** Each recording is looked through once, soon after it finishes, and the ones you

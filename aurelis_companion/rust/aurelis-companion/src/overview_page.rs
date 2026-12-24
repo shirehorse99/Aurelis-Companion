@@ -59,8 +59,9 @@ fn first_up(text: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// A server's own words, safe to read: no markup, one line, not a page of it.
+/// A server's own words, safe to read: no markup, no code, one line, not a page of it.
 fn plain(text: &str) -> String {
+    let text = out_of_json(text);
     let text = text.split('<').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     let text = text.trim_end_matches([':', ' ', '-']);
     if text.chars().count() > 180 {
@@ -68,6 +69,28 @@ fn plain(text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// `HTTP 429: {"error":{"message":"Slow down"}}` as `HTTP 429: Slow down`. What an AI provider sends is often cut
+/// short before it gets here, so it is read as text and never as JSON.
+fn out_of_json(text: &str) -> String {
+    let Some((before, code)) = text.split_once('{') else { return text.to_string() };
+    let said = code.split_once("\"message\"").and_then(|(_, rest)| rest.split_once('"')).map(|(_, rest)| {
+        let mut said = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n' | 'r' | 't') | None => said.push(' '),
+                    Some(c) => said.push(c),
+                },
+                c => said.push(c),
+            }
+        }
+        said
+    });
+    format!("{before}{}", said.unwrap_or_default())
 }
 
 // ── State, and what needs doing ─────────────────────────────────────────
@@ -485,6 +508,7 @@ fn desk(label: &str) -> String {
         "" => "Unnamed work",
         "copy-desk" => "Copy desk: corrections",
         "jev-press" | "jev" => "Fact checks",
+        "jev-sport-art" => "Fact checks: sports pictures",
         "tv-times" => "TV Times",
         "tv-times-first-watch" => "TV Times: First Watch",
         "tv-times-night-watch" | "tv-times-night-watch-facts" => "TV Times: Night Watch",
@@ -507,6 +531,15 @@ fn desk(label: &str) -> String {
         other => return first_up(&other.replace(['-', '_', ':'], " ")),
     };
     name.to_string()
+}
+
+/// A table row, and under it what there is to say of it: across the whole table, so that a long reason never
+/// pushes the columns about.
+fn with_note(cells: &str, note: &str, columns: usize) -> String {
+    if note.is_empty() {
+        return format!("<tr>{cells}</tr>");
+    }
+    format!("<tr class=\"noted\">{cells}</tr><tr class=\"note\"><td colspan=\"{columns}\">{note}</td></tr>")
 }
 
 fn ai_work(view: &PageView) -> String {
@@ -532,32 +565,39 @@ fn ai_work(view: &PageView) -> String {
                 d.reason = j.reason.as_deref().filter(|r| !r.is_empty()).map(plain);
             }
         }
-        h.push_str("<div class=\"scroll\"><table class=\"figures\"><thead><tr><th>For</th><th>Waiting</th><th>Being written</th><th>Done</th><th>Failed</th></tr></thead><tbody>");
+        h.push_str("<div class=\"scroll\"><table class=\"figures\"><thead><tr><th>For</th><th>Waiting</th><th>Writing</th><th>Done</th><th>Failed</th></tr></thead><tbody>");
         for (name, d) in &desks {
             let cell = |n: usize, class: &str| if n == 0 { "<td class=\"none\">0</td>".to_string() } else { format!("<td class=\"{class}\">{n}</td>") };
-            let waiting = d.oldest.map(|o| format!("<div class=\"meta\">Waiting {}</div>", age(view.now_ms, o))).unwrap_or_default();
-            let why = d.reason.as_deref().map(|r| format!("<div class=\"meta\">{}</div>", escape(&first_up(r)))).unwrap_or_default();
-            h.push_str(&format!("<tr><td>{}{waiting}{why}</td>{}{}{}{}</tr>", escape(name), cell(d.waiting, ""), cell(d.running, ""), cell(d.done, ""), cell(d.failed, "bad")));
+            let waiting = d.oldest.map(|o| format!("Waiting {}", age(view.now_ms, o)));
+            let why = d.reason.as_deref().map(|r| escape(&first_up(r)));
+            let note = [waiting, why].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            h.push_str(&with_note(
+                &format!("<td>{}</td>{}{}{}{}", escape(name), cell(d.waiting, ""), cell(d.running, ""), cell(d.done, ""), cell(d.failed, "bad")),
+                &note, 5,
+            ));
         }
         h.push_str("</tbody></table></div>");
         h.push_str(&format!("<p class=\"meta\">The newest {}. Free providers are asked first, so a piece can wait for one.</p>", count(view.ai_jobs.len(), "piece", "pieces")));
-        h.push_str("<details data-k=\"pieces\"><summary>Each piece</summary><ul class=\"rows\">");
+        h.push_str("<details data-k=\"pieces\"><summary>Each piece</summary><div class=\"scroll\"><table class=\"pieces\"><thead><tr><th>For</th><th>Asked for</th><th>Written by</th><th>State</th></tr></thead><tbody>");
         for j in &view.ai_jobs {
             let state = state_name(j.state);
-            let provider = j.provider.as_deref().map(|p| format!(" · {}", escape(crate::ai_models::provider_name(p)))).unwrap_or_default();
-            let why = j.reason.as_deref().filter(|r| !r.is_empty()).map(|r| format!("<div class=\"meta\">{}</div>", escape(&plain(r)))).unwrap_or_default();
-            h.push_str(&format!(
-                "<li class=\"pair\"><div>{}<div class=\"meta\">Asked for {} ago{provider}</div>{why}</div><span class=\"badge {state}\">{state}</span></li>",
-                escape(&desk(&j.label)), age(view.now_ms, j.queued_at_ms),
+            let provider = j.provider.as_deref().map(|p| escape(crate::ai_models::provider_name(p))).unwrap_or_else(|| "<span class=\"none\">nobody yet</span>".to_string());
+            let why = j.reason.as_deref().filter(|r| !r.is_empty()).map(|r| escape(&first_up(&plain(r)))).unwrap_or_default();
+            h.push_str(&with_note(
+                &format!(
+                    "<td>{}</td><td>{} ago</td><td>{provider}</td><td><span class=\"badge {state}\">{state}</span></td>",
+                    escape(&desk(&j.label)), age(view.now_ms, j.queued_at_ms),
+                ),
+                &why, 4,
             ));
         }
-        h.push_str("</ul></details>");
+        h.push_str("</tbody></table></div></details>");
     }
     if !view.ai_refusals.is_empty() {
         h.push_str("<details data-k=\"refusals\"><summary>Last refusal by each AI provider</summary><ul class=\"rows\">");
         for a in &view.ai_refusals {
             let code = a.http_code.map(|c| format!("HTTP {c}")).unwrap_or_else(|| "no reply".to_string());
-            let words: String = a.detail.as_deref().unwrap_or("").chars().take(400).collect();
+            let words = first_up(&plain(a.detail.as_deref().unwrap_or("")));
             h.push_str(&format!(
                 "<li><strong>{}</strong> <span class=\"meta\">{code} · {} ago</span><div class=\"meta\">{}</div></li>",
                 escape(crate::ai_models::provider_name(&a.provider)), age(view.now_ms, a.at_ms), escape(&words),
@@ -676,12 +716,30 @@ fn shared_streams(view: &PageView) -> String {
     h
 }
 
-/// `parsed 33530 programmes in 1 s` as `33,530 programmes, read in 1 s`; anything else as it stands.
+/// `parsed 33530 programmes in 1 s` as `33,530 programmes`; anything else as it stands.
 fn guide_words(status: &str) -> String {
     let status = grouped_in(&plain(status));
     match status.strip_prefix("parsed ").and_then(|s| s.split_once(" programmes in ")) {
-        Some((n, took)) => format!("{n} programmes, read in {took}"),
+        Some((n, _)) => format!("{n} programmes"),
         None => first_up(&status),
+    }
+}
+
+/// `Every 8 hours`.
+fn every(minutes: u64) -> String {
+    match minutes {
+        0 => String::new(),
+        m if m % 60 == 0 => format!("Every {}", if m == 60 { "hour".to_string() } else { count((m / 60) as usize, "hour", "hours") }),
+        m => format!("Every {}", count(m as usize, "minute", "minutes")),
+    }
+}
+
+/// Why a guide could not be downloaded, in a sentence; the network's own words when they say more than that.
+fn guide_trouble(why: &str) -> String {
+    if why.contains("error sending request") || why.contains("tcp connect") || why.contains("timed out") {
+        "the provider is not answering.".to_string()
+    } else {
+        format!("{}.", escape(plain(why).trim_end_matches('.')))
     }
 }
 
@@ -690,24 +748,22 @@ fn guides(view: &PageView) -> String {
     if view.guides.is_empty() {
         h.push_str("<p>No guides are registered.</p>");
     } else {
-        h.push_str("<table><thead><tr><th>Guide</th><th>What it holds</th></tr></thead><tbody>");
-        for (id, name, status) in &view.guides {
+        h.push_str("<table class=\"guides\"><thead><tr><th>Guide</th><th>What it holds</th><th>Checked</th></tr></thead><tbody>");
+        for g in &view.guides {
             // 12 characters, as the television prints: a guide id is an unsalted hash of a URL that can carry a login.
-            let short: String = id.chars().take(12).collect();
-            let twins = view.guides.iter().filter(|(_, n, _)| n == name).count() > 1;
-            let label = if name.is_empty() {
-                short
-            } else if twins {
-                format!("{} ({})", name, id.chars().take(6).collect::<String>())
-            } else {
-                name.clone()
-            };
-            h.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>", escape(&label), escape(&guide_words(status))));
+            let name = if g.name.is_empty() { g.id.chars().take(12).collect() } else { g.name.clone() };
+            let differs = g.differs.as_deref().map(|d| format!("<div class=\"meta\">{}</div>", escape(&first_up(d)))).unwrap_or_default();
+            let read = g.read_at_ms.map(|at| format!("<div class=\"meta\">Last read {}</div>", age_of(view.now_ms, at))).unwrap_or_default();
+            let trouble = g.trouble.as_deref().map(|why| format!("The last check failed: {} What is held stays in use.", guide_trouble(why))).unwrap_or_default();
+            h.push_str(&with_note(
+                &format!("<td>{}{differs}</td><td>{}</td><td>{}{read}</td>", escape(&name), escape(&guide_words(&g.parsed)), every(g.every_minutes)),
+                &trouble, 3,
+            ));
         }
         h.push_str("</tbody></table>");
     }
     h.push_str(&format!(
-        "<p class=\"meta\">{} on the household's list, {} changed here. <a href=\"lineup\">Open the channel editor</a></p>",
+        "<p class=\"meta\">{} on the household's list, {} of them changed here. <a href=\"lineup\">Open the channel editor</a></p>",
         count(view.lineup_channels_count, "channel", "channels"), grouped(view.lineup_overrides_count as u64),
     ));
     h
@@ -969,8 +1025,44 @@ mod tests {
         assert_eq!(recording_reason("2 stream drops, 40 s missing"), "40 seconds are missing.");
         assert_eq!(recording_reason("the provider's server is not answering"), "The provider's server is not answering.");
         assert_eq!(plain("HTTP 403: <html><body>Forbidden</body></html>"), "HTTP 403");
-        assert_eq!(guide_words("parsed 33530 programmes in 1 s"), "33,530 programmes, read in 1 s");
+        assert_eq!(guide_words("parsed 33530 programmes in 1 s"), "33,530 programmes");
         assert_eq!(guide_words("not held yet"), "Not held yet");
+    }
+
+    #[test]
+    fn a_providers_code_is_never_printed() {
+        assert_eq!(plain(r#"waiting to ask again at 14:15 UTC after cohere: HTTP 429: {"error":{"message":"You are using a Trial key, which is \"limited\".\nWait"}}"#),
+            "waiting to ask again at 14:15 UTC after cohere: HTTP 429: You are using a Trial key, which is \"limited\". Wait");
+        assert_eq!(plain(r#"HTTP 401: {? "error": {? "code": 401,? "message": "API key not valid. Please pass a val"#), "HTTP 401: API key not valid. Please pass a val");
+        assert_eq!(plain(r#"HTTP 500: {"oops":1}"#), "HTTP 500", "code with nothing said in it is left out");
+        assert_eq!(plain("nothing to unpack"), "nothing to unpack");
+    }
+
+    #[test]
+    fn a_long_reason_has_a_row_of_its_own() {
+        let s = test_state(test_config());
+        let mut view = s.page_view();
+        view.ai_jobs = vec![crate::sample_pages::job(view.now_ms, "copy-desk", JobState::Queued, 90, None, Some("every provider refused: HTTP 429"))];
+        let html = ai_work(&view);
+        assert!(html.contains("<tr class=\"note\"><td colspan=\"5\">Waiting 1 h · Every provider refused: HTTP 429</td></tr>"), "{html}");
+        assert!(html.contains("<tr class=\"noted\"><td>Copy desk: corrections</td><td class=\"\">1</td>"), "the first column holds the name alone: {html}");
+        assert!(html.contains("<th>For</th><th>Asked for</th><th>Written by</th><th>State</th>"));
+    }
+
+    #[test]
+    fn a_guide_says_how_often_it_is_checked_and_what_sets_it_apart() {
+        let s = test_state(test_config());
+        let mut view = s.page_view();
+        view.guides = vec![crate::guide_store::GuideRow {
+            id: "g4bab17817bf6".into(), name: "Example".into(), parsed: "parsed 10 programmes in 1 s".into(), every_minutes: 480,
+            read_at_ms: Some(view.now_ms - 3 * 3_600_000), trouble: Some("error sending request: tcp connect error: No route to host".into()),
+            differs: Some("the same login, over https".into()),
+        }];
+        let html = guides(&view);
+        assert!(html.contains("Every 8 hours<div class=\"meta\">Last read 3 h ago</div>"), "{html}");
+        assert!(html.contains("The same login, over https") && !html.contains("g4bab1"));
+        assert!(html.contains("The last check failed: the provider is not answering. What is held stays in use."));
+        assert_eq!((every(60), every(90), every(0)), ("Every hour".into(), "Every 90 minutes".into(), String::new()));
     }
 
     #[test]

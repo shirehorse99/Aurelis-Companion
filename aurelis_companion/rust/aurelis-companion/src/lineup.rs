@@ -1956,6 +1956,15 @@ impl LineupStore {
         self.overrides.lock().unwrap().len()
     }
 
+    /// How many of the channels on the list have been changed here. Changes are kept for channels a provider has
+    /// since dropped, in case they come back: counted in, "2,739 channels, 4,559 changed here" (24 Dec 2026).
+    pub fn changed_on_the_list(&self) -> usize {
+        // One lock at a time: other calls take these two in the other order.
+        let changed: Vec<String> = self.overrides.lock().unwrap().keys().cloned().collect();
+        let channels = self.channels.lock().unwrap();
+        changed.iter().filter(|id| channels.contains_key(*id)).count()
+    }
+
     pub fn channels_count(&self) -> usize {
         self.channels.lock().unwrap().len()
     }
@@ -3073,6 +3082,7 @@ mod tests {
         assert_eq!(saved.position, Some(1));
         assert_eq!(saved.channel_number, Some(101));
         assert_eq!(store.overrides_count(), 1);
+        assert_eq!(store.changed_on_the_list(), 0, "a channel no longer on the list is not one of those on it");
 
         // Reload store from disk
         let reloaded = LineupStore::new(dir.0.clone(), test_clock(2000));

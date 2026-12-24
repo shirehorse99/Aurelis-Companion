@@ -1070,7 +1070,7 @@ mod tests {
         let s = test_state(test_config());
         let mut view = s.page_view();
         let id = format!("g{}", "0123456789abcdef".repeat(2));
-        view.guides = vec![(id.clone(), String::new(), "parsed 3 programmes in 1 s".to_string())];
+        view.guides = vec![crate::guide_store::GuideRow { id: id.clone(), parsed: "parsed 3 programmes in 1 s".to_string(), ..Default::default() }];
         let html = render(&view, false);
         assert!(html.contains(&format!("<td>{}</td>", &id[..12])), "{html}");
         assert!(!html.contains(&id[..13]), "{html}");

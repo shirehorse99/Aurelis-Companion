@@ -144,7 +144,11 @@ fn premier_row(programme: &str, drawn_at: i64, pictures: &HashMap<String, &str>,
         m => m,
     };
     let from = uk_to_utc_ms(day, start);
-    let title = format!("{} {title}", json["league_title"].as_str().unwrap_or("")).trim().to_string();
+    // The television reads the match out of this, so the league must not run into the side at home.
+    let title = match json["league_title"].as_str().map(str::trim).filter(|l| !l.is_empty()) {
+        Some(league) => format!("{league}: {title}"),
+        None => title.to_string(),
+    };
     Some(own(from, from + length * 60_000, title, picture.to_string()))
 }
 
@@ -390,6 +394,7 @@ pub mod tests {
         let times = |p: &str| rugby.iter().filter(|r| r.picture.as_deref() == Some(p)).map(|r| (r.start, r.end)).collect::<Vec<_>>();
         assert_eq!(times("a"), [(utc("2026-12-22T21:00:00Z"), utc("2026-12-22T22:45:00Z"))]);
         assert_eq!(times("b"), [(utc("2026-12-22T01:45:00Z"), utc("2026-12-22T03:30:00Z")), (utc("2026-12-22T15:00:00Z"), utc("2026-12-22T17:00:00Z"))]);
+        assert_eq!(rugby.iter().find(|r| r.picture.as_deref() == Some("b")).unwrap().title, "URC: Sharks v Bulls");
         assert_eq!(times("c"), [(utc("2026-12-22T22:45:00Z"), utc("2026-12-23T00:30:00Z"))], "past midnight");
     }
 

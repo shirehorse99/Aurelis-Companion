@@ -147,7 +147,7 @@ pub struct PageView {
     /// The Betfair relay's last call (never its headers or body), if any since start.
     pub betfair_last: Option<crate::betfair_relay::LastCall>,
     /// Each registered guide and what became of its parse.
-    pub guides: Vec<(String, String, String)>,
+    pub guides: Vec<crate::guide_store::GuideRow>,
     /// Household DVR recordings.
     pub dvr_recordings: Vec<crate::dvr::RecordingEntry>,
     pub dvr_places: Vec<crate::dvr::RecordingPlace>,
@@ -345,7 +345,7 @@ impl AppState {
             ai_refusals: self.ai_jobs.last_refusals(),
             now_ms,
             betfair_last: self.betfair.last_call(),
-            guides: self.guides.parse_rows(&self.stores.guide),
+            guides: self.guides.page_rows(&self.stores.guide),
             dvr_recordings: self.dvr.list(),
             dvr_places: self.dvr.places(),
             broadcasters: self.broadcasters.view(now_ms),
@@ -356,7 +356,7 @@ impl AppState {
             suppress_cctv_duplicates: self.ha.suppress_cctv_duplicates(),
             catchup_ad_skip_enabled: self.ha.catchup_ad_skip_enabled(),
             catchup_live_handoff_enabled: self.ha.catchup_live_handoff_enabled(),
-            lineup_overrides_count: self.lineup.overrides_count(),
+            lineup_overrides_count: self.lineup.changed_on_the_list(),
             lineup_channels_count: self.lineup.channels_count(),
             lineup_etag: self.lineup.overrides_etag(),
             starter_saved: crate::starter::load(&self.config.data_dir).map(|l| (l.saved_at_ms, l.entries.len())),

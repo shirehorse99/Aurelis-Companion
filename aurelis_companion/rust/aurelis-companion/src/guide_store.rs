@@ -333,6 +333,45 @@ pub fn stream_like(path: &str, kind: UrlKind) -> Option<&'static str> {
     None
 }
 
+/// One registered guide, for the Overview page. Never an address: it can carry a login.
+#[derive(Debug, Clone, Default)]
+pub struct GuideRow {
+    pub id: String,
+    pub name: String,
+    /// What became of the parse, in the parser's words.
+    pub parsed: String,
+    pub every_minutes: u64,
+    /// When the copy held was last read, or last confirmed unchanged.
+    pub read_at_ms: Option<i64>,
+    /// Why the last download failed, when it did.
+    pub trouble: Option<String>,
+    /// For a guide that shares its name with another: what is different about this one's address.
+    pub differs: Option<String>,
+}
+
+/// What tells one address from another of the same name, said without printing either: `over https`, `port 8080`,
+/// `another login`. None when they are the same address.
+fn how_it_differs(mine: &str, other: &str) -> Option<String> {
+    let (Ok(a), Ok(b)) = (reqwest::Url::parse(mine), reqwest::Url::parse(other)) else { return None };
+    let login = |u: &reqwest::Url| {
+        let of = |name: &str| u.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
+        (of("username"), of("password"), u.username().to_string())
+    };
+    Some(if login(&a) != login(&b) {
+        "another login".to_string()
+    } else if a.host_str() != b.host_str() {
+        "another server".to_string()
+    } else if a.scheme() != b.scheme() {
+        format!("the same login, over {}", a.scheme())
+    } else if a.port_or_known_default() != b.port_or_known_default() {
+        format!("the same login, port {}", a.port_or_known_default().unwrap_or(0))
+    } else if a != b {
+        "the same login, another page".to_string()
+    } else {
+        return None;
+    })
+}
+
 #[derive(Default, Clone)]
 struct Runtime {
     etag: Option<String>,
@@ -449,6 +488,26 @@ impl GuideSources {
             .map(|(id, name)| {
                 let status = store.meta(&guide_key(&id)).map(|m| m.parse_status).filter(|s| !s.is_empty()).unwrap_or_else(|| "not held yet".to_string());
                 (id, name, status)
+            })
+            .collect()
+    }
+
+    /// Every registered guide as the Overview page draws it.
+    pub fn page_rows(&self, store: &BlobStore) -> Vec<GuideRow> {
+        let sources = self.lock().sources.clone();
+        sources.iter()
+            .map(|s| {
+                let meta = store.meta(&guide_key(&s.id));
+                let status = meta.as_ref().and_then(|m| m.status.clone()).or_else(|| self.status_of(&s.id));
+                GuideRow {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    parsed: meta.as_ref().map(|m| m.parse_status.clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| "not held yet".to_string()),
+                    every_minutes: s.refresh_minutes,
+                    read_at_ms: meta.map(|m| m.stored_at_ms),
+                    trouble: status.as_deref().and_then(|t| t.strip_prefix("failed ")).map(|t| t.split_once(": ").map_or(t, |(_, why)| why).to_string()),
+                    differs: sources.iter().filter(|o| o.id != s.id && o.name == s.name).find_map(|o| how_it_differs(&s.url, &o.url)),
+                }
             })
             .collect()
     }
@@ -1341,6 +1400,17 @@ mod tests {
         r.wait_idle().await;
     }
 
+    #[test]
+    fn two_guides_of_one_name_are_told_apart_without_an_address() {
+        let of = |a: &str, b: &str| how_it_differs(a, b);
+        assert_eq!(of("https://p.example/xmltv.php?username=me&password=pw", "http://p.example/xmltv.php?username=me&password=pw").as_deref(), Some("the same login, over https"));
+        assert_eq!(of("http://p.example:8080/xmltv.php?username=me&password=pw", "http://p.example/xmltv.php?username=me&password=pw").as_deref(), Some("the same login, port 8080"));
+        assert_eq!(of("http://p.example/xmltv.php?username=me&password=pw", "http://p.example/xmltv.php?username=you&password=pw").as_deref(), Some("another login"));
+        assert_eq!(of("http://p.example/a.xml", "http://q.example/a.xml").as_deref(), Some("another server"));
+        assert_eq!(of("http://p.example/a.xml", "http://p.example/b.xml").as_deref(), Some("the same login, another page"));
+        assert_eq!(of("http://p.example/a.xml", "http://p.example/a.xml"), None);
+    }
+
     #[tokio::test]
     async fn registered_guide_is_fetched_once_and_served_to_two_readers() {
         let (base, origin) = origin().await;
@@ -1707,7 +1777,7 @@ mod tests {
         let r = rig();
         register_and_wait(&r, "src-1", &format!("{base}/epg.xml")).await;
         let html = crate::status_page::render(&r.state.page_view(), true);
-        assert!(html.contains("3 programmes, read in "), "{html}");
+        assert!(html.contains("<td>3 programmes</td>"), "{html}");
     }
 
     #[tokio::test]

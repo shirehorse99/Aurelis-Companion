@@ -22,7 +22,7 @@ fn recording(now: i64, id: &str, title: &str, channel: &str, from: i64, mins: i6
     .unwrap()
 }
 
-fn job(now: i64, label: &str, state: JobState, mins: i64, provider: Option<&str>, reason: Option<&str>) -> JobSummary {
+pub fn job(now: i64, label: &str, state: JobState, mins: i64, provider: Option<&str>, reason: Option<&str>) -> JobSummary {
     JobSummary {
         id: "0".repeat(32),
         state,
@@ -75,7 +75,7 @@ fn a_busy_house(state: &AppState) -> PageView {
         job(now, "copy-desk", JobState::Done, 43, Some("groq"), None),
         job(now, "copy-desk", JobState::Done, 44, Some("cohere"), None),
         job(now, "sport-ledger", JobState::Done, 46, Some("openrouter"), None),
-        job(now, "movie-critic-rail", JobState::Failed, 80, Some("glm"), Some("every provider refused: HTTP 429")),
+        job(now, "movie-critic-rail", JobState::Failed, 80, Some("glm"), Some("every provider refused; last cohere: HTTP 429: {\"error\":{\"message\":\"You are using a Trial key, which is limited to 1000 API calls / month. You can continue to use the Tr…")),
     ];
     v.ai_refusals = vec![AttemptRecord { at_ms: (now - 80 * MIN) as u64, provider: "glm".into(), http_code: Some(429), detail: Some("Rate limit reached for requests".into()), free: true, outcome: AttemptOutcome::Failed }];
     v.jobs = (0..30).map(|i| (now - i * 9_000, format!("Betfair listMarketBook: HTTP 200 in {} ms", 70 + i))).collect();
@@ -86,10 +86,14 @@ fn a_busy_house(state: &AppState) -> PageView {
         (now - 90 * MIN, "Guide Example TV: downloaded".to_string()),
         (now - 200 * MIN, "dvr: 'Pointless' removed from the status page".to_string()),
     ]);
+    let guide = |id: &str, name: &str, parsed: &str, read: i64, trouble: Option<&str>, differs: Option<&str>| crate::guide_store::GuideRow {
+        id: id.into(), name: name.into(), parsed: parsed.into(), every_minutes: 480, read_at_ms: Some(now - read * MIN),
+        trouble: trouble.map(Into::into), differs: differs.map(Into::into),
+    };
     v.guides = vec![
-        ("g4bab17817bf6bb2d78aca194891834b3".into(), "Example TV".into(), "parsed 33530 programmes in 1 s".into()),
-        ("ga16ecd493259a70326f5d0e4ea184d21".into(), "Example TV".into(), "parsed 33419 programmes in 1 s".into()),
-        ("gc6ab87454dbdd28df8584fda193f69ac".into(), "Second provider".into(), "not parsed: needs 1290 MB free, 850 MB free".into()),
+        guide("g4bab17817bf6bb2d78aca194891834b3", "Example TV", "parsed 33530 programmes in 1 s", 130, None, Some("the same login, over https")),
+        guide("ga16ecd493259a70326f5d0e4ea184d21", "Example TV", "parsed 33419 programmes in 1 s", 1_400, Some("error sending request: client error (Connect): tcp connect error: No route to host (os error 113)"), Some("the same login, over http")),
+        guide("gc6ab87454dbdd28df8584fda193f69ac", "Second provider", "not parsed: needs 1290 MB free, 850 MB free", 12, None, None),
     ];
     v.broadcasters.asked = true;
     v.broadcasters.radio_times = 31;
