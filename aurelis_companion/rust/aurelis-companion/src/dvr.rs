@@ -100,6 +100,10 @@ pub struct RecordingEntry {
     pub programme_start_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub programme_end_ms: Option<i64>,
+    /// Where the advert breaks are in a recording, which is never cut. Absent until it has been looked
+    /// through, and always for a download, whose breaks are taken out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advert_breaks: Option<crate::downloads::Marks>,
 }
 
 /// Conflict resolution strategy for overlapping recordings
@@ -639,6 +643,7 @@ impl DvrStore {
             location: location.clone(),
             programme_start_ms: req.programme_start_ms.filter(|t| (req.start_ms..req.end_ms).contains(t)),
             programme_end_ms: req.programme_end_ms.filter(|t| *t > req.start_ms && *t <= req.end_ms),
+            advert_breaks: None,
             download: None,
         };
 
@@ -743,6 +748,7 @@ impl DvrStore {
             download: None,
             programme_start_ms: None,
             programme_end_ms: None,
+            advert_breaks: None,
         };
 
         lock.insert(id, entry.clone());
@@ -1500,6 +1506,7 @@ impl DvrStore {
             }),
             programme_start_ms: Some(req.start_ms),
             programme_end_ms: Some(req.end_ms),
+            advert_breaks: None,
         };
         let mut lock = self.lock();
         lock.insert(id, entry.clone());
@@ -1583,6 +1590,19 @@ impl DvrStore {
         if *d != before {
             let _ = self.persist_locked(&lock);
         }
+    }
+
+    #[cfg(test)]
+    pub fn put(&self, entry: RecordingEntry) {
+        self.lock().insert(entry.id.clone(), entry);
+    }
+
+    /// Writes down where the advert breaks are in a recording, or why that is not known.
+    pub fn note_breaks(&self, id: &str, marks: crate::downloads::Marks) {
+        let mut lock = self.lock();
+        let Some(e) = lock.get_mut(id) else { return };
+        e.advert_breaks = Some(marks);
+        let _ = self.persist_locked(&lock);
     }
 
     pub fn download_progress(&self, id: &str, bytes: u64, got_ms: i64) {
@@ -1791,6 +1811,7 @@ impl DvrStore {
             download: None,
             programme_start_ms: None,
             programme_end_ms: None,
+            advert_breaks: None,
         };
 
         lock.insert(id, entry.clone());

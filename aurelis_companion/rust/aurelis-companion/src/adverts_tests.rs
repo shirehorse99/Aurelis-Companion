@@ -21,7 +21,7 @@ const OPENING: &[(f64, f64)] = &[
 
 fn reading(to: f64, silences: &[(f64, f64)]) -> Reading {
     let keys = (0..(to / 2.0) as usize).map(|n| Key { at: s(n as f64 * 2.0), offset: n as u64 * 1000 }).collect();
-    Reading { from: 0, to: s(to), keys, silences: quiet(silences), pictures: 1, sound: 1, bad_sound: 0 }
+    Reading { from: 0, to: s(to), keys, silences: quiet(silences), pictures: 1, sound: 1, ..Default::default() }
 }
 
 fn shifted(by: f64) -> Vec<(f64, f64)> {
@@ -44,6 +44,25 @@ fn a_file_that_opens_in_a_break_starts_after_it() {
     assert_eq!((p.breaks, p.after), (0, 0));
     // The picture before the last join: a moment of trailer rather than a missing first word.
     assert_eq!(p.keep[0].from.unwrap().at, s(272.0));
+}
+
+/// ITV1 HD off the aerial, 24 Dec 2026, 13:15:41. The channel's own signal in the same stream gave nine
+/// adverts of 10, 30, 10, 10, 20, 30, 40, 30 and 30 seconds; two trailers of 30 followed them.
+#[test]
+fn a_break_that_begins_in_a_long_fade_has_its_first_advert_too() {
+    let heard = [
+        (84.112, 84.320), (102.851, 103.160), (137.261, 137.496), (374.253, 375.515), (380.032, 380.549), (409.891, 410.597),
+        (437.397, 442.037), (451.485, 452.040), (481.541, 482.032), (491.499, 492.035), (501.405, 502.037), (521.520, 522.035),
+        (551.456, 552.032), (591.520, 592.056), (621.536, 622.032), (651.547, 653.605), (682.995, 683.512), (713.037, 713.515),
+        (738.899, 743.331), (765.275, 767.323), (789.219, 790.251), (802.920, 803.123), (854.861, 855.093), (869.696, 870.253),
+    ];
+    let found = breaks(&quiet(&heard));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].first.1, found[0].last.1), (s(442.037), s(713.515)));
+    // A long silence at no such distance is the programme's own.
+    let mut other = heard;
+    other[6] = (436.0, 440.6);
+    assert_eq!(breaks(&quiet(&other))[0].first.1, s(452.040));
 }
 
 #[test]
@@ -231,8 +250,27 @@ pub const JOINS: [(f64, f64); 5] = [(79.75, 80.27), (109.75, 110.27), (139.75, 1
 /// The clock goes past its end and starts again on the way.
 const FIRST: i64 = (1 << 33) - 100 * SECOND;
 
+/// The same frame as an aerial's HD channels wrap it: every one says afresh what it is.
+fn latm(body: &[u8]) -> Vec<u8> {
+    let mut bits = String::from("0");
+    for (value, wide) in [(0, 1), (1, 1), (0, 6), (0, 4), (0, 3), (2, 5), (3, 4), (1, 4), (0, 3), (0, 3), (255, 8), (0, 1), (0, 1), (body.len(), 8)] {
+        bits += &format!("{value:0wide$b}");
+    }
+    body.iter().for_each(|b| bits += &format!("{b:08b}"));
+    while bits.len() % 8 != 0 {
+        bits.push('0');
+    }
+    let whole: Vec<u8> = (0..bits.len() / 8).map(|i| u8::from_str_radix(&bits[i * 8..i * 8 + 8], 2).unwrap()).collect();
+    [&[0x56, 0xe0 | (whole.len() >> 8) as u8, whole.len() as u8], &whole[..]].concat()
+}
+
 /// `seconds` of 25 pictures a second, one in 50 needing no other, with the sound silent where told.
 pub fn made(seconds: f64, silences: &[(f64, f64)]) -> Vec<u8> {
+    made_as(0x0f, seconds, silences)
+}
+
+/// As [`made`], with its sound wrapped as `kind`: 0x0f as a provider sends it, 0x11 as an aerial does.
+pub fn made_as(kind: u8, seconds: f64, silences: &[(f64, f64)]) -> Vec<u8> {
     let mut m = Made { out: Vec::new(), count: Default::default() };
     let mut heard = 0u32;
     for n in 0..(seconds * 25.0) as u32 {
@@ -240,6 +278,9 @@ pub fn made(seconds: f64, silences: &[(f64, f64)]) -> Vec<u8> {
         if n % 10 == 0 {
             for (pid, table) in [(0, PAT), (0x1000, PMT)] {
                 let mut body = table.to_vec();
+                if pid != 0 {
+                    body[18] = kind;
+                }
                 body.resize(184, 0xff);
                 m.packet(pid, true, None, &body);
             }
@@ -253,7 +294,7 @@ pub fn made(seconds: f64, silences: &[(f64, f64)]) -> Vec<u8> {
         while f64::from(heard) * 1024.0 / 48000.0 < at {
             let t = f64::from(heard) * 1024.0 / 48000.0;
             let quiet = silences.iter().any(|q| t >= q.0 && t < q.1);
-            m.stream(SOUND, (FIRST + s(t)) & ((1 << 33) - 1), &aac(if quiet { SILENT } else { TONE }));
+            m.stream(SOUND, (FIRST + s(t)) & ((1 << 33) - 1), &if kind == 0x11 { latm(if quiet { SILENT } else { TONE }) } else { aac(if quiet { SILENT } else { TONE }) });
             heard += 1;
         }
     }
@@ -284,6 +325,16 @@ fn a_file_is_read_for_its_length_its_silences_and_its_whole_pictures() {
     // Counted from the first picture, across the clock's restart, to a fortieth of a second.
     let near = |t: i64, want: f64| (t - r.from - s(want)).abs() < SECOND / 25;
     assert!(near(r.silences[0].0, 20.0) && near(r.silences[1].1, 131.0), "{:?} from {}", r.silences, r.from);
+}
+
+#[test]
+fn an_aerials_hd_sound_is_read_to_the_same_silences() {
+    let quiet = [(20.0, 20.6), (130.0, 131.0)];
+    let read = |kind| ts_file::read(&made_as(kind, 150.0, &quiet)[..], |_| Ok(())).unwrap();
+    let (provider, aerial) = (read(0x0f), read(0x11));
+    assert_eq!((aerial.pictures, aerial.sound, aerial.bad_sound), (provider.pictures, provider.sound, 0));
+    assert_eq!(aerial.silences, provider.silences);
+    assert_eq!(breaks(&ts_file::read(&made_as(0x11, 320.0, &JOINS)[..], |_| Ok(())).unwrap().silences).len(), 1);
 }
 
 #[test]
@@ -342,6 +393,22 @@ fn a_file_with_no_breaks_or_no_sound_that_can_be_read_is_left_and_says_why() {
     std::fs::write(&old, b"nothing").unwrap();
     assert!(tidy(&old, &new, 10_000, || Ok(())).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A player counts what is missing as time gone by, so past the first gap nothing can be placed for it.
+#[test]
+fn a_recording_is_marked_only_as_far_as_a_player_would_agree() {
+    let whole = made(320.0, &JOINS);
+    let marked = mark(&whole[..], || Ok(())).unwrap();
+    assert_eq!(marked.len(), 1);
+    // Another piece after it, whose clock begins again, with a break of its own.
+    let both = [&whole[..], &whole[..]].concat();
+    assert_eq!(mark(&both[..], || Ok(())), Ok(marked));
+    let after = [&made(30.0, &[])[..], &whole[..]].concat();
+    assert!(mark(&after[..], || Ok(())).unwrap_err().contains("interrupted"));
+    // One it ends in is not marked: there is nothing after it to go on to.
+    let cut = &whole[..(whole.len() as f64 * 172.0 / 320.0) as usize / 188 * 188];
+    assert!(mark(cut, || Ok(())).is_err());
 }
 
 #[test]

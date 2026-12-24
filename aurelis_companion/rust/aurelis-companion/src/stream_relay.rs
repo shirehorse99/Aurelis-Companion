@@ -995,7 +995,7 @@ pub async fn live_relay_route(State(state): State<Arc<AppState>>, req: Request) 
     match guard.relay.timeshift.clone() {
         Some(ts) => {
             // One that was paused or well behind when its connection broke is not thrown on to live.
-            let behind = back.filter(|(at, _)| ts.epoch_ms().is_some() && ts.info().end_ms - at > AS_GOOD_AS_LIVE_MS + NOT_YET_SHOWN_MS);
+            let behind = back.filter(|(at, _)| ts.epoch_ms().is_some() && ts.end_ms() - at > AS_GOOD_AS_LIVE_MS + NOT_YET_SHOWN_MS);
             let (reader, started_ms) = match behind {
                 Some((at, _)) => from_time(&ts, at),
                 None => ts.read_live(),

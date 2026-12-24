@@ -128,6 +128,43 @@ async fn going_back_goes_by_the_channels_own_clock() {
     assert!(all_there_is(&mut reader).await.len() > 1_000_000);
 }
 
+/// A paused television is told of the adverts in what it will go on with, and going to the end of one
+/// starts on the very picture the programme comes back with.
+#[tokio::test]
+async fn the_breaks_in_what_is_kept_are_found_once_they_are_over() {
+    let r = rig(60, PLENTY);
+    // A break of 30, 30, 20 and 10 seconds from 80 s in, with half a second of silence about each join.
+    let stream = crate::adverts::tests::made_as(0x11, 320.0, &crate::adverts::tests::JOINS);
+    let at = |s: f64| (stream.len() as f64 * s / 320.0) as usize / PACKET * PACKET;
+    r.write(&stream[..at(262.0)], 262, 1000);
+    assert_eq!(r.kept.info().breaks, [], "another advert may still follow");
+    r.write(&stream[at(262.0)..], 58, 1000);
+    let info = r.kept.info();
+    assert_eq!(info.no_breaks_because, None);
+    let [found] = info.breaks[..] else { panic!("{info:?}") };
+    assert!((found.start_ms - info.start_ms - 80_000).abs() < 100 && (found.end_ms - info.start_ms - 170_000).abs() < 100, "{info:?}");
+    let (mut reader, from) = r.kept.read_from(found.end_ms);
+    assert_eq!(from, found.end_ms);
+    let got = all_there_is(&mut reader).await;
+    let picture = &got[2 * PACKET..3 * PACKET];
+    let body = &picture[after_header(picture)..];
+    assert_eq!(body[5..9].iter().fold(0, |n, b| n << 6 | u32::from(b & 63)), 170 * 25);
+    let told = serde_json::to_value(&info).unwrap();
+    assert_eq!(told["breaks"][0]["endMs"], found.end_ms);
+}
+
+/// What is no longer kept is no longer told of, and a channel that cannot be listened to says so.
+#[tokio::test]
+async fn a_break_goes_with_the_part_it_was_in() {
+    let r = rig(3, PLENTY);
+    r.write(&crate::adverts::tests::made(420.0, &crate::adverts::tests::JOINS), 420, 1000);
+    assert_eq!(r.kept.info().breaks, []);
+    assert!(r.kept.inner.read().unwrap().scan.listener.silences().is_empty());
+    let r = rig(3, PLENTY);
+    r.write(&crate::adverts::tests::made_as(0x81, 20.0, &[]), 20, 1000);
+    assert!(r.kept.info().no_breaks_because.unwrap().contains("Dolby Digital"));
+}
+
 #[tokio::test]
 async fn a_second_television_joins_a_little_behind_at_a_whole_picture() {
     let r = rig(60, PLENTY);

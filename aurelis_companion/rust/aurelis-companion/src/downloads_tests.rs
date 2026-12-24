@@ -490,3 +490,47 @@ async fn a_restart_while_the_adverts_were_coming_out_loses_nothing() {
     tidy_one(&house.state).await;
     assert_eq!(house.now(&id).download.unwrap().adverts.unwrap().breaks, 1);
 }
+
+impl House {
+    /// A recording that has finished, with this on disk.
+    fn recorded(&self, id: &str, sent: &[u8], ended_minutes_ago: i64) {
+        let end = self.state.wall_ms() - ended_minutes_ago * MIN;
+        let entry: RecordingEntry = serde_json::from_value(serde_json::json!({
+            "id": id, "channelId": "itv1", "channelName": "ITV1", "title": "Vera", "streamUrl": "http://a/1.ts",
+            "scheduledStartMs": end - 10 * MIN, "scheduledEndMs": end, "status": "finished", "scheduledByDevice": "Living Room", "createdAtMs": 1,
+        })).unwrap();
+        self.state.dvr.put(entry);
+        std::fs::write(self.state.dvr.file_path(id), sent).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_recordings_breaks_are_marked_and_the_recording_left_whole() {
+    let (house, sent) = (house(), with_adverts());
+    house.recorded("older", &crate::adverts::tests::made(570.0, &[]), 600);
+    house.recorded("newer", &sent, 60);
+    assert!(mark_one(&house.state).await);
+    let marks = house.now("newer").advert_breaks.expect("the newest first");
+    assert_eq!((marks.count(), marks.why.clone()), (1, None));
+    let (from, to) = marks.at.split_once('-').map(|(a, b)| (a.parse::<i64>().unwrap(), b.parse::<i64>().unwrap())).unwrap();
+    assert!((from - 80_000).abs() < 500 && (to - 170_000).abs() < 500, "{marks:?}");
+    assert_eq!(house.file("newer"), sent);
+    assert_eq!(serde_json::to_value(house.now("newer")).unwrap()["advertBreaks"]["at"], marks.at);
+
+    assert!(mark_one(&house.state).await);
+    assert_eq!(house.now("older").advert_breaks.unwrap().why.as_deref(), Some("no advert breaks were found"));
+    assert!(!mark_one(&house.state).await, "each is looked through once");
+    tidy_one(&house.state).await;
+    assert_eq!(house.file("newer"), sent, "a recording is never cut");
+}
+
+#[tokio::test]
+async fn one_whose_file_is_not_there_is_looked_for_again_later() {
+    let house = house();
+    house.recorded("a", b"", 60);
+    std::fs::remove_file(house.state.dvr.file_path("a")).unwrap();
+    assert!(mark_one(&house.state).await);
+    let marks = house.now("a").advert_breaks.unwrap();
+    assert!(marks.why.unwrap().contains("could not be opened") && marks.again_at_ms > house.state.wall_ms());
+    assert!(!mark_one(&house.state).await);
+}

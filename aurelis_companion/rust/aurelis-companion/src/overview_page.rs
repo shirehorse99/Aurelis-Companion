@@ -232,6 +232,17 @@ fn adverts_words(a: &crate::downloads::Adverts) -> String {
     first_up(&said.join(" · "))
 }
 
+/// What is known of a recording's adverts, which stay in it: "3 advert breaks marked, to skip as it is watched".
+fn marks_words(m: &crate::downloads::Marks) -> String {
+    match (m.count(), &m.why) {
+        (0, Some(why)) if why == "no advert breaks were found" => "No advert breaks found.".into(),
+        (0, Some(why)) => format!("Adverts not marked: {why}.{}", if m.again_at_ms > 0 { " It will be looked at again later." } else { "" }),
+        (0, None) => String::new(),
+        (1, _) => "1 advert break marked, to skip as it is watched.".into(),
+        (n, _) => format!("{n} advert breaks marked, to skip as it is watched."),
+    }
+}
+
 fn recording(r: &RecordingEntry, now: i64, operator: bool) -> String {
     let whole = (r.scheduled_end_ms - r.scheduled_start_ms).max(1);
     let fetching = r.download.is_some();
@@ -262,7 +273,9 @@ fn recording(r: &RecordingEntry, now: i64, operator: bool) -> String {
     }
     let raw = r.failure_reason.as_deref().or(r.download.as_ref().and_then(|d| d.note.as_deref())).filter(|w| !tidying && !w.trim().is_empty());
     let why = raw.map(|w| format!("<div class=\"meta\" title=\"{}\">{}</div>", escape(w), escape(&recording_reason(w)))).unwrap_or_default();
-    let adverts = r.download.as_ref().and_then(|d| d.adverts.as_ref()).map(|a| format!("<div class=\"meta\">{}</div>", escape(&adverts_words(a)))).unwrap_or_default();
+    let adverts = r.download.as_ref().and_then(|d| d.adverts.as_ref()).map(adverts_words)
+        .or_else(|| r.advert_breaks.as_ref().map(marks_words)).filter(|w| !w.is_empty())
+        .map(|w| format!("<div class=\"meta\">{}</div>", escape(&w))).unwrap_or_default();
     let size = if r.bytes_written > 0 { size_mb(r.bytes_written / (1024 * 1024)) } else { String::new() };
     let action = if !operator {
         String::new()
@@ -912,8 +925,14 @@ mod tests {
         left.download = serde_json::from_value(serde_json::json!({ "gotMs": 1, "adverts": { "why": "no advert breaks were found" } })).ok();
         let mut now = entry("f", "Shetland", RecordingStatus::Recording);
         now.download = serde_json::from_value(serde_json::json!({ "gotMs": 7_200_000, "note": crate::downloads::TAKING_OUT })).ok();
-        view.dvr_recordings = vec![done, left, now];
+        let mut marked = entry("g", "Endeavour", RecordingStatus::Finished);
+        marked.advert_breaks = serde_json::from_value(serde_json::json!({ "at": "900000-1080000,1900000-2100000" })).ok();
+        let mut unread = entry("h", "Grantchester", RecordingStatus::Finished);
+        unread.advert_breaks = serde_json::from_value(serde_json::json!({ "why": "its file could not be opened", "againAtMs": 5 })).ok();
+        view.dvr_recordings = vec![done, left, now, marked, unread];
         let html = render(&view, true);
+        assert!(html.contains("2 advert breaks marked, to skip as it is watched."));
+        assert!(html.contains("Adverts not marked: its file could not be opened. It will be looked at again later."));
         assert!(html.contains("3 advert breaks taken out · 5 min taken off the start · 6 min taken off the end · runs 1 h 33 min"));
         assert!(html.contains("Adverts left in: no advert breaks were found."));
         assert!(html.contains(">Taking the adverts out</span>") && !html.contains("of 120 minutes"));

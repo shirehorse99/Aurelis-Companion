@@ -2,6 +2,17 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.66 — 24 Dec 2026
+
+- **Advert breaks are marked in recordings.** Each recording is looked through once, soon after it finishes, and the ones you
+  already have are done one at a time. The television then offers to skip each break. The recording itself is not changed.
+  The Overview says how many breaks were marked, or why none were.
+- **Advert breaks are found in a paused channel**, so that a television watching from behind can skip them too.
+- **Adverts are found on an aerial's HD channels.** Their sound comes in a form the Companion could not read before, so
+  downloads and recordings of them were left alone.
+- **The first advert is no longer missed** when a programme fades out into a long silence before its break.
+- Televisions need the app of 24 December 2026 to offer the skip.
+
 ## 0.2.65 — 24 Dec 2026
 
 - **Home Assistant's backup no longer fails because a channel was paused.** The hour that is kept of a paused channel is

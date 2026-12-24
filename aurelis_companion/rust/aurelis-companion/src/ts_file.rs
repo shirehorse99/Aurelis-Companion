@@ -21,6 +21,9 @@ const MAX_STEP: i64 = 10 * SECOND;
 const QUIET: f32 = 0.001;
 /// Shorter gaps than this are speech.
 const MIN_SILENCE: i64 = SECOND / 5;
+/// The two wrappings AAC comes in: a provider's, and an aerial's HD channels'.
+const ADTS: u8 = 0x0f;
+const LATM: u8 = 0x11;
 
 /// One packet, in step, and where it is in the file.
 pub struct Packets<R> {
@@ -117,6 +120,8 @@ pub fn after_header(p: &[u8]) -> usize {
 pub struct Clock {
     raw: Option<i64>,
     pub now: i64,
+    /// Where it first jumped, if it has: something is missing there, or another piece begins.
+    pub joined: Option<i64>,
 }
 
 impl Clock {
@@ -125,6 +130,8 @@ impl Clock {
             let step = (raw - last).rem_euclid(WRAP);
             if step <= MAX_STEP {
                 self.now += step;
+            } else {
+                self.joined.get_or_insert(self.now);
             }
         }
         self.raw = Some(raw);
@@ -173,8 +180,7 @@ impl Programme {
                 let (kind, id) = (t[i], u16::from(t[i + 1] & 0x1f) << 8 | u16::from(t[i + 2]));
                 match kind {
                     0x01 | 0x02 | 0x1b | 0x24 => picture = picture.or(Some((id, kind))),
-                    0x03 | 0x04 | 0x0f => sound = sound.or(Some((id, kind))),
-                    0x11 => unread = Some("AAC-LATM"),
+                    0x03 | 0x04 | ADTS | LATM => sound = sound.or(Some((id, kind))),
                     0x81 | 0x87 | 0x06 => unread = unread.or(Some("Dolby Digital")),
                     _ => {}
                 }
@@ -205,6 +211,9 @@ pub struct Reading {
     /// Sound that could not be decoded, in frames of about a fiftieth of a second.
     pub bad_sound: u64,
     pub sound: u64,
+    /// Where its clock first jumps. A player counts the jump as time and this does not, so past it the
+    /// two no longer agree on where anything is.
+    pub joined: Option<i64>,
 }
 
 /// Reads the whole file. `go_on` is asked every few megabytes, and says why to stop.
@@ -252,6 +261,7 @@ pub fn read(from: impl Read, mut go_on: impl FnMut(u64) -> Result<(), String>) -
     }
     look.settle(&mut out.keys);
     ear.stop(&mut out);
+    out.joined = clock.joined;
     if out.pictures == 0 {
         return Err("no picture was found in the file".into());
     }
@@ -303,6 +313,44 @@ impl Look {
     }
 }
 
+/// The same for a channel as it comes in, for as long as it does.
+#[derive(Default)]
+pub struct Listener {
+    ear: Ear,
+    heard: Reading,
+}
+
+impl Listener {
+    /// A packet of the channel's sound. `when` is the time it says it begins at, on the channel's clock.
+    pub fn hear(&mut self, p: &[u8], when: Option<i64>, kind: u8) {
+        self.ear.hear(&p[if starts(p) { after_header(p) } else { body(p) }..], when, kind, &mut self.heard);
+        // A frame is kept until the whole of it has come, which is never where nothing here is a frame.
+        if self.ear.held.len() > 64 * 1024 {
+            self.ear.held.clear();
+            self.ear.due = None;
+        }
+    }
+
+    pub fn silences(&self) -> &[(i64, i64)] {
+        &self.heard.silences
+    }
+
+    /// How far it has listened, on the channel's clock.
+    pub fn now(&self) -> Option<i64> {
+        self.ear.now.map(|n| n as i64)
+    }
+
+    pub fn forget_before(&mut self, at: i64) {
+        let gone = self.heard.silences.partition_point(|s| s.1 < at);
+        self.heard.silences.drain(..gone);
+    }
+
+    /// Whether what has come so far could be made out.
+    pub fn is_clear(&self) -> bool {
+        self.heard.sound > 0 && self.heard.bad_sound * 50 <= self.heard.sound
+    }
+}
+
 /// Follows the sound, frame by frame, for silence.
 #[derive(Default)]
 struct Ear {
@@ -311,6 +359,8 @@ struct Ear {
     due: Option<(usize, i64)>,
     now: Option<f64>,
     decoder: Option<(u32, u8, Box<dyn AudioDecoder>)>,
+    /// What the last frame of an aerial's AAC said the ones after it are.
+    latm: Option<Latm>,
     samples: Vec<f32>,
     quiet_from: Option<f64>,
 }
@@ -332,9 +382,19 @@ impl Ear {
                 self.now = Some(at as f64);
             }
             if let Some(now) = self.now {
-                let bytes = self.held[i..i + frame.len].to_vec();
-                self.frame(&bytes, &frame, now, kind, out);
-                self.now = Some(now + frame.samples as f64 * SECOND as f64 / f64::from(frame.rate));
+                let whole = &self.held[i..i + frame.len];
+                let sound = if kind == LATM { unwrap(whole, &mut self.latm) } else { Some(whole[frame.header..].to_vec()) };
+                match (sound, if kind == LATM { self.latm.map(|l| (l.rate, l.channels)) } else { Some((frame.rate, frame.channels)) }) {
+                    (Some(sound), Some((rate, channels))) => {
+                        self.frame(&sound, rate, channels, frame.samples, now, kind, out);
+                        self.now = Some(now + frame.samples as f64 * SECOND as f64 / f64::from(rate));
+                    }
+                    _ => {
+                        out.sound += 1;
+                        out.bad_sound += 1;
+                        self.loud(now, out);
+                    }
+                }
             }
             i += frame.len;
         }
@@ -344,24 +404,24 @@ impl Ear {
         }
     }
 
-    fn frame(&mut self, bytes: &[u8], f: &Frame, now: f64, kind: u8, out: &mut Reading) {
+    #[allow(clippy::too_many_arguments)]
+    fn frame(&mut self, sound: &[u8], rate: u32, channels: u8, samples: usize, now: f64, kind: u8, out: &mut Reading) {
         out.sound += 1;
-        if self.decoder.as_ref().is_none_or(|d| (d.0, d.1) != (f.rate, f.channels)) {
-            self.decoder = decoder(f, kind).map(|d| (f.rate, f.channels, d));
+        if self.decoder.as_ref().is_none_or(|d| (d.0, d.1) != (rate, channels)) {
+            self.decoder = decoder(rate, channels, kind).map(|d| (rate, channels, d));
         }
-        let bytes = if kind == 0x0f { &bytes[f.header..] } else { bytes };
-        let packet = PacketRef::new(0, Timestamp::default(), Duration::default(), bytes);
+        let packet = PacketRef::new(0, Timestamp::default(), Duration::default(), sound);
         let heard = self.decoder.as_mut().and_then(|(_, _, d)| d.decode_ref(&packet).ok().map(|b| b.copy_to_vec_interleaved(&mut self.samples)));
         if heard.is_none() {
             out.bad_sound += 1;
             self.loud(now, out);
             return;
         }
-        let channels = (self.samples.len() / f.samples.max(1)).max(1);
+        let channels = (self.samples.len() / samples.max(1)).max(1);
         let step = 128 * channels;
         for n in 0..self.samples.len().div_ceil(step) {
             let part = &self.samples[n * step..((n + 1) * step).min(self.samples.len())];
-            let at = now + (n * 128) as f64 * SECOND as f64 / f64::from(f.rate);
+            let at = now + (n * 128) as f64 * SECOND as f64 / f64::from(rate);
             if part.iter().all(|s| s.abs() < QUIET) {
                 self.quiet_from.get_or_insert(at);
             } else {
@@ -395,7 +455,11 @@ struct Frame {
 
 /// The next frame of sound: how many bytes to pass over to reach it, and what it is. None: more is needed.
 fn frame_at(b: &[u8], kind: u8) -> Option<(usize, Option<Frame>)> {
-    let at = b.windows(2).position(|w| w[0] == 0xff && if kind == 0x0f { w[1] & 0xf6 == 0xf0 } else { w[1] & 0xe6 == 0xe4 });
+    let at = b.windows(2).position(|w| match kind {
+        ADTS => w[0] == 0xff && w[1] & 0xf6 == 0xf0,
+        LATM => is_loas(w),
+        _ => w[0] == 0xff && w[1] & 0xe6 == 0xe4,
+    });
     let Some(at) = at else {
         return (b.len() > 1).then(|| (b.len() - 1, None)).filter(|s| s.0 > 0);
     };
@@ -403,19 +467,140 @@ fn frame_at(b: &[u8], kind: u8) -> Option<(usize, Option<Frame>)> {
     if h.len() < 7 {
         return if at > 0 { Some((at, None)) } else { None };
     }
-    let frame = if kind == 0x0f { adts(h) } else { mp2(h) };
+    let frame = match kind {
+        ADTS => adts(h),
+        LATM => loas(h),
+        _ => mp2(h),
+    };
     Some(match frame {
         Some(f) => (at, Some(f)),
         None => (at + 1, None),
     })
 }
 
+const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
 fn adts(h: &[u8]) -> Option<Frame> {
-    const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
     let len = (h[3] as usize & 3) << 11 | (h[4] as usize) << 3 | h[5] as usize >> 5;
     let header = if h[1] & 1 == 1 { 7 } else { 9 };
     (len > header && h[6] & 3 == 0).then_some(())?;
     Some(Frame { len, header, rate: *RATES.get(h[2] as usize >> 2 & 15)?, channels: (h[2] & 1) << 2 | h[3] >> 6, samples: 1024 })
+}
+
+fn is_loas(w: &[u8]) -> bool {
+    w[0] == 0x56 && w[1] & 0xe0 == 0xe0
+}
+
+/// A frame of an aerial's AAC. What rate it is and how many channels it has are inside it ([`unwrap`]).
+fn loas(h: &[u8]) -> Option<Frame> {
+    let len = 3 + ((h[1] as usize & 0x1f) << 8 | h[2] as usize);
+    // Its mark is short enough to turn up inside the sound; the next frame's stands right behind a real one.
+    h.get(len..len + 2).is_none_or(is_loas).then_some(Frame { len, header: 3, rate: 0, channels: 0, samples: 1024 })
+}
+
+/// Reads bits, first to last, and says when there are no more.
+struct Bits<'a> {
+    of: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    fn take(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0;
+        for _ in 0..n {
+            v = v << 1 | u32::from(self.of.get(self.at / 8)? >> (7 - self.at % 8) & 1);
+            self.at += 1;
+        }
+        Some(v)
+    }
+
+    /// A number that says first how many bytes it takes.
+    fn number(&mut self) -> Option<usize> {
+        let bytes = self.take(2)? as usize + 1;
+        self.take(bytes * 8).map(|n| n as usize)
+    }
+
+    fn rate(&mut self) -> Option<u32> {
+        match self.take(4)? {
+            15 => self.take(24),
+            n => RATES.get(n as usize).copied(),
+        }
+    }
+
+    fn kind(&mut self) -> Option<u32> {
+        match self.take(5)? {
+            31 => Some(32 + self.take(6)?),
+            n => Some(n),
+        }
+    }
+}
+
+/// How an aerial's AAC is laid out: one programme, one layer, one frame at a time, which is all a
+/// television channel is sent as. Anything else is not read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Latm {
+    rate: u32,
+    channels: u8,
+}
+
+impl Latm {
+    fn read(b: &mut Bits) -> Option<Self> {
+        let newer = b.take(1)? == 1;
+        if newer {
+            (b.take(1)? == 0).then_some(())?;
+            b.number()?;
+        }
+        // The same timing throughout; then one frame, one programme, one layer, each written less one.
+        b.take(1)?;
+        (b.take(6)? == 0 && b.take(4)? == 0 && b.take(3)? == 0).then_some(())?;
+        let end = if newer { Some(b.number()? + b.at) } else { None };
+        let mut kind = b.kind()?;
+        let rate = b.rate()?;
+        let channels = b.take(4)? as u8;
+        // The upper half of the sound is sent apart, for those who want it. The lower half is enough here.
+        if kind == 5 || kind == 29 {
+            b.rate()?;
+            kind = b.kind()?;
+        }
+        (kind == 2 && b.take(1)? == 0).then_some(())?;
+        if b.take(1)? == 1 {
+            b.take(14)?;
+        }
+        b.take(1)?;
+        b.at = end.unwrap_or(b.at);
+        // How long each frame is stands before it, and nothing else does.
+        (b.take(3)? == 0).then_some(())?;
+        b.take(8)?;
+        if b.take(1)? == 1 {
+            if newer {
+                b.number()?;
+            } else {
+                while b.take(9)? >> 8 == 1 {}
+            }
+        }
+        if b.take(1)? == 1 {
+            b.take(8)?;
+        }
+        Some(Self { rate, channels })
+    }
+}
+
+/// The sound inside a frame of an aerial's AAC, which begins at any bit of a byte.
+fn unwrap(frame: &[u8], laid_out: &mut Option<Latm>) -> Option<Vec<u8>> {
+    let mut b = Bits { of: frame.get(3..)?, at: 0 };
+    if b.take(1)? == 0 {
+        *laid_out = Latm::read(&mut b);
+    }
+    laid_out.as_ref()?;
+    let mut len = 0;
+    loop {
+        let part = b.take(8)? as usize;
+        len += part;
+        if part < 255 {
+            break;
+        }
+    }
+    (0..len).map(|_| b.take(8).map(|v| v as u8)).collect()
 }
 
 fn mp2(h: &[u8]) -> Option<Frame> {
@@ -430,22 +615,27 @@ fn mp2(h: &[u8]) -> Option<Frame> {
     Some(Frame { len, header: 0, rate, channels: if h[3] >> 6 == 3 { 1 } else { 2 }, samples: 1152 })
 }
 
-fn decoder(f: &Frame, kind: u8) -> Option<Box<dyn AudioDecoder>> {
+fn decoder(rate: u32, channels: u8, kind: u8) -> Option<Box<dyn AudioDecoder>> {
     use symphonia_core::audio::layouts::{CHANNEL_LAYOUT_MONO, CHANNEL_LAYOUT_STEREO};
+    let is_aac = matches!(kind, ADTS | LATM);
     let mut params = AudioCodecParameters::new();
-    params.for_codec(if kind == 0x0f { CODEC_ID_AAC } else { CODEC_ID_MP2 }).with_sample_rate(f.rate);
-    params.with_channels(match f.channels {
+    params.for_codec(if is_aac { CODEC_ID_AAC } else { CODEC_ID_MP2 }).with_sample_rate(rate);
+    params.with_channels(match channels {
         1 => CHANNEL_LAYOUT_MONO,
         2 => CHANNEL_LAYOUT_STEREO,
         _ => return None,
     });
     let how = AudioDecoderOptions::default();
-    if kind == 0x0f {
+    if is_aac {
         Some(Box::new(AacDecoder::try_new(&params, &how).ok()?))
     } else {
         Some(Box::new(symphonia_bundle_mp3::MpaDecoder::try_new(&params, &how).ok()?))
     }
 }
+
+#[cfg(test)]
+#[path = "ts_file_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 mod look {

@@ -57,6 +57,7 @@ fn a_busy_house(state: &AppState) -> PageView {
     failed.failure_reason = Some("the provider could not be reached: error sending request: client error (Connect): tcp connect error: No route to host (os error 113)".into());
     let mut kept = recording(now, "e", "New: 24 Hours in Police Custody", "Channel 4", -900, 60, "finished", 1_865);
     kept.protected = true;
+    kept.advert_breaks = serde_json::from_value(json!({ "at": "912000-1118000,2010000-2221000" })).ok();
     let mut cut = recording(now, "h", "New: Midsomer Murders", "ITV1", -900, 120, "finished", 5_310);
     cut.download = serde_json::from_value(json!({ "gotMs": 93 * MIN, "adverts": { "breaks": 3, "removedMs": 32 * MIN, "beforeMs": 5 * MIN, "afterMs": 6 * MIN, "lengthMs": 93 * MIN } })).ok();
     v.dvr_recordings = vec![fetching, waiting, partial, failed, kept, cut, recording(now, "f", "Uncanny", "BBC 2 Wales", 840, 60, "scheduled", 0), recording(now, "g", "The Nine O'Clock Film", "Film4", -30, 110, "recording", 640)];

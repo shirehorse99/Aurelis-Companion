@@ -21,6 +21,7 @@ use std::path::Path;
 const JOIN: std::ops::RangeInclusive<i64> = SECOND * 3 / 10..=4 * SECOND;
 /// How much of a join belongs to the adverts either side of it, together.
 const HUSH: i64 = SECOND * 52 / 100;
+const LONGEST_FADE: i64 = 10 * SECOND;
 /// One picture: how far from its length an advert may measure. Real ones come within a hundredth of a second.
 const NEAR: i64 = SECOND * 4 / 100;
 const FIVE: i64 = 5 * SECOND;
@@ -84,6 +85,15 @@ fn sponsor(a: (i64, i64), b: (i64, i64)) -> bool {
     (1..=4).contains(&n) && (gap - n * FIVE).abs() <= NEAR
 }
 
+/// Whether a silence too long to be a join is the one a programme fades out in, or comes back from: the edge
+/// it shares with the break is a whole number of tens of seconds from the next join. One ITV1 programme was
+/// silent for 4.64 seconds before its first advert, which ran 10.00 (24 Dec 2026). As with a sponsor's clip,
+/// it is only asked of what is beside a break.
+fn faded(long: (i64, i64), gap: i64) -> bool {
+    let n = (gap + FIVE) / (2 * FIVE);
+    (*JOIN.end()..=LONGEST_FADE).contains(&(long.1 - long.0)) && n > 0 && gap <= LONGEST + NEAR && (gap - n * 2 * FIVE).abs() <= NEAR
+}
+
 /// Every run of joins in the file, in order, however short.
 pub fn runs(silences: &[(i64, i64)]) -> Vec<Run> {
     let joins: Vec<(i64, i64)> = silences.iter().copied().filter(|s| JOIN.contains(&(s.1 - s.0))).collect();
@@ -139,14 +149,22 @@ pub fn breaks(silences: &[(i64, i64)]) -> Vec<Run> {
         b.exact as usize * 10 >= (within - 1) * EXACT_IN_TEN && BREAK.contains(&(b.last.0 - b.first.1))
     });
     for b in &mut out {
-        if let Some(s) = silences.iter().rev().find(|s| s.1 <= b.first.0).filter(|s| sponsor(**s, b.first)) {
+        if let Some(s) = silences.iter().rev().find(|s| s.1 <= b.first.0).filter(|s| sponsor(**s, b.first) || faded(**s, b.first.1 - s.1)) {
             b.first = *s;
         }
-        if let Some(s) = silences.iter().find(|s| s.0 >= b.last.1).filter(|s| sponsor(b.last, **s)) {
+        if let Some(s) = silences.iter().find(|s| s.0 >= b.last.1).filter(|s| sponsor(b.last, **s) || faded(**s, s.0 - b.last.0)) {
             b.last = *s;
         }
     }
     out
+}
+
+/// The breaks of something still coming in that are over: heard for so long after that nothing more can
+/// belong to them.
+pub fn over(silences: &[(i64, i64)], heard_to: i64) -> Vec<Run> {
+    let mut found = breaks(silences);
+    found.retain(|b| heard_to - b.last.1 >= LONGEST + *JOIN.end());
+    found
 }
 
 /// What stays of a file, and what went.
@@ -211,6 +229,36 @@ pub fn plan(reading: &Reading, listed: Option<i64>) -> Result<Plan, String> {
     Ok(plan)
 }
 
+/// The longest break a television will take ([`mark`]), and how much must be left after one: a skip that
+/// lands on the end of the file ends the programme.
+const LONGEST_MARKED: i64 = 8 * 60 * SECOND;
+const LEFT_AFTER: i64 = 12 * SECOND;
+
+/// Where the breaks are in a recording that is left whole, for whoever watches it to pass over: in
+/// milliseconds from its start, each ending on the picture the programme comes back with.
+pub fn mark(from: impl std::io::Read, mut go_on: impl FnMut() -> Result<(), String>) -> Result<Vec<(i64, i64)>, String> {
+    let reading = ts_file::read(from, |_| go_on())?;
+    let ms = |t: i64| (t - reading.from) / (SECOND / 1000);
+    let found = breaks(&reading.silences);
+    let marked: Vec<(i64, i64)> = found.iter().filter_map(|b| {
+        let start = if b.first.0 - reading.from <= EDGE { reading.from } else { goes_out(b.first, &reading.keys).0 };
+        let end = comes_back(b.last, &reading.keys)?.at;
+        let sure = end > start && end - start <= LONGEST_MARKED && reading.to - end >= LEFT_AFTER;
+        (sure && reading.joined.is_none_or(|at| end < at)).then(|| (ms(start), ms(end)))
+    }).collect();
+    let gone: i64 = marked.iter().map(|m| m.1 - m.0).sum();
+    if gone * 10 > ms(reading.to) * MOST_IN_TEN {
+        return Err(format!("{} of its {} minutes looked like adverts, which cannot be right", gone / 60_000, ms(reading.to) / 60_000));
+    }
+    if marked.is_empty() {
+        return Err(match reading.joined {
+            Some(_) if !found.is_empty() => "it was interrupted, and a player could not be told where they are",
+            _ => "no advert breaks were found",
+        }.into());
+    }
+    Ok(marked)
+}
+
 /// The silence that something else begins after, for a programme with no adverts after it.
 ///
 /// Its credits end in a silence, and each clip after them in another. Unless the first of them is a
@@ -227,7 +275,7 @@ fn next_programme(reading: &Reading, breaks: &[Run], end: i64) -> Option<(i64, i
 }
 
 /// Where the programme leaves off for a break that starts with this silence.
-fn goes_out(silence: (i64, i64), keys: &[Key]) -> (i64, Option<Key>) {
+pub fn goes_out(silence: (i64, i64), keys: &[Key]) -> (i64, Option<Key>) {
     let at = silence.0.max(silence.1 - HUSH / 2);
     let at = if silence.1 - silence.0 < HUSH { (silence.0 + silence.1) / 2 } else { at };
     // The first advert mostly begins on a picture of its own.
@@ -239,7 +287,7 @@ fn goes_out(silence: (i64, i64), keys: &[Key]) -> (i64, Option<Key>) {
 
 /// The picture the programme comes back on after a break that ends with this silence. Where none
 /// starts there, the last before it: the tail of an advert rather than the loss of the first words.
-fn comes_back(silence: (i64, i64), keys: &[Key]) -> Option<Key> {
+pub fn comes_back(silence: (i64, i64), keys: &[Key]) -> Option<Key> {
     let at = silence.0 + HUSH / 2;
     keys.iter().filter(|k| k.at >= silence.0 && k.at <= silence.1).min_by_key(|k| (k.at - at).abs())
         .or_else(|| keys.iter().rev().find(|k| k.at < silence.0))

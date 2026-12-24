@@ -2,8 +2,9 @@
 //! catch up again. Every television is served from here, one at the newest end included: a paused one
 //! stops reading, and carries on from the very next byte however long that was.
 
+use crate::adverts;
 use crate::state::WallClock;
-use crate::ts_file::{after_header, body, clock_of, is_whole_picture, pid, starts, Clock, Programme, PACKET, SECOND};
+use crate::ts_file::{after_header, body, clock_of, is_whole_picture, pid, read_time, starts, times, Clock, Key, Listener, Programme, PACKET, SECOND};
 use axum::body::Bytes;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -53,6 +54,20 @@ pub struct TimeshiftInfo {
     /// How long ago that was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub player_for_ms: Option<i64>,
+    /// The advert breaks in what is kept that are over, oldest first.
+    pub breaks: Vec<Break>,
+    /// Why none can be found on this channel, when none can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_breaks_because: Option<String>,
+}
+
+/// An advert break in what is kept, on the same clock as the rest: a player asked to start from its end
+/// starts on the picture the programme came back with.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Break {
+    pub start_ms: i64,
+    pub end_ms: i64,
 }
 
 struct Segment {
@@ -70,6 +85,8 @@ struct Mark {
     pos: u64,
     at: i64,
     picture: bool,
+    /// When the picture here is to be shown, by the stream's clock. It is sent a second or so before.
+    shown: Option<i64>,
 }
 
 /// Follows the stream as it is written, for its clock, its tables and its whole pictures.
@@ -85,6 +102,7 @@ struct Scan {
     contents: Vec<u8>,
     contents_next: Vec<u8>,
     look: Option<(Mark, u8, Vec<u8>)>,
+    listener: Listener,
 }
 
 impl Scan {
@@ -111,7 +129,7 @@ impl Scan {
         self.held = held[i..].to_vec();
         let at = self.at();
         if marks.back().is_none_or(|m| at - m.at >= MARK_EVERY_MS) && self.look.is_none() {
-            marks.push_back(Mark { pos: from + i as u64, at, picture: false });
+            marks.push_back(Mark { pos: from + i as u64, at, picture: false, shown: None });
         }
     }
 
@@ -145,10 +163,17 @@ impl Scan {
                 }
             }
         }
+        let when = || times(p).and_then(|(show, _)| self.clock.place(read_time(&p[show..])));
+        if let Some((_, kind)) = self.programme.sound.filter(|s| s.0 == id) {
+            let when = when();
+            self.listener.hear(p, when, kind);
+            return;
+        }
         let Some((_, kind)) = self.programme.picture.filter(|v| v.0 == id) else { return };
         if starts(p) {
+            let shown = when();
             self.settle(marks);
-            self.look = Some((Mark { pos, at: self.at(), picture: true }, kind, Vec::new()));
+            self.look = Some((Mark { pos, at: self.at(), picture: true, shown }, kind, Vec::new()));
         }
         if let Some((_, _, seen)) = &mut self.look {
             seen.extend_from_slice(&p[if starts(p) { after_header(p) } else { body(p) }..]);
@@ -164,6 +189,31 @@ impl Scan {
                 marks.push_back(mark);
             }
         }
+    }
+
+    /// The breaks that are over, as places in what is kept. The sound gives the time a picture is shown;
+    /// a player's place is counted from where the picture was sent, so each is taken from a picture.
+    fn breaks(&self, marks: &VecDeque<Mark>) -> Vec<Break> {
+        let Some(heard_to) = self.listener.now() else { return Vec::new() };
+        let shown: Vec<(Key, i64)> = marks.iter().filter(|m| m.picture)
+            .filter_map(|m| m.shown.map(|at| (Key { at, offset: m.pos }, m.at))).collect();
+        let keys: Vec<Key> = shown.iter().map(|k| k.0).collect();
+        let place = |at: i64| {
+            let before = shown.partition_point(|k| k.0.at <= at).saturating_sub(1);
+            shown.get(before).map(|(key, sent)| sent + (at - key.at) * 1000 / SECOND)
+        };
+        adverts::over(self.listener.silences(), heard_to).iter().filter_map(|b| {
+            let start_ms = place(adverts::goes_out(b.first, &keys).0)?;
+            let end_ms = place(adverts::comes_back(b.last, &keys)?.at)?;
+            (end_ms > start_ms).then_some(Break { start_ms, end_ms })
+        }).collect()
+    }
+
+    fn no_breaks_because(&self) -> Option<String> {
+        if self.programme.sound.is_none() {
+            return self.programme.unread.map(|name| format!("its sound is in a form that cannot be read here ({name})"));
+        }
+        (self.listener.now().is_some() && !self.listener.is_clear()).then(|| "too much of its sound could not be read".into())
     }
 
     /// What a player needs before anything else when it starts part of the way in.
@@ -249,7 +299,7 @@ impl TimeshiftBuffer {
             let inner = &mut *guard;
             if inner.end == 0 {
                 inner.scan.epoch_ms = now;
-                inner.marks.push_back(Mark { pos: 0, at: now, picture: false });
+                inner.marks.push_back(Mark { pos: 0, at: now, picture: false, shown: None });
             }
             if inner.file.is_none() || inner.segments.back().is_none_or(|s| now - s.start_ms >= SEGMENT_TARGET_DURATION_MS) {
                 let path = self.dir.join(format!("seg_{:08}.ts", inner.next_seq));
@@ -296,12 +346,14 @@ impl TimeshiftBuffer {
         while inner.marks.front().is_some_and(|m| m.pos < oldest) {
             inner.marks.pop_front();
         }
+        if let Some(from) = inner.marks.iter().find_map(|m| m.shown) {
+            inner.scan.listener.forget_before(from);
+        }
     }
 
     pub fn info(&self) -> TimeshiftInfo {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let end_ms = if inner.end == 0 { 0 } else { inner.scan.at() };
-        let start_ms = inner.marks.front().map_or(end_ms, |m| m.at);
+        let (start_ms, end_ms) = Self::ends(&inner);
         TimeshiftInfo {
             available: inner.end > 0,
             key: self.key.clone(),
@@ -313,11 +365,24 @@ impl TimeshiftBuffer {
             retention_minutes: self.retention_ms / (60 * 1000),
             player_start_ms: None,
             player_for_ms: None,
+            breaks: inner.scan.breaks(&inner.marks),
+            no_breaks_because: inner.scan.no_breaks_because(),
         }
     }
 
+    fn ends(inner: &Inner) -> (i64, i64) {
+        let end = if inner.end == 0 { 0 } else { inner.scan.at() };
+        (inner.marks.front().map_or(end, |m| m.at), end)
+    }
+
     pub fn buffer_seconds(&self) -> u64 {
-        self.info().duration_seconds
+        let (from, to) = Self::ends(&self.inner.read().unwrap_or_else(|e| e.into_inner()));
+        (to - from).max(0) as u64 / 1000
+    }
+
+    /// Where its newest end is, on the channel's clock.
+    pub fn end_ms(&self) -> i64 {
+        Self::ends(&self.inner.read().unwrap_or_else(|e| e.into_inner())).1
     }
 
     /// When the channel's clock began, once anything has come.
@@ -364,7 +429,7 @@ impl TimeshiftBuffer {
                 inner.marks.iter().take_while(|m| m.at - oldest.at <= PICTURE_WITHIN_MS).find(|m| m.picture).or(Some(oldest))
             };
             let mark = picture.or_else(|| before.checked_sub(1).and_then(|i| inner.marks.get(i))).or_else(first).copied();
-            (mark.unwrap_or(Mark { pos: inner.segments.front().map_or(0, |s| s.from), at: at_ms, picture: false }), inner.scan.opening())
+            (mark.unwrap_or(Mark { pos: inner.segments.front().map_or(0, |s| s.from), at: at_ms, picture: false, shown: None }), inner.scan.opening())
         };
         (self.reader(mark.pos, if mark.pos == 0 { Vec::new() } else { opening }), mark.at)
     }

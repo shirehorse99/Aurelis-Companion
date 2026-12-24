@@ -110,6 +110,31 @@ pub struct Adverts {
     pub again_at_ms: i64,
 }
 
+/// Where the advert breaks are in a recording. A download can be fetched again if a cut were wrong and a
+/// recording cannot, so nothing is taken out of one: the television offers to pass over them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Marks {
+    /// "start-end,…" in milliseconds from its start, as a television writes down its own.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// When to look again, for a reason that may pass; nought when this is the last word.
+    #[serde(skip_serializing_if = "is_nought")]
+    pub again_at_ms: i64,
+}
+
+fn is_nought(n: &i64) -> bool {
+    *n == 0
+}
+
+impl Marks {
+    pub fn count(&self) -> usize {
+        self.at.split(',').filter(|b| !b.is_empty()).count()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadRequest {
@@ -182,7 +207,7 @@ pub async fn run(state: Arc<AppState>) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        if !state.is_paused() && !step(&state).await {
+        if !state.is_paused() && !step(&state).await && !mark_one(&state).await {
             tidy_one(&state).await;
         }
     }
@@ -211,6 +236,49 @@ async fn step(state: &Arc<AppState>) -> bool {
 pub const TAKING_OUT: &str = "taking the adverts out";
 /// How long to leave a file whose adverts could not be taken out for a reason that may pass.
 const LOOK_AGAIN_MS: i64 = 6 * 3_600_000;
+
+/// Finds the advert breaks in the newest recording not yet looked through. It is only read, and gently, so
+/// this does not wait for another recording to finish: somebody may be about to watch this one.
+/// False: there was none.
+async fn mark_one(state: &Arc<AppState>) -> bool {
+    let now = state.wall_ms();
+    let next = state.dvr.list().into_iter().filter(|e| {
+        matches!(e.status, RecordingStatus::Finished | RecordingStatus::Partial) && e.download.is_none()
+            && e.advert_breaks.as_ref().is_none_or(|m| m.again_at_ms > 0 && m.again_at_ms <= now)
+            && !state.dvr.in_use(&e.id)
+    }).max_by_key(|e| e.scheduled_start_ms);
+    let Some(entry) = next else { return false };
+    let id = entry.id;
+    let began = Instant::now();
+    let came = match std::fs::File::open(state.dvr.file_path(&id)) {
+        // A drive that is not plugged in may be tomorrow.
+        Err(e) => Err((format!("its file could not be opened: {e}"), true)),
+        Ok(file) => {
+            let (dvr, watch) = (state.dvr.clone(), id.clone());
+            let job = tokio::task::spawn_blocking(move || crate::adverts::mark(file, || {
+                std::thread::sleep(Duration::from_millis(40));
+                if dvr.get(&watch).is_some() { Ok(()) } else { Err("it was deleted".into()) }
+            }));
+            match job.await {
+                Ok(found) => found.map_err(|why| (why, false)),
+                Err(e) => Err((format!("looking for them failed: {e}"), false)),
+            }
+        }
+    };
+    let secs = began.elapsed().as_secs_f64();
+    let marks = match came {
+        Ok(found) => {
+            eprintln!("recording {id}: {} advert breaks marked in {secs:.0} s", found.len());
+            Marks { at: found.iter().map(|(from, to)| format!("{from}-{to}")).collect::<Vec<_>>().join(","), ..Default::default() }
+        }
+        Err((why, may_pass)) => {
+            eprintln!("recording {id}: adverts not marked after {secs:.0} s: {why}");
+            Marks { why: Some(why), again_at_ms: if may_pass { state.wall_ms() + LOOK_AGAIN_MS } else { 0 }, ..Default::default() }
+        }
+    };
+    state.dvr.note_breaks(&id, marks);
+    true
+}
 
 /// A download that finished before this could be done, or could not be done then: once each, when
 /// nobody has it open and nothing is being recorded that would want the disk.

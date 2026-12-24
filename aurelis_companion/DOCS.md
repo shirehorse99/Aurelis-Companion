@@ -141,8 +141,20 @@ programme with no such run is left as it came. A programme with Dolby sound keep
 the Companion cannot read that. The Overview says what was done with each download, or why nothing was.
 The picture and sound that stay are not changed in any way.
 
-It needs as much free space as the download takes, for as long as it works. Recordings made as they were
-broadcast are not touched.
+It needs as much free space as the download takes, for as long as it works.
+
+## Adverts in recordings and paused channels
+
+A recording made as it was broadcast is never cut, because it could not be fetched again. The Companion looks
+through it once, soon after it finishes, and marks where the advert breaks are; the television offers to skip
+each one as you come to it. The Overview says how many were marked, or why none were. If the recording was
+interrupted, breaks after the interruption are not marked.
+
+While a live channel is paused, the Companion listens for its breaks in the same way. It is sure of one about a
+minute and a half after it ends, so a television further behind than that is offered the skip.
+
+Both follow the television's own **Skip adverts** setting: Ask, Automatic or Off. For a paused channel, the switch
+**Skip adverts in catch-up** on this page also applies: off stops it on every television.
 
 ## Restarts and updates during a recording
 
