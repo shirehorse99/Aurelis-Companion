@@ -608,12 +608,14 @@ impl JobStore {
     /// sealed file read (not opened).
     #[cfg(test)]
     pub fn next_runnable(&self, now_ms: u64) -> Option<RunnableJob> {
-        self.next_runnable_where(now_ms, |_, _| true)
+        self.next_runnable_where(now_ms, |_, _| true, |_| None)
     }
 
     /// As [`next_runnable`](Self::next_runnable), among the queued jobs `wanted` accepts (the
-    /// runner passes over a job waiting out its back-off, or one it already took this pass).
-    pub fn next_runnable_where(&self, now_ms: u64, wanted: impl Fn(&str, &JobHeader) -> bool) -> Option<RunnableJob> {
+    /// runner passes over a job that waits for a resting provider). They take turns: `turn` says when
+    /// a job was last asked, and one never asked stands where it was handed over. Asking puts a job
+    /// behind all that was waiting by then, and nothing handed over later is put before it.
+    pub fn next_runnable_where(&self, now_ms: u64, wanted: impl Fn(&str, &JobHeader) -> bool, turn: impl Fn(&str) -> Option<u64>) -> Option<RunnableJob> {
         let mut inner = self.lock();
         self.sweep(&mut inner, now_ms);
         let id = inner
@@ -621,7 +623,10 @@ impl JobStore {
             .values()
             .filter(|r| r.state == JobState::Queued && r.header.due_at_ms <= now_ms && wanted(&r.id, &r.header))
             // A page is waiting for a piece at its press; the rest of the queue is not in a hurry.
-            .min_by_key(|r| (!r.header.pay_now, r.header.due_at_ms, r.queued_at_ms, r.id.clone()))
+            .min_by_key(|r| {
+                let place = turn(&r.id).unwrap_or(r.queued_at_ms.max(r.header.due_at_ms));
+                (!r.header.pay_now, place, r.header.due_at_ms, r.queued_at_ms, r.id.clone())
+            })
             .map(|r| r.id.clone())?;
         let sealed = match std::fs::read(self.dir.join(sealed_name(&id))) {
             Ok(b) => b,
@@ -651,6 +656,14 @@ impl JobStore {
         attempt.detail = attempt.detail.map(|d| scrub_detail(&d));
         let mut inner = self.lock();
         let Some(rec) = inner.jobs.get_mut(id) else { return false };
+        // Passed over again for the same reason: the line moves to the end instead of being added
+        // at every turn a waiting job takes.
+        if attempt.outcome == AttemptOutcome::Skipped {
+            let last = rec.attempts.iter().rposition(|a| a.provider == attempt.provider);
+            if let Some(i) = last.filter(|&i| rec.attempts[i].outcome == attempt.outcome && rec.attempts[i].detail == attempt.detail) {
+                rec.attempts.remove(i);
+            }
+        }
         rec.attempts.push(attempt);
         if let Err(e) = write_record(&self.dir, rec) {
             eprintln!("ai jobs: {e}");

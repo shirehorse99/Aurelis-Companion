@@ -17,7 +17,8 @@ pub enum FailureClass {
 /// Same codes as `AiChatClient.EXHAUSTED_429_CODES` (Zhipu).
 const EXHAUSTED_429_CODES: [&str; 2] = ["1113", "1304"];
 /// Same phrases as `AiChatClient.EXHAUSTED_429_PHRASES`, matched case-insensitively.
-const EXHAUSTED_429_PHRASES: [&str; 5] = ["credits are depleted", "insufficient balance", "quota exceeded", "billing", "daily free allocation"];
+/// Cohere's trial key says the same words for its minute as for its month; only the month parks.
+const EXHAUSTED_429_PHRASES: [&str; 6] = ["credits are depleted", "insufficient balance", "quota exceeded", "billing", "daily free allocation", "api calls / month"];
 
 /// Same list as `AiChatClient.PER_MINUTE_429`: a limit that resets within a minute is never a park,
 /// whatever else the body says (Groq's TPM refusal links to its billing page).
@@ -45,6 +46,35 @@ pub fn classify(http_code: Option<u16>, body: &str, timed_out: bool) -> FailureC
     }
 }
 
+/// How long a refusal itself says to wait: Groq's "Please try again in 14m24s", "in 4.5s", "in
+/// 480ms". Groq's day is a rolling one: with its 100 requests used it lets one more through every
+/// 14 min 24 s, and asking before that is refused every time.
+pub fn stated_wait_ms(body: &str) -> Option<u64> {
+    const SAYS: &str = "try again in ";
+    let lower = body.to_lowercase();
+    let mut rest = &lower[lower.find(SAYS)? + SAYS.len()..];
+    let mut total = 0f64;
+    let mut read = false;
+    loop {
+        let digits = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+        let Ok(n) = rest[..digits].trim_end_matches('.').parse::<f64>() else { break };
+        rest = &rest[digits..];
+        let letters = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+        let unit = match &rest[..letters] {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            "d" => 86_400_000.0,
+            _ => break,
+        };
+        rest = &rest[letters..];
+        total += n * unit;
+        read = true;
+    }
+    (read && total.is_finite()).then(|| total.ceil() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +97,28 @@ mod tests {
                 other => panic!("unknown class {other}"),
             };
             assert_eq!(classify(code, body, c["timedOut"].as_bool().unwrap()), want, "case {c}");
+            if let Some(wait) = c.get("statedWaitMs") {
+                assert_eq!(stated_wait_ms(body), wait.as_u64(), "case {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stated_wait_is_read_in_every_shape_it_comes() {
+        for (body, want) in [
+            ("Please try again in 14m24s. Need more tokens?", Some(864_000)),
+            ("please TRY AGAIN IN 4.5s.", Some(4_500)),
+            ("try again in 480ms", Some(480)),
+            ("try again in 1h2m3s", Some(3_723_000)),
+            ("try again in 2d", Some(172_800_000)),
+            // Words, no figure: nothing is made up.
+            ("Rate limit exceeded, try again shortly", None),
+            ("try again in a few moments", None),
+            ("try again in 5 minutes", None),
+            ("try again in ", None),
+            ("", None),
+        ] {
+            assert_eq!(stated_wait_ms(body), want, "{body}");
         }
     }
 }

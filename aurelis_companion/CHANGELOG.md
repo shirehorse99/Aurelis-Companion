@@ -2,6 +2,17 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.69 — 24 Dec 2026
+
+- **AI work no longer piles up.** A piece that was refused once could wait hours before it was asked again, because new work
+  always went first. Pieces now take turns, and one whose page is about to print goes to the front at once.
+- **One slow AI provider no longer holds up everything.** A provider that is busy or does not answer is left alone for a while
+  for all the work, not found out again by every piece, a minute at a time.
+- **A used-up free allowance is left alone** until it has something again: Groq says when, and Cohere's month is checked every
+  six hours.
+- A piece that has waited three hours for a free answer can now reach a paid provider, as your settings allow. It waits once
+  more for a free one that is only busy. The limit of 10 paid pieces an edition is unchanged.
+
 ## 0.2.68 — 24 Dec 2026
 
 - Skipping quickly through a channel that is behind live no longer loses what was kept. The television closes one stream before it opens the next; when that took more than three seconds, the channel was let go in between.
