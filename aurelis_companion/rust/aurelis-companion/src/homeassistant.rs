@@ -407,6 +407,24 @@ impl HaManager {
         (entity_id, synced_to_ha)
     }
 
+    /// Posts `body` to Home Assistant's own API, at `path` under `/api/`. Err says why it did not take it.
+    pub async fn post_core(&self, path: &str, body: &serde_json::Value) -> Result<String, String> {
+        let (true, Some(url), Some(token)) = (self.enabled, &self.hass_url, &self.hass_token) else {
+            return Err("the Companion is not connected to Home Assistant".into());
+        };
+        let answer = self.client.post(format!("{}/{path}", url.trim_end_matches('/')))
+            .bearer_auth(token)
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        match answer.status() {
+            s if s.is_success() => answer.text().await.map_err(|e| e.without_url().to_string()),
+            s => Err(format!("Home Assistant answered {s}")),
+        }
+    }
+
     /// Unpairing: forgets what the household's televisions and Home Assistant told this Companion
     /// (device states and their file, notifications, queued TV commands, the active camera names).
     /// The operator's master switches are not the household's data and stay as they are.

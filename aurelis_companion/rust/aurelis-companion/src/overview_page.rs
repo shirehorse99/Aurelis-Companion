@@ -407,6 +407,11 @@ fn recordings(view: &PageView, operator: bool) -> String {
     if all.is_empty() {
         h.push_str("<p>The Companion has no recordings scheduled or saved.</p>");
     }
+    if let Some(why) = &view.update_hold.problem {
+        h.push_str(&format!("<p class=\"meta bad\">The Companion's automatic updates could not be changed for a recording. It keeps trying. ({})</p>", escape(why)));
+    } else if view.update_hold.holding {
+        h.push_str("<p class=\"meta\">The Companion's automatic updates wait until this has finished. Restarting Home Assistant's computer, or updating by hand, still leaves a gap in a recording.</p>");
+    }
 
     h.push_str(&on_televisions(view, operator));
 
@@ -872,6 +877,17 @@ mod tests {
         assert!(html.contains("Switched off in the Companion&#39;s options (pictures)"));
         assert!(html.contains("<strong class=\"dot warn\">Paused</strong>") && html.contains("value=\"resume\""));
         assert!(html.contains("&lt;b&gt;x&lt;/b&gt;"), "job lines are escaped");
+    }
+
+    #[test]
+    fn it_says_when_automatic_updates_are_waiting_for_a_recording() {
+        let mut view = test_state(test_config()).page_view();
+        assert!(!render(&view, true).contains("automatic updates"));
+        view.update_hold.holding = true;
+        assert!(render(&view, true).contains("automatic updates wait until this has finished"));
+        view.update_hold.problem = Some("no <answer>".into());
+        let html = render(&view, true);
+        assert!(html.contains("no &lt;answer&gt;") && !html.contains("wait until this has finished"));
     }
 
     #[test]

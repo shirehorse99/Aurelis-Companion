@@ -313,8 +313,11 @@ impl StreamRelayManager {
 
     /// The player is going somewhere that does not come through here, to the provider itself perhaps:
     /// its channel is closed now, not after the grace period, unless somebody else is watching it.
-    pub async fn leave(&self, player: &str) {
-        let Some(relay) = self.end_player(player).filter(|r| r.unwatched()) else { return };
+    /// `key` is that channel: a player that closed its connection before it said so is not known here
+    /// any more, and the grace period then kept the provider's line for three seconds it was wanted in.
+    pub async fn leave(&self, player: &str, key: &str) {
+        let watched = self.end_player(player);
+        let Some(relay) = watched.or_else(|| self.get_relay(key)).filter(|r| r.unwatched()) else { return };
         let mut over = relay.over_tx.subscribe();
         relay.stop_tx.send_replace(true);
         let _ = tokio::time::timeout(LET_GO, over.wait_for(|over| *over)).await;
@@ -1124,11 +1127,12 @@ pub async fn timeshift_info_route(State(state): State<Arc<AppState>>, req: Reque
 /// television can go to the provider itself without being one connection too many.
 pub async fn leave_route(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let asked = asked(req.uri().query());
-    if let Err(refused) = admitted(&state, &asked, "leaving a channel") {
-        return refused;
-    }
+    let key = match admitted(&state, &asked, "leaving a channel") {
+        Ok((_, key)) => key,
+        Err(refused) => return refused,
+    };
     if let Some(player) = &asked.player {
-        state.stream_relay.leave(player).await;
+        state.stream_relay.leave(player, &key).await;
     }
     (StatusCode::OK, "ok").into_response()
 }

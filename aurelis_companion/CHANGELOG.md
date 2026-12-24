@@ -2,6 +2,22 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.64 — 24 Dec 2026
+
+- **Automatic updates wait for recordings.** While something is being recorded or downloaded, or a recording is due
+  within half an hour, the Companion switches off its own Auto update, and switches it back on afterwards. Its own
+  updates were what cut recordings: restarting Home Assistant itself does not stop them.
+- **Home Assistant shows when not to restart.** The new sensor `binary_sensor.aurelis_companion_recording` is on while
+  a restart would cut a recording, and says what is being recorded and until when. If an update for the computer or the
+  Companion is waiting at the time, a notification asks you to leave it until the recording has finished. A restart you
+  start yourself cannot be refused; the recording is picked up again afterwards, with a gap.
+- **Televisions play live channels straight from your provider.** The Companion takes a channel over only when it is paused, and
+  keeps it from there. A second television on a channel shares the first one's connection only if that channel already comes
+  through the Companion; otherwise it uses a connection of its own. Televisions need the app of 24 December 2026.
+- **A channel you have left is let go of at once.** When a television closed its stream a moment before saying so, the Companion
+  held the provider's line, or the aerial tuner, for three seconds more, and the next thing to ask for it could be refused.
+- **Groq's default model is now `openai/gpt-oss-120b`, the production model, not `qwen/qwen3.8-27b`.** Both are free at 100 requests a day, but Groq labels Qwen a Preview model and may withdraw it. The board recommends gpt-oss first and keeps Qwen as the preview upgrade.
+
 ## 0.2.63 — 23 Dec 2026
 
 - **Live channels can be paused and rewound.** While a television shows a channel through the Companion, the last hour

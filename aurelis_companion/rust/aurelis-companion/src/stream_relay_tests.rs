@@ -225,6 +225,30 @@ async fn a_television_that_hangs_up_frees_the_connection_within_seconds() {
     assert_eq!(p.open.load(Ordering::SeqCst), 0);
 }
 
+/// `.246`, 24 Dec 2026: going back to live, the player closed its connection and then said that it was
+/// leaving. By then nobody knew it here, and the aerial tuner it wanted was held for three seconds more.
+#[tokio::test]
+async fn one_that_hung_up_before_it_said_so_is_let_go_of_all_the_same() {
+    let (p, r) = (provider().await, rig(true).await);
+    let channel = format!("{}/one.ts", p.base);
+    let mut a = r.open("live", &channel, "&player=tv-1").await.bytes_stream();
+    read_on(&mut a, &mut Vec::new(), 50_000).await;
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(p.open.load(Ordering::SeqCst), 1);
+    let said = std::time::Instant::now();
+    assert_eq!(r.open("leave", &channel, "&player=tv-1").await.status(), 200);
+    soon("closed", || p.open.load(Ordering::SeqCst) == 0).await;
+    assert!(said.elapsed() < Duration::from_secs(1), "{:?}", said.elapsed());
+
+    // Somebody else's channel is not closed by one that has left it already.
+    let mut b = r.open("live", &channel, "&player=tv-2").await.bytes_stream();
+    read_on(&mut b, &mut Vec::new(), 50_000).await;
+    assert_eq!(r.open("leave", &channel, "&player=tv-1").await.status(), 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(p.open.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn a_channel_that_is_not_kept_still_goes_through() {
     let (p, r) = (provider().await, rig(false).await);
@@ -252,6 +276,8 @@ async fn the_address_a_shared_lease_gives_is_let_in() {
         max_connections: 1,
     };
     assert!(r.state.tuner.acquire(ask("a"), &SECRET, Some(&r.state.stream_relay)).await.granted);
+    // The first television's comes through here, as it does once it has been paused.
+    let _first = r.open("live", &channel, "&player=tv-1").await;
     let lease = r.state.tuner.acquire(ask("b"), &SECRET, Some(&r.state.stream_relay)).await;
     assert!(lease.shared);
     let res = r.http.get(format!("{}{}", r.base, lease.relay_url.unwrap())).send().await.unwrap();

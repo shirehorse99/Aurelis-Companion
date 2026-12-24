@@ -48,6 +48,7 @@ pub mod ts_cut;
 pub mod ts_file;
 pub mod stage;
 pub mod tuner;
+mod update_hold;
 pub mod homeassistant;
 pub mod lineup;
 pub mod lineup_tv;
@@ -1575,6 +1576,8 @@ async fn main() {
     tokio::spawn(monitor_devices(state.clone()));
     // Reads nothing until a television asks for it, and stops when they stop asking.
     tokio::spawn(broadcasters::run(state.clone()));
+    // Automatic updates wait for recordings, and Home Assistant is told what is being recorded.
+    tokio::spawn(update_hold::run(state.clone(), update_hold::Supervisor::from_env()));
     let ha_sync = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));

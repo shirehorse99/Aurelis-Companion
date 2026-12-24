@@ -105,6 +105,8 @@ pub struct AppState {
     pub broadcasters: crate::broadcasters::Desk,
     /// The recordings the televisions keep for themselves.
     pub box_recordings: crate::box_recordings::BoxRecordings,
+    /// Automatic updates held back while something is being recorded.
+    pub update_hold: crate::update_hold::UpdateHold,
     /// Circuit breaker registry for AI providers.
     pub circuit_breakers: Arc<CircuitBreakerRegistry>,
     /// Lineup editor websocket manager.
@@ -153,6 +155,7 @@ pub struct PageView {
     pub broadcasters: crate::broadcasters::BroadcastersView,
     /// Each television that has sent its list of recordings.
     pub box_recordings: Vec<crate::box_recordings::Television>,
+    pub update_hold: crate::update_hold::HoldView,
     /// Active live stream relays.
     pub active_relays: Vec<crate::stream_relay::RelaySummary>,
     pub notifications_enabled: bool,
@@ -200,6 +203,7 @@ impl AppState {
             lineup: Arc::new(crate::lineup::LineupStore::new(config.data_dir.clone(), wall.clone())),
             broadcasters: crate::broadcasters::Desk::new(Default::default()),
             box_recordings: crate::box_recordings::BoxRecordings::open(&config.data_dir),
+            update_hold: crate::update_hold::UpdateHold::open(&config.data_dir),
             circuit_breakers: Arc::new(CircuitBreakerRegistry::new()),
             lineup_ws_manager: Arc::new(LineupWsManager::new()),
             keysafe: Arc::new(crate::keysafe::Keysafe::new(
@@ -346,6 +350,7 @@ impl AppState {
             dvr_places: self.dvr.places(),
             broadcasters: self.broadcasters.view(now_ms),
             box_recordings: self.box_recordings.televisions(),
+            update_hold: self.update_hold.view(),
             active_relays: self.stream_relay.active_summaries(),
             notifications_enabled: self.ha.notifications_enabled(),
             suppress_cctv_duplicates: self.ha.suppress_cctv_duplicates(),

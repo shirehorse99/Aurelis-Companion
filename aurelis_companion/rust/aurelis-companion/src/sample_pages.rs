@@ -64,6 +64,7 @@ fn a_busy_house(state: &AppState) -> PageView {
     let place = |path: &str, own: bool, free: u64, used: u64, n: usize, problem: Option<&str>| RecordingPlace {
         path: path.into(), name: "x".into(), disk_total_mb: None, own, free_mb: Some(free), used_mb: used, limit_mb: None, recordings: n, problem: problem.map(Into::into),
     };
+    v.update_hold.holding = true;
     v.dvr_places = vec![place("/data/recordings", true, 14_700, 9_800, 9, None), place("/media/usb/recordings", false, 412_000, 88_000, 31, None)];
     v.ai_jobs = vec![
         job(now, "copy-desk", JobState::Queued, 2, None, None),

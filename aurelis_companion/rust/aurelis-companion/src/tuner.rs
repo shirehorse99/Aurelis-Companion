@@ -6,9 +6,11 @@
 //! The Tuner Arbiter provides central household coordination:
 //! 1. Allocates and enforces tuner leases per provider/host.
 //! 2. Reclaims inactive streams via a 30-second heartbeat window.
-//! 3. Enables multi-room stream sharing: if TV B requests the same stream that TV A is
-//!    already watching, Companion grants the lease as `shared: true` and hands out a local
-//!    live relay URL (`/v1/relay/live`), consuming ZERO additional provider connections!
+//! 3. Enables multi-room stream sharing: if TV B requests a stream that comes through the
+//!    Companion for TV A already, the lease is granted as `shared: true` with a local live relay URL
+//!    (`/v1/relay/live`), and uses no further connection to the provider. Televisions play straight
+//!    from the provider first (24 Dec 2026), so TV A watching it is not enough: relaying it to TV B
+//!    then opens a second connection, which is counted like any other.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -186,7 +188,8 @@ impl TunerStore {
             }
         }
 
-        // 3. Multi-room same-stream check: is another TV already playing this exact stream?
+        // 3. Multi-room same-stream check: is another TV already playing this exact stream, through here?
+        let coming_already = stream_relay.is_some_and(|r| r.get_relay(&crate::stream_relay::url_hash(&req.stream_url)).is_some());
         let mut matching_active_lease = None;
         for lease in inner.leases.values() {
             if lease.device_id != req.device_id && lease.device_id != DOWNLOAD_DEVICE && normalize_stream_url(&lease.stream_url) == norm_stream_url {
@@ -195,7 +198,7 @@ impl TunerStore {
             }
         }
 
-        if let Some(_active) = matching_active_lease {
+        if let Some(_active) = matching_active_lease.filter(|_| coming_already) {
             // Another TV is watching this stream! Offer a shared lease via local Companion relay.
             let lease_id = format!("lease_{}_{}", req.device_id, now);
             let relay_url = if let Some(relay) = stream_relay {
@@ -558,42 +561,56 @@ mod tests {
         assert_eq!(status.total_active, 1);
     }
 
+    fn watching(device: &str, url: &str, lines: u32) -> TunerLeaseRequest {
+        TunerLeaseRequest {
+            device_id: device.into(),
+            device_name: device.into(),
+            provider_id: "provider_alpha".into(),
+            stream_url: url.into(),
+            channel_name: "Sky Sports 1".into(),
+            max_connections: lines,
+        }
+    }
+
+    /// Two televisions on one channel use one of the provider's lines, once the channel comes through here.
     #[tokio::test]
     async fn multi_room_same_stream_is_shared() {
-        let (clock, _) = make_test_clock(100_000);
-        let store = TunerStore::new(clock.clone());
+        let app = axum::Router::new().route("/ch1.ts", axum::routing::get(|| async {
+            axum::body::Body::from_stream(futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>())
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ch1.ts", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let relay = StreamRelayManager::new(Arc::new(crate::state::now_ms), None, false, 0);
+        let store = TunerStore::new(make_test_clock(100_000).0);
         let secret = [0x42u8; 32];
 
-        let req1 = TunerLeaseRequest {
-            device_id: "tv_living_room".into(),
-            device_name: "Living Room TV".into(),
-            provider_id: "provider_alpha".into(),
-            stream_url: "http://stream.example.com/live/ch1.ts".into(),
-            channel_name: "Sky Sports 1".into(),
-            max_connections: 1, // Only 1 connection allowed!
-        };
+        assert!(store.acquire(watching("tv_living_room", &url, 1), &secret, Some(&relay)).await.granted);
+        // Paused, or opened there because it could not be had directly.
+        let (_, _, guard) = relay.subscribe(&url, None, None).await.unwrap();
+        let second = store.acquire(watching("tv_bedroom", &url, 1), &secret, Some(&relay)).await;
+        assert!(second.granted && second.shared && second.conflict.is_none());
+        assert!(second.relay_url.unwrap().starts_with("/v1/relay/live?"));
+        assert_eq!(store.status().await.total_active, 2);
+        drop(guard);
+    }
 
-        let res1 = store.acquire(req1, &secret, None).await;
-        assert!(res1.granted);
-        assert!(!res1.shared);
-
-        // TV 2 tunes into the same stream despite max_connections == 1
-        let req2 = TunerLeaseRequest {
-            device_id: "tv_bedroom".into(),
-            device_name: "Bedroom TV".into(),
-            provider_id: "provider_alpha".into(),
-            stream_url: "http://stream.example.com/live/ch1.ts".into(),
-            channel_name: "Sky Sports 1".into(),
-            max_connections: 1,
-        };
-
-        let res2 = store.acquire(req2, &secret, None).await;
-        assert!(res2.granted);
-        assert!(res2.shared); // Granted as shared!
-        assert!(res2.conflict.is_none());
-
-        let status = store.status().await;
-        assert_eq!(status.total_active, 2);
+    /// The first television plays it straight from the provider (24 Dec 2026), so sharing it would be
+    /// a second connection: with one line it knocked the first television off its channel.
+    #[tokio::test]
+    async fn a_channel_played_straight_from_the_provider_is_not_shared_and_is_counted() {
+        let relay = StreamRelayManager::new(Arc::new(crate::state::now_ms), None, false, 0);
+        let store = TunerStore::new(make_test_clock(100_000).0);
+        let secret = [0x42u8; 32];
+        let url = "http://stream.example.com/live/ch1.ts";
+        assert!(store.acquire(watching("tv_living_room", url, 1), &secret, Some(&relay)).await.granted);
+        let refused = store.acquire(watching("tv_bedroom", url, 1), &secret, Some(&relay)).await;
+        assert!(!refused.granted);
+        assert_eq!(refused.conflict.unwrap().active_viewers[0].device_name, "tv_living_room");
+        // With a line to spare, it plays it straight from the provider too.
+        let second = store.acquire(watching("tv_bedroom", url, 2), &secret, Some(&relay)).await;
+        assert!(second.granted && !second.shared && second.relay_url.is_none());
+        assert!(!store.acquire(watching("tv_kitchen", "http://stream.example.com/live/ch2.ts", 2), &secret, Some(&relay)).await.granted);
     }
 
     #[tokio::test]

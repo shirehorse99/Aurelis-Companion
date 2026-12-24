@@ -29,12 +29,13 @@ television boxes share work. It does six things:
   the provider may refuse it. When it refuses three times in a row the Companion stops offering the
   relay for six hours and says why on its Overview page, and the televisions play directly. To stop
   it altogether, set the `stream_relay` option to `false`.
-* **Pauses and rewinds live television.** A channel played through the Companion is kept on this machine's
-  disk while it is watched, for the last 60 minutes, so a television can pause it, go back, and carry on
-  where it left off. It is removed when nobody is watching the channel any more. An hour of one HD channel
+* **Keeps a live channel while it is paused.** Televisions play channels straight from your provider. When
+  one pauses a channel, the Companion takes it over and keeps it on this machine's disk, for the last 60
+  minutes, so the television can carry on where it left off and go back in it. It is removed when that
+  television goes back to live, or to another channel. An hour of one HD channel
   is about 4 GB. Change how long is kept with `timeshift_minutes`, or switch it off with `timeshift`. It
   needs `stream_relay`, and it is not offered on a machine that keeps its data on an SD card or eMMC,
-  because it writes all the time a television is on.
+  because it writes for as long as a channel is kept.
 * **Downloads guides once.** It fetches your guide (XMLTV) files itself, on their own schedule, and
   hands the copy to each box, so the boxes do not each download the same large file.
 * **Keeps a copy of the master television's household settings.** The master box puts its settings
@@ -140,6 +141,23 @@ The picture and sound that stay are not changed in any way.
 
 It needs as much free space as the download takes, for as long as it works. Recordings made as they were
 broadcast are not touched.
+
+## Restarts and updates during a recording
+
+While something is being recorded or downloaded, or a recording is due within half an hour, the Companion
+switches off **Auto update** on its own page in Home Assistant, so an update does not cut the recording. It
+switches it back on when the recording has finished. If you keep Auto update off, it stays off.
+
+* Restarting Home Assistant itself does not stop a recording: the Companion runs beside it.
+* Restarting the computer, updating its operating system, or updating the Companion by hand does. The
+  Companion cannot refuse these. It picks the recording up again when it is back, with a gap.
+* So that you can see it first, Home Assistant has a sensor, `binary_sensor.aurelis_companion_recording`. It
+  is on while a restart would do harm, and says what is being recorded and until when. Your own automations can
+  wait for it to be off. If one of those updates is waiting while something records, a notification says so, and goes
+  when the recording has finished.
+
+If you change Auto update yourself while something is recording, set it again afterwards. The sensor and the
+notification need the `homeassistant` option to be on.
 
 ## Recording storage
 
