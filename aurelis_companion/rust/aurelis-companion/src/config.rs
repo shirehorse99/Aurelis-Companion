@@ -360,4 +360,20 @@ mod tests {
         assert_eq!(c.picture_dir, None);
         assert_eq!(c.disk_budget_mb, None);
     }
+
+    /// A file deleted between being listed and being copied ends the add-on's whole backup (a paused
+    /// channel's, 24 Dec 2026), so whatever this program writes and soon removes is left out by name.
+    #[test]
+    fn home_assistant_does_not_back_up_what_is_only_passing_through() {
+        let shipped = include_str!("../../../companion/ha-addon/config.yaml");
+        let left_out: Vec<&str> = shipped.split("\nbackup_exclude:\n").nth(1).expect("backup_exclude").lines()
+            .take_while(|l| l.starts_with("  - ") || l.starts_with('#'))
+            .filter_map(|l| l.strip_prefix("  - \"")?.strip_suffix('"'))
+            .collect();
+        for passing in ["timeshift/*", "*.tmp", "*.joining", &format!("*.{}", crate::dvr::CUT)] {
+            assert!(left_out.contains(&passing), "{passing} is not left out of backups: {left_out:?}");
+        }
+        // The pairing, and the recordings with their unjoined pieces, are what a backup is for.
+        assert!(left_out.iter().all(|p| !p.contains("household.json") && !p.contains("dvr") && !p.contains(".ts") && *p != "*"), "{left_out:?}");
+    }
 }

@@ -1,6 +1,6 @@
 name: "Aurelis Companion"
 slug: aurelis_companion
-version: "0.2.64"
+version: "0.2.65"
 description: "A helper server for Aurelis TV boxes: shares AI answers and guide downloads across your household."
 # {arch} is amd64 or aarch64. The image is published by CI under the repository owner.
 arch:
@@ -24,6 +24,13 @@ host_network: true
 backup_exclude:
   - "household/*"
   - "guide_sources.json"
+# Files that come and go by the second. One deleted between being listed and being copied ends the whole
+# add-on's backup (24 Dec 2026, a paused channel's). The pieces of a recording (*.partN.ts) are its only
+# copy until they are joined, so those stay in.
+  - "timeshift/*"
+  - "*.tmp"
+  - "*.joining"
+  - "*.cut"
 # So picture_dir and recording_dirs can point at /share/... or /media/...
 map:
   - share:rw

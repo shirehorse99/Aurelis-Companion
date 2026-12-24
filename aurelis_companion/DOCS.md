@@ -86,7 +86,9 @@ Once paired, the Companion's data folder (`/data` in the add-on) holds things wo
 
 Home Assistant backups copy the add-on's data folder. The add-on leaves `household/` and
 `guide_sources.json` out of its backups, but the household secret is still in them (so a restored
-Companion stays paired). **Turn on encryption for your Home Assistant backups**, and keep backups of
+Companion stays paired). It also leaves out what is only passing through: the last hour of channels
+that are paused (`timeshift/`), and files still being written. Your recordings are in the backup, and
+they are most of its size. **Turn on encryption for your Home Assistant backups**, and keep backups of
 a plain Docker install's data folder as carefully as you would a password list.
 
 A Companion restored from a backup still has the secret but no copy of the master's settings until

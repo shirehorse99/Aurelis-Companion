@@ -2,6 +2,13 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.65 — 24 Dec 2026
+
+- **Home Assistant's backup no longer fails because a channel was paused.** The hour that is kept of a paused channel is
+  written and deleted all the time, and a file deleted while the backup was copying it ended the Companion's part of the
+  backup. Those files, and others still being written, are now left out. Your recordings, pairing and settings are still
+  in the backup.
+
 ## 0.2.64 — 24 Dec 2026
 
 - **Automatic updates wait for recordings.** While something is being recorded or downloaded, or a recording is due
