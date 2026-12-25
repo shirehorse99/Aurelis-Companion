@@ -43,9 +43,9 @@ pub const PREFERENCE: &[(&str, &[&str])] = &[
     // qwen/qwen3.8-27b is stronger (AA 20.1 against 3.8) but is a Preview model — Groq calls
     // it evaluation-only and may withdraw it — so it is second, not the default.
     ("groq", &["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]),
-    // 21 Dec 2026: 3.8 Flash is the free default (AA 40.9, ~500 requests a day shared with
-    // the Flash and Flash-Lite models). 3.5 Flash-Lite is the lighter fallback; 4 Hydrogen
-    // (AA 51) and Helium (AA 55) are stronger but observed at 20 requests a day.
+    // 21 Dec 2026: 3.8 Flash is the free default (AA 40.9), but the free tier is 20
+    // requests a day; 3.5 Flash-Lite is 500 a day and the app falls back to it on a 429 or
+    // 5xx. 4 Hydrogen (AA 51) and Helium (AA 55) are stronger but also 20 a day.
     ("gemini", &["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-helium"]),
     ("glm", &["glm-4.7-flash"]),
     // The free router picks among OpenRouter's free models itself.
