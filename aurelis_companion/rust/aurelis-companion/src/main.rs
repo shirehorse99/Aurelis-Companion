@@ -3,6 +3,7 @@ mod ai_jobs;
 mod starter;
 mod guide_channels;
 mod guide_listings;
+mod guide_login;
 mod ai_runner;
 mod ai_store;
 mod viewing;

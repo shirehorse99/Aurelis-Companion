@@ -163,9 +163,8 @@ pub fn listings(artefact: &Path, id: &str, now: i64) -> Result<Vec<Value>, Strin
 pub type Guide = (String, String, PathBuf);
 
 pub fn guides(state: &AppState) -> Vec<Guide> {
-    state.guides.all().into_iter()
-        .map(|(id, name)| {
-            let body = state.stores.guide.path_of(&crate::guide_store::guide_key(&id));
+    state.guides.bodies(&state.stores.guide).into_iter()
+        .map(|(id, name, body)| {
             let label = if name.trim().is_empty() { "A guide with no name".to_string() } else { name };
             (id, label, body)
         })
@@ -336,7 +335,7 @@ pub mod tests {
     /// Registers and stores a guide as a television's guide would be, already read.
     pub async fn hold_guide(state: &AppState, id: &str, name: &str, xml: &str) {
         state.guides.register(vec![crate::guide_store::Source {
-            id: id.into(), name: name.into(), url: "http://guide.example/x.xml".into(), refresh_minutes: 1440,
+            id: id.into(), name: name.into(), url: "http://guide.example/x.xml".into(), refresh_minutes: 1440, ..Default::default()
         }]).await.map_err(|r| r.reason).unwrap();
         let key = crate::guide_store::guide_key(id);
         state.stores.guide.put_bytes(&key, xml.as_bytes(), Default::default()).await.map_err(|r| r.reason).unwrap();

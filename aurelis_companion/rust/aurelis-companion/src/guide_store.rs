@@ -23,7 +23,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use companion_protocol::stream::{StreamSealer, MAX_FRAME_PLAINTEXT};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -56,6 +56,8 @@ const SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// Two guides download at once at most.
 const CONCURRENT_FETCHES: usize = 2;
 const ERROR_BODY_CHARS: usize = 200;
+/// How much of a reply is looked at before it is taken for a guide.
+const LOOK_BYTES: usize = 512;
 
 pub fn guide_key(id: &str) -> String {
     format!("guide:{id}")
@@ -248,7 +250,7 @@ pub fn sealed_body(file: tokio::fs::File, secret: &[u8; 32]) -> Body {
 
 // ---- registrations --------------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Source {
     pub id: String,
@@ -257,11 +259,37 @@ pub struct Source {
     /// Carries the provider's login. Never printed.
     pub url: String,
     pub refresh_minutes: u64,
+    /// The ids its other addresses have on a television: one login reached by another port is this same guide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_ids: Vec<String>,
+    /// Those addresses, tried when `url` does not answer. They carry the login too, and are never printed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_urls: Vec<String>,
+}
+
+impl Source {
+    /// The id whose copy of this guide is the newest held; its own when two are as new.
+    fn held_id(&self, store: &BlobStore) -> Option<&String> {
+        let mut newest: Option<(&String, i64)> = None;
+        for id in self.ids() {
+            let Some(at) = store.meta(&guide_key(id)).map(|m| m.stored_at_ms) else { continue };
+            if newest.is_none_or(|(_, best)| at > best) {
+                newest = Some((id, at));
+            }
+        }
+        newest.map(|(id, _)| id)
+    }
+
+    /// Where the copy of this guide is, or will be.
+    fn held_key(&self, store: &BlobStore) -> String {
+        guide_key(self.held_id(store).unwrap_or(&self.id))
+    }
 }
 
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Source {{ id: {:?}, url: {}, refresh_minutes: {} }}", self.id, url_tag(&self.url), self.refresh_minutes)
+        let others: Vec<String> = self.other_urls.iter().map(|u| url_tag(u)).collect();
+        write!(f, "Source {{ id: {:?}, url: {}, refresh_minutes: {}, other_ids: {:?}, other_urls: {others:?} }}", self.id, url_tag(&self.url), self.refresh_minutes, self.other_ids)
     }
 }
 
@@ -423,12 +451,20 @@ pub struct GuideSources {
 enum Outcome {
     Stored,
     NotModified,
-    /// The status text (it may carry the provider's words) and the log text (it never does).
-    Failed(String, String),
+    /// The status text (it may carry the provider's words), the log text (it never does), and whether another
+    /// address of the same login is worth asking: not when the fault is here, nor when the server says it is asked
+    /// too often.
+    Failed(String, String, bool),
 }
 
+/// The address did not give a guide.
 fn failed(why: String) -> Outcome {
-    Outcome::Failed(why.clone(), why)
+    Outcome::Failed(why.clone(), why, true)
+}
+
+/// It could not be fetched or kept from any address.
+fn failed_here(why: String) -> Outcome {
+    Outcome::Failed(why.clone(), why, false)
 }
 
 impl GuideSources {
@@ -448,6 +484,8 @@ impl GuideSources {
                 Vec::new()
             }
         };
+        // A list saved before one login was one guide holds the double: it is put right as it is read.
+        let sources = crate::guide_login::one_per_login(sources);
         GuideSources {
             path,
             inner: Mutex::new(Inner { sources, ..Default::default() }),
@@ -472,22 +510,52 @@ impl GuideSources {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Every registered guide's id and name.
-    pub fn all(&self) -> Vec<(String, String)> {
-        self.lock().sources.iter().map(|s| (s.id.clone(), s.name.clone())).collect()
+    /// Every registered guide's id and name, and where its body is kept.
+    pub fn bodies(&self, store: &BlobStore) -> Vec<(String, String, PathBuf)> {
+        let sources = self.lock().sources.clone();
+        sources.into_iter().map(|s| { let body = store.path_of(&s.held_key(store)); (s.id, s.name, body) }).collect()
     }
 
     pub fn source(&self, id: &str) -> Option<Source> {
         self.lock().sources.iter().find(|s| s.id == id).cloned()
     }
 
+    /// The guide a television means by `id`, which may be the id another address of the same login has.
+    fn answering(&self, id: &str) -> Option<Source> {
+        self.source(id).or_else(|| self.lock().sources.iter().find(|s| s.other_ids.iter().any(|o| o == id)).cloned())
+    }
+
+    /// `url` answered where the first address did not: it is tried first from now on, after a restart too.
+    async fn answered_from(&self, id: &str, url: &str) {
+        let _serial = self.reg_lock.lock().await;
+        let sources = {
+            let mut inner = self.lock();
+            if !inner.sources.iter_mut().find(|s| s.id == id).is_some_and(|s| s.answer_from(url)) {
+                return;
+            }
+            inner.sources.clone()
+        };
+        if let Err(why) = self.save(&sources).await {
+            eprintln!("guide store: {}: the address that answered is used until the next restart only: {why}", one_line(id, 60));
+        }
+    }
+
+    async fn save(&self, sources: &[Source]) -> Result<(), String> {
+        let body = serde_json::to_vec(sources).map_err(|e| format!("the registrations could not be encoded: {e}"))?;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || write_private(&path, &body))
+            .await
+            .unwrap_or_else(|e| Err(format!("the save task failed: {e}")))
+            .map_err(|e| format!("the registrations could not be saved: {e}"))
+    }
+
     /// Every registered guide with what became of its parse ("" when nothing is held yet).
     pub fn parse_rows(&self, store: &BlobStore) -> Vec<(String, String, String)> {
-        let sources: Vec<_> = self.lock().sources.iter().map(|s| (s.id.clone(), s.name.clone())).collect();
+        let sources = self.lock().sources.clone();
         sources.into_iter()
-            .map(|(id, name)| {
-                let status = store.meta(&guide_key(&id)).map(|m| m.parse_status).filter(|s| !s.is_empty()).unwrap_or_else(|| "not held yet".to_string());
-                (id, name, status)
+            .map(|s| {
+                let status = store.meta(&s.held_key(store)).map(|m| m.parse_status).filter(|s| !s.is_empty()).unwrap_or_else(|| "not held yet".to_string());
+                (s.id, s.name, status)
             })
             .collect()
     }
@@ -497,7 +565,7 @@ impl GuideSources {
         let sources = self.lock().sources.clone();
         sources.iter()
             .map(|s| {
-                let meta = store.meta(&guide_key(&s.id));
+                let meta = store.meta(&s.held_key(store));
                 let status = meta.as_ref().and_then(|m| m.status.clone()).or_else(|| self.status_of(&s.id));
                 GuideRow {
                     id: s.id.clone(),
@@ -510,6 +578,12 @@ impl GuideSources {
                 }
             })
             .collect()
+    }
+
+    /// When the copy held of each guide was read.
+    fn held_times(&self, store: &BlobStore) -> HashMap<String, i64> {
+        let sources = self.lock().sources.clone();
+        sources.into_iter().filter_map(|s| store.meta(&s.held_key(store)).map(|m| (s.id, m.stored_at_ms))).collect()
     }
 
     fn status_of(&self, id: &str) -> Option<String> {
@@ -526,6 +600,8 @@ impl GuideSources {
     /// `generation` is what `generation()` said when the request arrived.
     /// An entry that fails `validate_source` (or repeats an id) is skipped and reported with its reason;
     /// every other entry is registered. One bad address never holds back the household's other guides.
+    /// A second address of a login already in the list is that same guide (`guide_login`): it is not skipped, because
+    /// a television never offers again what was skipped, and it may be the address that works.
     pub async fn register_at(&self, generation: u64, incoming: Vec<Source>) -> Result<Registration, Refusal> {
         let bad = |reason: String| Refusal::new(StatusCode::BAD_REQUEST, reason);
         if incoming.len() > MAX_SOURCES {
@@ -554,23 +630,26 @@ impl GuideSources {
         if self.generation.load(Ordering::SeqCst) != generation {
             return Err(Refusal::new(StatusCode::CONFLICT, "the household was unpaired while this registration was waiting; nothing was saved"));
         }
-        let body = serde_json::to_vec(&incoming).map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, format!("the registrations could not be encoded: {e}")))?;
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || write_private(&path, &body))
-            .await
-            .unwrap_or_else(|e| Err(format!("the save task failed: {e}")))
-            .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, format!("the registrations could not be saved: {e}")))?;
+        // `reg_lock` is held, so nobody changes the list between this read and the write below.
+        let now = self.lock().sources.clone();
+        let incoming = crate::guide_login::merged(incoming, &now);
+        self.save(&incoming).await.map_err(|why| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, why))?;
         let mut inner = self.lock();
         let mut fresh = Vec::new();
         let mut kept: HashMap<String, Runtime> = HashMap::new();
         for s in &incoming {
-            let same = inner.sources.iter().any(|o| o.id == s.id && o.url == s.url);
-            if same {
-                if let Some(r) = inner.runtime.get(&s.id) {
-                    kept.insert(s.id.clone(), r.clone());
+            // The same guide, whichever of its ids it was kept under.
+            let was = inner.sources.iter().find(|o| s.ids().any(|id| *id == o.id));
+            match was {
+                Some(o) if o.url == s.url => {
+                    if let Some(r) = inner.runtime.get(&o.id) {
+                        kept.insert(s.id.clone(), r.clone());
+                    }
                 }
-            } else {
-                fresh.push(s.id.clone());
+                // Another address of a guide already known: what is held of it stays good for as long as it would
+                // have, so `due` decides. Nothing held, or held too long, is fetched at the next tick.
+                Some(o) if s.addresses().any(|u| *u == o.url) => {}
+                _ => fresh.push(s.id.clone()),
             }
         }
         inner.sources = incoming;
@@ -761,28 +840,60 @@ async fn fetch_claimed(state: &Arc<AppState>, id: &str) {
         (rt.etag.clone(), rt.last_modified.clone())
     };
     let held = state.stores.guide.meta(&key).is_some();
-    let outcome = download(state, &source, &key, started, held.then_some((etag, last_modified))).await;
+    let mut outcome = download(state, &source, &key, started, held.then_some((etag, last_modified))).await;
+    let mut tag = tag;
+    let mut from = source.url.clone();
+    // Another address of the same login may answer where the first does not.
+    let mut ask_another = matches!(outcome, Outcome::Failed(_, _, true));
+    for other in &source.other_urls {
+        if !ask_another {
+            break;
+        }
+        let there = Source { url: other.clone(), ..source.clone() };
+        // What the first address said of the copy held means nothing to this one: it is asked for the whole guide.
+        match download(state, &there, &key, started, None).await {
+            Outcome::Failed(_, log, another) => {
+                eprintln!("guide store: {} from {}: {log}; that is another address of the same login", one_line(id, 60), url_tag(other));
+                ask_another = another;
+            }
+            answer => {
+                if let Outcome::Failed(_, log, _) = &outcome {
+                    eprintln!("guide store: {} from {tag}: {log}; its other address answered", one_line(id, 60));
+                }
+                (outcome, tag, from) = (answer, url_tag(other), other.clone());
+                break;
+            }
+        }
+    }
     // A registration that changed or vanished while this ran: its result is not recorded.
-    if guides.source(id).map(|s| s.url) != Some(source.url.clone()) {
+    let now_known = guides.source(id);
+    let stands = match &outcome {
+        Outcome::Failed(..) => now_known.is_some_and(|s| s.url == source.url && s.other_urls == source.other_urls),
+        _ => now_known.is_some_and(|s| s.addresses().any(|u| *u == from)),
+    };
+    if !stands {
         return;
+    }
+    if from != source.url {
+        guides.answered_from(id, &from).await;
     }
     let status = match &outcome {
         Outcome::Stored | Outcome::NotModified => "ok".to_string(),
-        Outcome::Failed(status, _) => format!("failed {}: {}", iso_utc(now_ms()), scrub_secrets(status)),
+        Outcome::Failed(status, ..) => format!("failed {}: {}", iso_utc(now_ms()), scrub_secrets(status)),
     };
     let shown = one_line(id, 60);
     match &outcome {
         Outcome::Stored => println!("guide store: fetched {shown} from {tag}"),
         Outcome::NotModified => println!("guide store: {shown} from {tag} is unchanged (304)"),
         // The log says what failed, never what the provider's body said (it can echo a username).
-        Outcome::Failed(_, log) => eprintln!("guide store: {shown} from {tag}: {log}; keeping what is held"),
+        Outcome::Failed(_, log, _) => eprintln!("guide store: {shown} from {tag}: {log}; keeping what is held"),
     }
     let short_id = one_line(id, 12);
     let label = if source.name.is_empty() { short_id.as_str() } else { &source.name };
     match &outcome {
         Outcome::Stored => state.push_job(&format!("Guide {label}: downloaded")),
         Outcome::NotModified => state.push_job(&format!("Guide {label}: unchanged (HTTP 304)")),
-        Outcome::Failed(_, _) => state.push_job(&format!("Guide {label}: refresh failed; kept any cached copy")),
+        Outcome::Failed(..) => state.push_job(&format!("Guide {label}: refresh failed; kept any cached copy")),
     }
     if matches!(outcome, Outcome::NotModified | Outcome::Failed(..)) {
         let unchanged = matches!(outcome, Outcome::NotModified);
@@ -818,7 +929,7 @@ async fn fetch_claimed(state: &Arc<AppState>, id: &str) {
 async fn download(state: &Arc<AppState>, source: &Source, key: &str, started: i64, validators: Option<(Option<String>, Option<String>)>) -> Outcome {
     let client = match http_client() {
         Ok(c) => c,
-        Err(e) => return failed(e),
+        Err(e) => return failed_here(e),
     };
     let mut req = client.get(&source.url);
     if let Some((etag, last_modified)) = &validators {
@@ -851,7 +962,7 @@ async fn download(state: &Arc<AppState>, source: &Source, key: &str, started: i6
         }
         let text = String::from_utf8_lossy(&snippet);
         let text = one_line(text.trim(), ERROR_BODY_CHARS);
-        return Outcome::Failed(format!("HTTP {} {}", code.as_u16(), text).trim_end().to_string(), format!("HTTP {}", code.as_u16()));
+        return Outcome::Failed(format!("HTTP {} {}", code.as_u16(), text).trim_end().to_string(), format!("HTTP {}", code.as_u16()), code != StatusCode::TOO_MANY_REQUESTS);
     }
     let content_type = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|s| one_line(s.trim(), 80)).unwrap_or_default();
     if is_stream_content_type(&content_type) {
@@ -861,7 +972,25 @@ async fn download(state: &Arc<AppState>, source: &Source, key: &str, started: i6
     let new_etag = header_text(header::ETAG);
     let new_modified = header_text(header::LAST_MODIFIED);
     let hint = resp.content_length();
-    let reader = tokio_util::io::StreamReader::new(resp.bytes_stream().map_err(|e| std::io::Error::other(describe_err(e))));
+    // A web page, or nothing at all, answered with 200: it never takes the place of the guide that is held.
+    let mut start = Vec::new();
+    while start.len() < LOOK_BYTES {
+        match resp.chunk().await {
+            Ok(Some(c)) => start.extend_from_slice(&c),
+            Ok(None) => break,
+            Err(e) => return failed(describe_err(e)),
+        }
+    }
+    if let Some(why) = not_a_guide(&start) {
+        return failed(format!("source '{}': refused, {why}", one_line(&source.id, 60)));
+    }
+    let start = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from(start))]);
+    let broke_off = AtomicBool::new(false);
+    let rest = resp.bytes_stream().map_err(|e| {
+        broke_off.store(true, Ordering::Relaxed);
+        std::io::Error::other(describe_err(e))
+    });
+    let reader = tokio_util::io::StreamReader::new(start.chain(rest));
     let meta = Meta { stored_at_ms: started, status: Some("ok".to_string()), ..Meta::default() };
     // Parses begun for an earlier body are out of date from before the new one lands (a parse that
     // ends between the landing and a later bump would record the old summary against the new body).
@@ -874,7 +1003,7 @@ async fn download(state: &Arc<AppState>, source: &Source, key: &str, started: i6
         Err(r) => {
             // The old body is still the one held.
             state.guides.restore_body(&source.id, gen, previous);
-            return failed(r.reason);
+            return if broke_off.load(Ordering::Relaxed) { failed(r.reason) } else { failed_here(r.reason) };
         }
     }
     #[cfg(test)]
@@ -1092,10 +1221,66 @@ async fn parse_after_store(state: Arc<AppState>, id: String, key: String, gen: u
     }
 }
 
+/// Why the start of a reply cannot be a guide's: there is nothing in it, or it is a web page.
+fn not_a_guide(start: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(&start[..start.len().min(LOOK_BYTES)]).trim_start_matches('\u{feff}').trim_start().to_ascii_lowercase();
+    if text.is_empty() {
+        Some("the reply was empty")
+    } else if text.starts_with("<!doctype html") || text.starts_with("<html") {
+        Some("the reply is a web page, not a guide")
+    } else {
+        None
+    }
+}
+
 /// A video, or an HLS playlist: never a guide.
 fn is_stream_content_type(content_type: &str) -> bool {
     let c = content_type.to_ascii_lowercase();
     c.starts_with("video/") || c.contains("mpegurl")
+}
+
+/// One guide, one copy. While each address of a login was a guide of its own, each had a copy. The newest is kept, under
+/// the id the televisions ask for now, and the others are deleted. Nothing is deleted before the newest is in its place,
+/// and it can stop anywhere: what is left to do is seen from what is held.
+pub async fn settle_copies(state: &Arc<AppState>) {
+    let guides = &state.guides;
+    // No registration, and no download of the same guide, while a copy is moved.
+    let _serial = guides.reg_lock.lock().await;
+    let several: Vec<Source> = guides.lock().sources.iter().filter(|s| !s.other_ids.is_empty()).cloned().collect();
+    for s in several {
+        let store = &state.stores.guide;
+        if !s.other_ids.iter().any(|id| store.meta(&guide_key(id)).is_some()) || !guides.claim(&s.id) {
+            continue;
+        }
+        settle(state, &s).await;
+        guides.release(&s.id);
+    }
+}
+
+async fn settle(state: &Arc<AppState>, s: &Source) {
+    let (guides, store, key) = (&state.guides, &state.stores.guide, guide_key(&s.id));
+    let shown = one_line(&s.id, 60);
+    let Some(newest) = s.held_id(store).cloned() else { return };
+    if newest != s.id {
+        let Some((meta, file)) = store.get(&guide_key(&newest)).await else { return };
+        let size = file.metadata().await.ok().map(|m| m.len());
+        let previous = guides.current_body(&s.id);
+        let gen = guides.new_body(&s.id);
+        match store.put_sized(&key, file, size, Meta { parsed: None, parse_status: String::new(), ..meta }).await {
+            Ok(()) => {}
+            Err(r) if r.reason.starts_with("stored, but") => eprintln!("guide store: {}", r.reason),
+            Err(r) => {
+                guides.restore_body(&s.id, gen, previous);
+                eprintln!("guide store: {shown}: the copy held under its other address stays there: {}", r.reason);
+                return;
+            }
+        }
+        println!("guide store: {shown}: the newest copy was held under its other address; it is this guide's now");
+        start_parse(state, &s.id, &key, gen).await;
+    }
+    for id in &s.other_ids {
+        store.discard(&guide_key(id), "as a second copy of one guide").await;
+    }
 }
 
 /// Runs for the life of the Companion: every 30 s, fetches the sources that are due.
@@ -1103,8 +1288,9 @@ pub async fn run_scheduler(state: Arc<AppState>) {
     let mut tick = tokio::time::interval(SCHEDULER_TICK);
     loop {
         tick.tick().await;
-        let store: &BlobStore = &state.stores.guide;
-        let due = state.guides.due(now_ms(), &|id| store.meta(&guide_key(id)).map(|m| m.stored_at_ms));
+        settle_copies(&state).await;
+        let held = state.guides.held_times(&state.stores.guide);
+        let due = state.guides.due(now_ms(), &|id| held.get(id).copied());
         for id in due {
             spawn_refresh(&state, &id);
         }
@@ -1130,7 +1316,7 @@ fn sources_of(v: &Value) -> Result<Vec<Source>, Refusal> {
             let name = s.get("name").and_then(Value::as_str).unwrap_or_default().trim()
                 .chars().filter(|c| !c.is_control()).take(80).collect::<String>();
             let name = if name.contains("://") { String::new() } else { name };
-            Ok(Source { id: id.to_string(), name, url: url.to_string(), refresh_minutes })
+            Ok(Source { id: id.to_string(), name, url: url.to_string(), refresh_minutes, ..Default::default() })
         })
         .collect()
 }
@@ -1145,6 +1331,9 @@ pub async fn register_route(State(state): State<Arc<AppState>>, Extension(sessio
     match state.guides.register_at(generation, sources).await {
         Ok(Registration { fresh, skipped }) => {
             let n = offered - skipped.len();
+            // Not waited for: a big guide takes a moment to copy, and the television is waiting for its answer.
+            let settling = state.clone();
+            tokio::spawn(async move { settle_copies(&settling).await });
             for id in fresh {
                 spawn_refresh(&state, &id);
             }
@@ -1168,7 +1357,9 @@ pub async fn get_route(State(state): State<Arc<AppState>>, Extension(session): E
         Err(r) => return session.sealed_reason(r.status, &r.reason),
     };
     let wanted = parse(&body).ok().and_then(|v| v.get("parsedLogic").and_then(Value::as_str).map(str::to_string));
-    let key = guide_key(&id);
+    // One login has an id for each of its addresses: whichever is asked for, it is the one guide.
+    let guide = state.guides.answering(&id);
+    let key = guide.as_ref().map_or_else(|| guide_key(&id), |s| s.held_key(&state.stores.guide));
     match state.stores.guide.get(&key).await {
         Some((meta, mut file)) => {
             // Parsed form only for a television that names this Companion's parser version, and
@@ -1178,6 +1369,8 @@ pub async fn get_route(State(state): State<Arc<AppState>>, Extension(session): E
             if let Some(w) = wanted.as_deref() {
                 let well_formed = w.len() == 64 && w.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
                 match &meta.parsed {
+                    // The parsed copy names the guide it is of, and a television refuses one that names another.
+                    Some(p) if well_formed && p.logic == w && p.source_id != id => why = Some("the parsed copy is kept under this guide's other address; serving the XML".to_string()),
                     Some(p) if well_formed && p.logic == w => match tokio::fs::File::open(crate::store::artefact_path(&state.stores.guide.path_of(&key))).await {
                         Ok(af) => {
                             file = af;
@@ -1191,7 +1384,8 @@ pub async fn get_route(State(state): State<Arc<AppState>>, Extension(session): E
                     None => why = Some(meta.parse_status.clone()),
                 }
             }
-            let status = meta.status.clone().or_else(|| state.guides.status_of(&id)).unwrap_or_else(|| "ok".to_string());
+            let kept_as = guide.as_ref().map_or(&id, |s| &s.id);
+            let status = meta.status.clone().or_else(|| state.guides.status_of(kept_as)).unwrap_or_else(|| "ok".to_string());
             let status = HeaderValue::from_str(&one_line(&status, 400)).unwrap_or_else(|_| HeaderValue::from_static("ok"));
             let mut res = Response::new(sealed_body(file, &session.secret));
             let h = res.headers_mut();
@@ -1213,7 +1407,8 @@ pub async fn get_route(State(state): State<Arc<AppState>>, Extension(session): E
         }
         None => {
             let shown = one_line(&id, 60);
-            let reason = match (state.guides.source(&id), state.guides.status_of(&id)) {
+            let status = guide.as_ref().and_then(|s| state.guides.status_of(&s.id));
+            let reason = match (guide, status) {
                 (Some(_), Some(status)) if status == "ok" => format!("the guide for source '{shown}' is no longer held (evicted, refetching)"),
                 (Some(_), Some(status)) => format!("source '{shown}': last fetch failed: {}", status.strip_prefix("failed ").unwrap_or(&status)),
                 (Some(_), None) => format!("source '{shown}' is registered but its first download has not finished"),
@@ -1327,6 +1522,8 @@ pub mod testkit {
         pub guide_hits: AtomicUsize,
         pub picture_hits: AtomicUsize,
         pub fail: AtomicBool,
+        /// What a failure is answered with; 0 is 503.
+        pub fail_with: std::sync::atomic::AtomicU16,
         pub conditionals: Mutex<Vec<Option<String>>>,
         pub guide_body: Mutex<Vec<u8>>,
         /// The ETag the guide carries; a test changes it with the body so a refetch is not a 304.
@@ -1341,7 +1538,8 @@ pub mod testkit {
             st.guide_hits.fetch_add(1, Ordering::SeqCst);
             st.conditionals.lock().unwrap().push(headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string));
             if st.fail.load(Ordering::SeqCst) {
-                return (StatusCode::SERVICE_UNAVAILABLE, "provider is down for maintenance").into_response();
+                let code = StatusCode::from_u16(st.fail_with.load(Ordering::SeqCst)).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                return (code, "provider is down for maintenance").into_response();
             }
             let etag = st.etag.lock().unwrap().clone();
             if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
@@ -1871,11 +2069,11 @@ mod tests {
             "ftp://p.example/epg.xml",
             "not a url",
         ] {
-            let reason = validate_source(&Source { name: String::new(), id: "src-9".into(), url: url.into(), refresh_minutes: 60 }).expect_err(url);
+            let reason = validate_source(&Source { name: String::new(), id: "src-9".into(), url: url.into(), refresh_minutes: 60, ..Default::default() }).expect_err(url);
             assert!(reason.contains("src-9"), "{url}: {reason}");
             assert!(!reason.contains("hunter2") && !reason.contains("p.example"), "the reason never repeats the url: {reason}");
         }
-        assert!(validate_source(&Source { name: String::new(), id: "ok".into(), url: "https://p.example/xmltv.php?username=a&password=b".into(), refresh_minutes: 60 }).is_ok());
+        assert!(validate_source(&Source { name: String::new(), id: "ok".into(), url: "https://p.example/xmltv.php?username=a&password=b".into(), refresh_minutes: 60, ..Default::default() }).is_ok());
         // Through the route: a refusal is a sealed 400 naming the source, and saves nothing.
         let r = rig();
         let (s, v) = r.authed("/v1/guide/register", &reg("src-9", "http://p.example/a/playlist.m3u8?password=hunter2")).await;
@@ -2123,7 +2321,7 @@ mod tests {
         assert!(!path.exists());
         // A registration that began before the unpair is refused afterwards, and saves nothing.
         let stale = r.state.guides.generation() - 1;
-        let e = r.state.guides.register_at(stale, vec![Source { name: String::new(), id: "late".into(), url: format!("{base}/epg.xml"), refresh_minutes: 60 }]).await.unwrap_err();
+        let e = r.state.guides.register_at(stale, vec![Source { name: String::new(), id: "late".into(), url: format!("{base}/epg.xml"), refresh_minutes: 60, ..Default::default() }]).await.unwrap_err();
         assert_eq!(e.status, StatusCode::CONFLICT, "{}", e.reason);
         assert!(!path.exists() && r.state.guides.source("late").is_none());
     }
@@ -2162,5 +2360,197 @@ mod tests {
         assert_eq!(iso_utc(1_709_164_800_000), "2024-02-29T00:00:00Z");
         let tag = url_tag("http://prov.example:8080/xmltv.php?username=bob&password=hunter2");
         assert!(tag.starts_with("prov.example #") && !tag.contains("hunter2") && tag.len() == "prov.example #".len() + 12, "{tag}");
+    }
+
+    // ---- one login is one guide, whatever the port (SimplyVPS on 80 and 2086, 24 and 25 Dec 2026) ----
+
+    const LOGIN: &str = "/epg.xml?username=me&password=hunter2";
+
+    fn simply(id: &str, base: &str) -> Value {
+        json!({"id": id, "name": "SimplyVPS", "url": format!("{base}{LOGIN}"), "refreshMinutes": 1440})
+    }
+
+    /// What a television of any version sends: every address it has.
+    async fn send_list(r: &Rig, sources: Vec<Value>) {
+        let n = sources.len();
+        let (s, v) = r.authed("/v1/guide/register", &json!({ "sources": sources })).await;
+        assert_eq!((s, &v["registered"], &v["skipped"]), (StatusCode::OK, &json!(n), &json!([])), "none is refused, or the television would never offer it again: {v}");
+        r.wait_idle().await;
+    }
+
+    /// How many rows of the Overview's list of guides are SimplyVPS's.
+    fn times_on_the_page(state: &AppState) -> usize {
+        let html = crate::status_page::render(&state.page_view(), true);
+        let list = html.split_once("<table class=\"guides\">").expect("the list of guides").1;
+        list.split_once("</table>").expect("its end").0.matches("SimplyVPS").count()
+    }
+
+    fn hits(o: &Arc<OriginState>) -> usize {
+        o.guide_hits.load(Ordering::SeqCst)
+    }
+
+    async fn ask(r: &Rig, id: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        r.authed_raw("/v1/guide/get", &json!({ "id": id, "parsedLogic": xmltv_parser::LOGIC_VERSION })).await
+    }
+
+    /// The household as it was found: both addresses saved, a copy held under each, and the provider down.
+    async fn as_it_was_found(a: &str, b: &str) -> Rig {
+        let r = rig();
+        r.state.stores.guide.put_bytes(&guide_key("on-80"), b"<tv><channel id=\"old\"/></tv>", Meta::at(1_000)).await.unwrap();
+        r.state.stores.guide.put_bytes(&guide_key("on-2086"), THREE.as_bytes(), Meta::at(2_000)).await.unwrap();
+        let saved = json!([
+            simply("on-80", a),
+            {"id": "other", "name": "Resoluted", "url": "http://127.0.0.1:9/epg.xml?username=me&password=x", "refreshMinutes": 480},
+            simply("on-2086", b),
+        ]);
+        std::fs::write(r.dir.0.join(SOURCES_FILE), saved.to_string()).unwrap();
+        restarted(r)
+    }
+
+    fn restarted(r: Rig) -> Rig {
+        let mut config = crate::state::test_config();
+        config.data_dir = r.dir.0.clone();
+        Rig { state: Arc::new(crate::state::test_state(config)), dir: r.dir }
+    }
+
+    #[tokio::test]
+    async fn the_double_that_was_saved_goes_at_the_next_start_with_the_provider_down() {
+        let ((a, down_a), (b, down_b)) = (origin().await, origin().await);
+        down_a.fail.store(true, Ordering::SeqCst);
+        down_b.fail.store(true, Ordering::SeqCst);
+        let r = as_it_was_found(&a, &b).await;
+        // Before anything has been moved, fetched or sent: once on the page, and with the newer listings.
+        assert_eq!(times_on_the_page(&r.state), 1);
+        assert_eq!(r.state.guides.page_rows(&r.state.stores.guide).iter().find(|g| g.name == "SimplyVPS").and_then(|g| g.read_at_ms), Some(2_000));
+        settle_copies(&r.state).await;
+        r.wait_idle().await;
+        let kept = held(&r, "on-80");
+        assert_eq!((kept.stored_at_ms, kept.parsed.map(|p| (p.source_id, p.entries))), (2_000, Some(("on-80".to_string(), 3))), "the newest copy, and no older than it is");
+        assert!(r.state.stores.guide.meta(&guide_key("on-2086")).is_none() && !r.state.stores.guide.path_of(&guide_key("on-2086")).exists(), "one guide, one copy");
+        // The provider is asked at both its addresses, does not answer, and nothing of it is lost.
+        refresh(&r.state, "on-80").await;
+        assert_eq!((hits(&down_a), hits(&down_b)), (1, 1));
+        assert_eq!(held(&r, "on-80").stored_at_ms, 2_000);
+        // An older television goes on sending both, and the Companion goes on being restarted.
+        for _ in 0..3 {
+            send_list(&r, vec![simply("on-80", &a), simply("on-2086", &b)]).await;
+            assert_eq!(times_on_the_page(&r.state), 1);
+        }
+        let r = restarted(r);
+        assert_eq!(times_on_the_page(&r.state), 1);
+        assert_eq!(crate::guide_listings::guides(&r.state).len(), 1, "once for the channel editor too");
+        for id in ["on-80", "on-2086"] {
+            let (s, _, body) = ask(&r, id).await;
+            assert_eq!(s, StatusCode::OK, "a television is answered by either id: {id}");
+            assert!(!open_stream(&body).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_on_two_ports_is_downloaded_once() {
+        let ((a, up_a), (b, up_b)) = (origin().await, origin().await);
+        *up_a.guide_body.lock().unwrap() = THREE.as_bytes().to_vec();
+        let r = rig();
+        send_list(&r, vec![simply("on-80", &a), simply("on-2086", &b)]).await;
+        assert_eq!((hits(&up_a), hits(&up_b)), (1, 0));
+        assert_eq!(times_on_the_page(&r.state), 1);
+        // The id it is kept under gets the parsed copy. The other gets the XML, which any television can read.
+        let (_, h, _) = ask(&r, "on-80").await;
+        assert_eq!(h["x-guide-form"], "parsed");
+        let (s, h, body) = ask(&r, "on-2086").await;
+        assert_eq!((s, &h["x-guide-form"], &h["x-source-status"]), (StatusCode::OK, &HeaderValue::from_static("xml"), &HeaderValue::from_static("ok")));
+        assert!(h["x-parsed-why"].to_str().unwrap().contains("other address"));
+        assert_eq!(open_stream(&body), THREE.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn the_address_that_answers_is_the_one_used_after_a_restart_too() {
+        let ((a, dead), (b, up)) = (origin().await, origin().await);
+        dead.fail.store(true, Ordering::SeqCst);
+        *up.guide_body.lock().unwrap() = THREE.as_bytes().to_vec();
+        let r = rig();
+        let list = || vec![simply("on-80", &a), simply("on-2086", &b)];
+        send_list(&r, list()).await;
+        assert_eq!((hits(&dead), hits(&up)), (1, 1), "the second address is tried at once, not after a wait");
+        assert_eq!(held(&r, "on-80").status.as_deref(), Some("ok"));
+        refresh(&r.state, "on-80").await;
+        assert_eq!((hits(&dead), hits(&up)), (1, 2));
+        assert_eq!(up.conditionals.lock().unwrap().as_slice(), &[None, Some("\"v1\"".to_string())], "and is asked only for what has changed");
+        send_list(&r, list()).await;
+        let r = restarted(r);
+        refresh(&r.state, "on-80").await;
+        assert_eq!((hits(&dead), hits(&up)), (1, 3), "the list a television sends does not undo it, nor does a restart");
+    }
+
+    #[tokio::test]
+    async fn a_television_that_settles_on_the_other_port_gets_the_parsed_copy_under_it() {
+        let ((a, up), (b, _)) = (origin().await, origin().await);
+        *up.guide_body.lock().unwrap() = THREE.as_bytes().to_vec();
+        let r = rig();
+        send_list(&r, vec![simply("on-80", &a)]).await;
+        let read_at = held(&r, "on-80").stored_at_ms;
+        send_list(&r, vec![simply("on-2086", &b)]).await;
+        settle_copies(&r.state).await;
+        r.wait_idle().await;
+        assert_eq!((held(&r, "on-2086").stored_at_ms, times_on_the_page(&r.state)), (read_at, 1), "what is held is carried over");
+        assert!(r.state.stores.guide.meta(&guide_key("on-80")).is_none());
+        let (_, h, _) = ask(&r, "on-2086").await;
+        assert_eq!(h["x-guide-form"], "parsed");
+        assert_eq!(ask(&r, "on-80").await.0, StatusCode::OK, "a television not yet told is still answered");
+        assert!(r.state.guides.due(read_at + 3_600_000, &|_| Some(read_at)).is_empty(), "a guide read an hour ago is not read again for a change of port");
+        assert_eq!(r.state.guides.due(read_at + 25 * 3_600_000, &|_| Some(read_at)), vec!["on-2086".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_asked_too_often_is_not_asked_again_by_its_other_name() {
+        let ((a, busy), (b, up)) = (origin().await, origin().await);
+        busy.fail.store(true, Ordering::SeqCst);
+        busy.fail_with.store(429, Ordering::SeqCst);
+        let r = rig();
+        send_list(&r, vec![simply("on-80", &a), simply("on-2086", &b)]).await;
+        assert_eq!((hits(&busy), hits(&up)), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_web_page_or_nothing_never_takes_the_place_of_a_guide() {
+        for page in ["<!DOCTYPE html><html>Parked</html>", "\n <HTML><body>Welcome</body></html>", "", "  \n"] {
+            let ((a, up), (b, other)) = (origin().await, origin().await);
+            *up.guide_body.lock().unwrap() = THREE.as_bytes().to_vec();
+            other.fail.store(true, Ordering::SeqCst);
+            let r = rig();
+            send_list(&r, vec![simply("on-80", &a), simply("on-2086", &b)]).await;
+            *up.guide_body.lock().unwrap() = page.as_bytes().to_vec();
+            *up.etag.lock().unwrap() = "\"v2\"".to_string();
+            refresh(&r.state, "on-80").await;
+            assert_eq!(held(&r, "on-80").parsed.map(|p| p.entries), Some(3), "{page:?}");
+            assert!(r.state.guides.status_of("on-80").unwrap().starts_with("failed "), "{page:?}");
+            assert_eq!(hits(&other), 1, "{page:?}: its other address is asked");
+        }
+        for guide in ["<?xml version=\"1.0\"?><tv/>", "\u{feff}<tv/>", "<!DOCTYPE tv SYSTEM \"xmltv.dtd\"><tv/>"] {
+            assert_eq!(not_a_guide(guide.as_bytes()), None, "{guide:?}");
+        }
+    }
+
+    /// Two services on one computer at home differ by their port alone.
+    #[tokio::test]
+    async fn two_guides_with_no_login_on_two_ports_stay_two() {
+        let ((a, up_a), (b, up_b)) = (origin().await, origin().await);
+        let r = rig();
+        let plain = |id: &str, base: &str| json!({"id": id, "name": "SimplyVPS", "url": format!("{base}/epg.xml"), "refreshMinutes": 1440});
+        send_list(&r, vec![plain("one", &a), plain("two", &b)]).await;
+        assert_eq!((hits(&up_a), hits(&up_b)), (1, 1));
+        assert_eq!(times_on_the_page(&r.state), 2);
+    }
+
+    #[tokio::test]
+    async fn the_spare_address_is_never_printed_and_goes_when_the_household_is_unpaired() {
+        let ((a, _), (b, _)) = (origin().await, origin().await);
+        let r = rig();
+        send_list(&r, vec![simply("on-80", &a), simply("on-2086", &b)]).await;
+        let guide = r.state.guides.source("on-80").unwrap();
+        assert_eq!(guide.other_urls.len(), 1);
+        assert!(!format!("{guide:?}").contains("hunter2"));
+        r.state.guides.clear().await.unwrap();
+        assert!(r.state.guides.answering("on-2086").is_none() && !r.dir.0.join(SOURCES_FILE).exists());
     }
 }

@@ -307,6 +307,17 @@ impl Budget {
         victims
     }
 
+    /// Takes one entry out; the caller deletes the files.
+    fn take(&self, kind: Kind, hash: &str) -> Option<Victim> {
+        let mut st = self.lock();
+        let k = kind.idx();
+        let e = Self::remove_entry(&mut st, k, hash)?;
+        let path = st.dirs[k].as_ref().map(|d| blob_path(d, hash)).unwrap_or_default();
+        st.dirty[k].structural = true;
+        self.publish_counters(&st);
+        Some(Victim { kind, hash: hash.to_string(), size: e.size, path })
+    }
+
     /// An entry whose file has gone: forget it, say so.
     fn forget(&self, kind: Kind, hash: &str, why: &str) {
         let mut st = self.lock();
@@ -382,6 +393,11 @@ impl Budget {
     /// not been stored again meanwhile, so a newer file renamed into the same path is never
     /// deleted by an older eviction.
     pub async fn delete_victims(&self, victims: Vec<Victim>) {
+        self.delete_files(victims, "evicted", "to make room").await
+    }
+
+    /// The same, saying what was done and why.
+    async fn delete_files(&self, victims: Vec<Victim>, did: &str, why: &str) {
         for v in victims {
             let _g = self.put_locks[v.kind.idx()].lock().await;
             if self.lock().maps[v.kind.idx()].contains_key(&v.hash) {
@@ -391,9 +407,9 @@ impl Budget {
                 let _ = tokio::fs::remove_file(beside).await;
             }
             match tokio::fs::remove_file(&v.path).await {
-                Ok(()) => eprintln!("{} store: evicted {} ({} bytes) to make room", v.kind.name(), &v.hash[..12], v.size),
+                Ok(()) => eprintln!("{} store: {did} {} ({} bytes) {why}", v.kind.name(), &v.hash[..12], v.size),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => eprintln!("{} store: cannot delete evicted {}: {e}", v.kind.name(), v.path.display()),
+                Err(e) => eprintln!("{} store: cannot delete {} once {did}: {e}", v.kind.name(), v.path.display()),
             }
         }
     }
@@ -891,6 +907,13 @@ impl BlobStore {
         let n = victims.len();
         self.budget.delete_victims(victims).await;
         n
+    }
+
+    /// Deletes a held `id` and what was made from it, saying `why`. False when it was not held.
+    pub async fn discard(&self, id: &str, why: &str) -> bool {
+        let Some(victim) = self.budget.take(self.kind, &sha_hex(id)) else { return false };
+        self.budget.delete_files(vec![victim], "deleted", why).await;
+        true
     }
 
     /// Drops an entry whose bytes turned out to be unusable (printed by the caller's reason).

@@ -2,6 +2,14 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.72 — 25 Dec 2026
+
+- **One login is one guide.** SimplyVPS was listed twice, on ports 80 and 2086, and its whole guide was kept and checked twice. The same login on the
+  same server is now one guide, whatever port a television sends, and whether or not the provider is answering. The newer copy is kept and
+  the other is deleted.
+- When a provider does not answer at one address, its other one is tried straight away, and the one that answers is used from then on.
+- A web page or an empty reply sent in place of a guide no longer replaces the guide that is held.
+
 ## 0.2.71 — 24 Dec 2026
 
 - **Finished AI work no longer lies here uncollected.** The Companion now remembers which television asked for each piece and
