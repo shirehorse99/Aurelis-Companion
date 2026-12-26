@@ -46,15 +46,26 @@ pub const PREFERENCE: &[(&str, &[&str])] = &[
     // 21 Dec 2026: 3.8 Flash is the free default (AA 40.9), but the free tier is 20
     // requests a day; 3.5 Flash-Lite is 500 a day and the app falls back to it on a 429 or
     // 5xx. 4 Hydrogen (AA 51) and Helium (AA 55) are stronger but also 20 a day.
-    ("gemini", &["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-helium"]),
+    // 26 Dec 2026: Gemma 4 31B (`gemma-4-31b-it`) is free-tier only — 262K context, 30 a
+    // minute and 14,400 a day, with no paid tier — but much weaker than 3.8. It comes last:
+    // a day where 3.8, Lite, Hydrogen and Helium have all gone still has a model.
+    ("gemini", &["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-helium", "gemma-4-31b-it"]),
     ("glm", &["glm-4.7-flash"]),
     // The free router picks among OpenRouter's free models itself.
     ("openrouter", &["openrouter/free"]),
     // The television's defaults (AiEnrichmentConfig.defaultModelFor, 20 Dec 2026). Mistral was
     // removed from the app that day (owner); its list is no longer asked for. NIM's first
-    // choice is Kimi K3.1 Pro, the strongest free model there; MiniMax M3.1 Flash (AA 29.1)
-    // and GLM 5.3 Flash (AA 25.9) follow if the free catalogue rotates before the next check.
-    ("nvidia", &["moonshotai/kimi-k3.1-pro", "minimaxai/minimax-m3.1-flash", "z-ai/glm-5.3-flash"]),
+    // choice is Kimi K3.1 Pro (AA 43.2), the strongest free model there; MiniMax M3.1 Flash
+    // (AA 29.1) and Inkling 2 Small (AA 27.9) follow, then GLM 5.3 Flash (AA 25.9) and
+    // Qwen4 35B (AA 24.0, 1M context). All are free on NIM's developer tier; the order is
+    // strongest-first so a withdrawn model falls to the next one before the next check.
+    ("nvidia", &[
+        "moonshotai/kimi-k3.1-pro",
+        "minimaxai/minimax-m3.1-flash",
+        "thinkingmachines/inkling-2-small",
+        "z-ai/glm-5.3-flash",
+        "qwen/qwen4-35b-a3b",
+    ]),
     ("cohere", &["command-a-03-2025"]),
     // 20 Dec 2026: Qwen 3.8 27B (AA 20.1, 262K) is the strongest free Workers AI model.
     ("cloudflare", &["@cf/qwen/qwen3.8-27b", "@cf/zai-org/glm-4.7-flash"]),
@@ -432,6 +443,26 @@ mod tests {
         assert_eq!(gemini[1], "gemini-3.5-flash-lite");
         assert!(gemini.contains(&"gemini-4-hydrogen"));
         assert!(gemini.contains(&"gemini-helium"));
+        // 26 Dec 2026: Gemma 4 31B-it is the last free overflow, not a replacement for 3.8.
+        assert_eq!(gemini.last().copied(), Some("gemma-4-31b-it"));
+    }
+
+    #[test]
+    fn nvidia_order_puts_kimi_first_and_keeps_the_stronger_free_models_before_qwen() {
+        let nvidia = PREFERENCE
+            .iter()
+            .find(|(provider, _)| *provider == "nvidia")
+            .map(|(_, order)| *order)
+            .expect("nvidia must be on the board");
+        assert_eq!(nvidia[0], "moonshotai/kimi-k3.1-pro");
+        assert_eq!(nvidia[1], "minimaxai/minimax-m3.1-flash");
+        assert!(nvidia.contains(&"thinkingmachines/inkling-2-small"));
+        assert!(nvidia.contains(&"qwen/qwen4-35b-a3b"));
+        // Strength order, not catalogue order: Inkling 2 Small (AA 27.9) before GLM 5.3
+        // (AA 25.9), and GLM before Qwen4 35B (AA 24.0).
+        let at = |model: &str| nvidia.iter().position(|m| *m == model).expect("model must be on the board");
+        assert!(at("thinkingmachines/inkling-2-small") < at("z-ai/glm-5.3-flash"));
+        assert!(at("z-ai/glm-5.3-flash") < at("qwen/qwen4-35b-a3b"));
     }
 
     #[test]
