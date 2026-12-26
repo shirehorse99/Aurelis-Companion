@@ -1266,6 +1266,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/dvr/boxes/delete", post(box_recordings::delete_route))
         .route("/v1/dvr/recordings/:id", axum::routing::delete(dvr::delete_route))
         .route("/v1/dvr/recordings/:id/protect", post(dvr::protect_route))
+        .route("/v1/dvr/recordings/:id/address", post(dvr::address_route))
         .route("/v1/stage/schedule", post(stage::schedule_route))
         .route("/v1/stage/item", get(stage::list_route))
         .route("/v1/stage/item/:id", axum::routing::delete(stage::delete_route))

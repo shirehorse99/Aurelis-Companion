@@ -2,6 +2,14 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.73 — 26 Dec 2026
+
+- **A booked recording follows its provider to a new address.** A booking kept the address it was made with, so one made before SimplyVPS
+  moved would have failed. The main television now tells the Companion, and the booking is changed where it stands. This needs the
+  television app of the same day.
+- The free AI models that arrived this week are on the model board: Gemini's list ends with Gemma 4 31B, and NVIDIA's gains Inkling 2 Small and
+  Qwen4 35B, strongest first.
+
 ## 0.2.72 — 25 Dec 2026
 
 - **One login is one guide.** SimplyVPS was listed twice, on ports 80 and 2086, and its whole guide was kept and checked twice. The same login on the

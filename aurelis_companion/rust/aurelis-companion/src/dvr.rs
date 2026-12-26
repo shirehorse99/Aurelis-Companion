@@ -1054,6 +1054,29 @@ impl DvrStore {
         }
     }
 
+    /// The provider moved: a recording still to come is made at the channel's address as it is now. Changed where it stands, so
+    /// nothing else about the booking can be lost, and never one that has begun (owner, 26 Dec 2026: "companion should change
+    /// immediately if any source changes").
+    pub fn move_address(&self, id: &str, stream_url: &str) -> Result<(), (StatusCode, String)> {
+        let there = reqwest::Url::parse(stream_url.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
+        if there.is_none() {
+            return Err((StatusCode::BAD_REQUEST, "the new address is not a web address".to_string()));
+        }
+        let mut lock = self.lock();
+        let entry = lock.get_mut(id).ok_or((StatusCode::NOT_FOUND, "recording not found".to_string()))?;
+        if entry.status != RecordingStatus::Scheduled || entry.download.is_some() {
+            return Err((StatusCode::CONFLICT, "only a recording still to come can be given another address".to_string()));
+        }
+        let before = std::mem::replace(&mut entry.stream_url, stream_url.trim().to_string());
+        if let Err(e) = self.persist_locked(&lock) {
+            if let Some(entry) = lock.get_mut(id) {
+                entry.stream_url = before;
+            }
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist: {e}")));
+        }
+        Ok(())
+    }
+
     pub fn prune_oldest_unprotected(&self, target_free_mb: u64, current_free_mb: u64) -> usize {
         if current_free_mb >= target_free_mb {
             return 0;
@@ -2443,6 +2466,31 @@ pub async fn protect_route(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressRequest {
+    pub stream_url: String,
+}
+
+pub async fn address_route(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<crate::auth::Session>,
+    UrlPath(id): UrlPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    // Not the parser's own words: they may quote the address, and it carries the login.
+    let Ok(req) = serde_json::from_slice::<AddressRequest>(&body) else {
+        return session.sealed_reason(StatusCode::BAD_REQUEST, "provide 'streamUrl'");
+    };
+    match state.dvr.move_address(&id, &req.stream_url) {
+        Ok(()) => {
+            tracing::info!("recording {id}: its provider moved, so it is booked at the new address");
+            session.sealed_json(StatusCode::OK, &serde_json::json!({ "moved": true }))
+        }
+        Err((status, reason)) => session.sealed_reason(status, &reason),
+    }
+}
+
 fn parse_query(query_str: Option<&str>) -> (Option<String>, Option<i64>) {
     let mut token = None;
     let mut expires = None;
@@ -2898,6 +2946,32 @@ mod tests {
     }
 
     #[test]
+    fn a_booking_follows_its_provider_to_a_new_address_and_keeps_everything_else() {
+        let tmp = temp_dir();
+        let store = test_store(&tmp.0);
+        let mut req = later_request("News");
+        req.padding_before_ms = 60_000;
+        let booked = store.schedule(req, 10_000).unwrap();
+        store.set_protected(&booked.id, true).unwrap();
+        store.move_address(&booked.id, " https://new.example:8274/live/u/p/7.ts ").unwrap();
+
+        let kept = test_store(&tmp.0).external_get(&booked.id).expect("kept over a restart");
+        assert_eq!(kept.stream_url, "https://new.example:8274/live/u/p/7.ts");
+        let mut as_it_was = serde_json::to_value(&booked).unwrap();
+        as_it_was["streamUrl"] = json!("https://new.example:8274/live/u/p/7.ts");
+        as_it_was["protected"] = json!(true);
+        assert_eq!(serde_json::to_value(&kept).unwrap(), as_it_was);
+
+        for wrong in ["", "pvr://x", "new.example/7.ts"] {
+            assert_eq!(store.move_address(&booked.id, wrong).unwrap_err().0, StatusCode::BAD_REQUEST, "{wrong}");
+        }
+        assert_eq!(store.move_address("nobody", "http://a.example/1").unwrap_err().0, StatusCode::NOT_FOUND);
+        store.finish_recording(&booked.id, RecordingStatus::Finished, 1, None);
+        assert_eq!(store.move_address(&booked.id, "http://a.example/1").unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(store.external_get(&booked.id).unwrap().stream_url, "https://new.example:8274/live/u/p/7.ts");
+    }
+
+    #[test]
     fn protect_and_auto_prune() {
         let tmp = temp_dir();
         let store = test_store(&tmp.0);
@@ -3004,7 +3078,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_recording_a_restart_cut_off_carries_on_in_the_same_file() {
-        let (_dir, state, entry) = cut_off_recording(1_000).await;
+        // Three seconds, or a busy computer has not connected before the programme is over (26 Dec 2026).
+        let (_dir, state, entry) = cut_off_recording(3_000).await;
         pick_up_cut_off(&state);
         let done = closed(&state, &entry.id).await;
         let held = std::fs::read(state.dvr.file_path(&entry.id)).unwrap();
