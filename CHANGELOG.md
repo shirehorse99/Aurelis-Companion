@@ -5,6 +5,7 @@ All notable changes to Aurelis Companion are documented here.
 ## [Unreleased]
 
 - **Groq's default model is now `openai/gpt-oss-120b`, the production model, not `qwen/qwen3.8-27b`.** Both are free at 100 requests a day, but Groq labels Qwen a Preview model and may withdraw it. The board recommends gpt-oss first and keeps Qwen as the preview upgrade.
+- **Cloudflare's free default moves to Gemma 4 26B-A4B.** The board and the televisions ask for `@cf/google/gemma-4-26b-a4b-it` first, GLM 4.7 Flash second and Qwen 3.8 27B third. Gemma is 9,091/27,273 neurons per M tokens at AA 25.7 and 256K, against Qwen's 40,909/290,909 at 20.1 on the same 10,000-neuron free day; GLM 4.7 Flash (5,500/36,400) is the second choice.
 
 ## [0.2.26] - 2026-12-05
 

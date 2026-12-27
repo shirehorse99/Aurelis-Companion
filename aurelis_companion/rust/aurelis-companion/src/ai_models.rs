@@ -67,8 +67,11 @@ pub const PREFERENCE: &[(&str, &[&str])] = &[
         "qwen/qwen4-35b-a3b",
     ]),
     ("cohere", &["command-a-03-2025"]),
-    // 20 Dec 2026: Qwen 3.8 27B (AA 20.1, 262K) is the strongest free Workers AI model.
-    ("cloudflare", &["@cf/qwen/qwen3.8-27b", "@cf/zai-org/glm-4.7-flash"]),
+    // 27 Dec 2026: Gemma 4 26B-A4B (AA 25.7, 256K, vision, tool calling) is the best free
+    // Workers AI model: 9,091 neurons per M input and 27,273 per M output, against
+    // Qwen 3.8 27B's 40,909/290,909 on the same 10,000-neuron free day. GLM 4.7 Flash
+    // (5,500/36,400) is second; Qwen stays third for its 262K context.
+    ("cloudflare", &["@cf/google/gemma-4-26b-a4b-it", "@cf/zai-org/glm-4.7-flash", "@cf/qwen/qwen3.8-27b"]),
 ];
 
 /// Providers whose model list nobody reads: Cohere's is not in the OpenAI shape, and
@@ -463,6 +466,21 @@ mod tests {
         let at = |model: &str| nvidia.iter().position(|m| *m == model).expect("model must be on the board");
         assert!(at("thinkingmachines/inkling-2-small") < at("z-ai/glm-5.3-flash"));
         assert!(at("z-ai/glm-5.3-flash") < at("qwen/qwen4-35b-a3b"));
+    }
+
+    #[test]
+    fn cloudflare_order_starts_with_the_cheaper_strong_model_and_keeps_qwen() {
+        let cf = PREFERENCE
+            .iter()
+            .find(|(provider, _)| *provider == "cloudflare")
+            .map(|(_, order)| *order)
+            .expect("cloudflare must be on the board");
+        // 27 Dec 2026: Gemma 4 26B-A4B (AA 25.7, 256K) is cheaper per neuron than Qwen
+        // 3.8 27B (AA 20.1, 262K) by 4.4x on input and 10.7x on output, on the same
+        // 10,000-neuron free day. GLM 4.7 Flash sits between them.
+        assert_eq!(cf[0], "@cf/google/gemma-4-26b-a4b-it");
+        assert_eq!(cf[1], "@cf/zai-org/glm-4.7-flash");
+        assert!(cf.contains(&"@cf/qwen/qwen3.8-27b"));
     }
 
     #[test]
