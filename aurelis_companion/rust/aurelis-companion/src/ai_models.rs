@@ -56,22 +56,32 @@ pub const PREFERENCE: &[(&str, &[&str])] = &[
     // The television's defaults (AiEnrichmentConfig.defaultModelFor, 20 Dec 2026). Mistral was
     // removed from the app that day (owner); its list is no longer asked for. NIM's first
     // choice is Kimi K3.1 Pro (AA 43.2), the strongest free model there; MiniMax M3.1 Flash
-    // (AA 29.1) and Inkling 2 Small (AA 27.9) follow, then GLM 5.3 Flash (AA 25.9) and
-    // Qwen4 35B (AA 24.0, 1M context). All are free on NIM's developer tier; the order is
-    // strongest-first so a withdrawn model falls to the next one before the next check.
+    // (AA 29.1), Step 5 Preview (AA 28.5, 600B total / 27B active, 1M context, vision) and
+    // Inkling 2 Small (AA 27.9) follow, then GLM 5.3 Flash (AA 25.9). Qwen4 35B is gone: it
+    // left NIM's free list on 27 Dec 2026 (free-llm.com changelog), so it is no longer a free
+    // fallback and is not on the board. All the rest are free on NIM's developer tier; the
+    // order is strongest-first so a withdrawn model falls to the next one before the next check.
     ("nvidia", &[
         "moonshotai/kimi-k3.1-pro",
         "minimaxai/minimax-m3.1-flash",
+        "stepfun-ai/step-5-preview",
         "thinkingmachines/inkling-2-small",
         "z-ai/glm-5.3-flash",
-        "qwen/qwen4-35b-a3b",
     ]),
     ("cohere", &["command-a-03-2025"]),
-    // 27 Dec 2026: Gemma 4 26B-A4B (AA 25.7, 256K, vision, tool calling) is the best free
+    // 27 Dec 2026: Gemma 4 26B-A4B (AA 25.7, 256K) is the best free
     // Workers AI model: 9,091 neurons per M input and 27,273 per M output, against
     // Qwen 3.8 27B's 40,909/290,909 on the same 10,000-neuron free day. GLM 4.7 Flash
-    // (5,500/36,400) is second; Qwen stays third for its 262K context.
-    ("cloudflare", &["@cf/google/gemma-4-26b-a4b-it", "@cf/zai-org/glm-4.7-flash", "@cf/qwen/qwen3.8-27b"]),
+    // (5,500/36,400) is second and GLM 5.3 Flash (13,636/45,455, AA 25.9, 1M) third:
+    // Qwen costs about 3x the input and 6.4x the output neurons of GLM 5.3 Flash for a
+    // lower index, so it is last. 28 Dec 2026, from
+    // developers.cloudflare.com/workers-ai/platform/pricing.
+    ("cloudflare", &[
+        "@cf/google/gemma-4-26b-a4b-it",
+        "@cf/zai-org/glm-4.7-flash",
+        "@cf/zai-org/glm-5.3-flash",
+        "@cf/qwen/qwen3.8-27b",
+    ]),
 ];
 
 /// Providers whose model list nobody reads: Cohere's is not in the OpenAI shape, and
@@ -451,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_order_puts_kimi_first_and_keeps_the_stronger_free_models_before_qwen() {
+    fn nvidia_order_puts_kimi_first_and_drops_the_model_that_left_the_free_list() {
         let nvidia = PREFERENCE
             .iter()
             .find(|(provider, _)| *provider == "nvidia")
@@ -459,13 +469,18 @@ mod tests {
             .expect("nvidia must be on the board");
         assert_eq!(nvidia[0], "moonshotai/kimi-k3.1-pro");
         assert_eq!(nvidia[1], "minimaxai/minimax-m3.1-flash");
+        // 28 Dec 2026: Step 5 Preview (AA 28.5, 600B/27B, 1M, vision) is free on NIM's
+        // developer tier and sits between MiniMax (29.1) and Inkling 2 Small (27.9).
+        assert_eq!(nvidia[2], "stepfun-ai/step-5-preview");
         assert!(nvidia.contains(&"thinkingmachines/inkling-2-small"));
-        assert!(nvidia.contains(&"qwen/qwen4-35b-a3b"));
-        // Strength order, not catalogue order: Inkling 2 Small (AA 27.9) before GLM 5.3
-        // (AA 25.9), and GLM before Qwen4 35B (AA 24.0).
+        assert!(nvidia.contains(&"z-ai/glm-5.3-flash"));
+        // 27 Dec 2026: Qwen4 35B left NIM's free list, so it is not a free fallback.
+        assert!(!nvidia.contains(&"qwen/qwen4-35b-a3b"), "Qwen4 35B is no longer free on NIM");
+        // Strength order, not catalogue order: Step 5 (28.5) before Inkling (27.9), and
+        // Inkling before GLM 5.3 (25.9).
         let at = |model: &str| nvidia.iter().position(|m| *m == model).expect("model must be on the board");
+        assert!(at("stepfun-ai/step-5-preview") < at("thinkingmachines/inkling-2-small"));
         assert!(at("thinkingmachines/inkling-2-small") < at("z-ai/glm-5.3-flash"));
-        assert!(at("z-ai/glm-5.3-flash") < at("qwen/qwen4-35b-a3b"));
     }
 
     #[test]
@@ -480,7 +495,13 @@ mod tests {
         // 10,000-neuron free day. GLM 4.7 Flash sits between them.
         assert_eq!(cf[0], "@cf/google/gemma-4-26b-a4b-it");
         assert_eq!(cf[1], "@cf/zai-org/glm-4.7-flash");
-        assert!(cf.contains(&"@cf/qwen/qwen3.8-27b"));
+        // 28 Dec 2026: GLM 5.3 Flash costs 13,636/45,455 neurons per M against
+        // Qwen 3.8's 40,909/290,909 on the same 10,000-neuron day, and scores higher
+        // (25.9 against 20.1), so it sits between GLM 4.7 and Qwen.
+        assert_eq!(cf[2], "@cf/zai-org/glm-5.3-flash");
+        assert_eq!(cf[3], "@cf/qwen/qwen3.8-27b");
+        let at = |model: &str| cf.iter().position(|m| *m == model).expect("model must be on the board");
+        assert!(at("@cf/zai-org/glm-5.3-flash") < at("@cf/qwen/qwen3.8-27b"));
     }
 
     #[test]

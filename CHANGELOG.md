@@ -4,8 +4,17 @@ All notable changes to Aurelis Companion are documented here.
 
 ## [Unreleased]
 
+- **NVIDIA's board drops Qwen4 35B and adds Step 5 Preview.** Qwen4 35B left NIM's free list on
+  27 Dec, so it is no longer a free fallback. Step 5 Preview — 600B total / 27B active, 1M context,
+  vision, reasoning and tool calling — is free on the developer tier and scores 28.5, so it goes
+  third, between MiniMax M3.1 Flash (29.1) and Inkling 2 Small (27.9). The order is now Kimi K3.1
+  Pro (43.2), MiniMax (29.1), Step 5 (28.5), Inkling (27.9) and GLM 5.3 Flash (25.9).
+- **Cloudflare's board puts GLM 5.3 Flash ahead of Qwen 3.8.** On the same 10,000-neuron free day
+  GLM 5.3 Flash costs 13,636/45,455 neurons per M against Qwen 3.8's 40,909/290,909, and scores
+  25.9 against 20.1. Gemma 4 26B-A4B (9,091/27,273, 25.7) stays first and GLM 4.7 Flash
+  (5,500/36,400) second; Qwen is now last.
 - **Groq's default model is now `openai/gpt-oss-120b`, the production model, not `qwen/qwen3.8-27b`.** Both are free at 100 requests a day, but Groq labels Qwen a Preview model and may withdraw it. The board recommends gpt-oss first and keeps Qwen as the preview upgrade.
-- **Cloudflare's free default moves to Gemma 4 26B-A4B.** The board and the televisions ask for `@cf/google/gemma-4-26b-a4b-it` first, GLM 4.7 Flash second and Qwen 3.8 27B third. Gemma is 9,091/27,273 neurons per M tokens at AA 25.7 and 256K, against Qwen's 40,909/290,909 at 20.1 on the same 10,000-neuron free day; GLM 4.7 Flash (5,500/36,400) is the second choice.
+- **Cloudflare's free default moves to Gemma 4 26B-A4B.** The board and the televisions ask for `@cf/google/gemma-4-26b-a4b-it` first, GLM 4.7 Flash second, GLM 5.3 Flash third and Qwen 3.8 27B last. Gemma is 9,091/27,273 neurons per M tokens at AA 25.7 and 256K, against Qwen's 40,909/290,909 at 20.1 on the same 10,000-neuron free day; GLM 4.7 Flash (5,500/36,400) is the second choice and GLM 5.3 Flash (13,636/45,455, AA 25.9) the third.
 
 ## [0.2.26] - 2026-12-05
 
