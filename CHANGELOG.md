@@ -4,6 +4,10 @@ All notable changes to Aurelis Companion are documented here.
 
 ## [Unreleased]
 
+- **Cloudflare's board no longer offers GLM 5.3 Flash.** Its model page says the model needs the
+  Workers Paid plan or prepaid AI Gateway credits, so it is not a free fallback and must not be
+  recommended as one. The free board is now Gemma 4 26B-A4B, GLM 4.7 Flash and Qwen 3.8 27B, in
+  that order; the board test asserts GLM 5.3 Flash is absent.
 - **NVIDIA's board drops Qwen4 35B and adds Step 5 Preview.** Qwen4 35B left NIM's free list on
   27 Dec, so it is no longer a free fallback. Step 5 Preview — 600B total / 27B active, 1M context,
   vision, reasoning and tool calling — is free on the developer tier and scores 28.5, so it goes

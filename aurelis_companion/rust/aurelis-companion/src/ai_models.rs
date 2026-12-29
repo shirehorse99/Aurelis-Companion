@@ -72,14 +72,16 @@ pub const PREFERENCE: &[(&str, &[&str])] = &[
     // 27 Dec 2026: Gemma 4 26B-A4B (AA 25.7, 256K) is the best free
     // Workers AI model: 9,091 neurons per M input and 27,273 per M output, against
     // Qwen 3.8 27B's 40,909/290,909 on the same 10,000-neuron free day. GLM 4.7 Flash
-    // (5,500/36,400) is second and GLM 5.3 Flash (13,636/45,455, AA 25.9, 1M) third:
-    // Qwen costs about 3x the input and 6.4x the output neurons of GLM 5.3 Flash for a
-    // lower index, so it is last. 28 Dec 2026, from
-    // developers.cloudflare.com/workers-ai/platform/pricing.
+    // (5,500/36,400) is second, then Qwen 3.8 27B last: it costs several times more
+    // neurons per M for a lower index (20.1).
+    // 29 Dec 2026: GLM 5.3 Flash is deliberately not here. Cloudflare's own model page
+    // says it is not available through standard Workers Free billing — it needs the Workers
+    // Paid plan or prepaid AI Gateway credits — so recommending it would send a household
+    // from a free model straight to a billed one. See the changelog entry "Select models
+    // now require the Workers Paid plan".
     ("cloudflare", &[
         "@cf/google/gemma-4-26b-a4b-it",
         "@cf/zai-org/glm-4.7-flash",
-        "@cf/zai-org/glm-5.3-flash",
         "@cf/qwen/qwen3.8-27b",
     ]),
 ];
@@ -495,13 +497,14 @@ mod tests {
         // 10,000-neuron free day. GLM 4.7 Flash sits between them.
         assert_eq!(cf[0], "@cf/google/gemma-4-26b-a4b-it");
         assert_eq!(cf[1], "@cf/zai-org/glm-4.7-flash");
-        // 28 Dec 2026: GLM 5.3 Flash costs 13,636/45,455 neurons per M against
-        // Qwen 3.8's 40,909/290,909 on the same 10,000-neuron day, and scores higher
-        // (25.9 against 20.1), so it sits between GLM 4.7 and Qwen.
-        assert_eq!(cf[2], "@cf/zai-org/glm-5.3-flash");
-        assert_eq!(cf[3], "@cf/qwen/qwen3.8-27b");
+        // 29 Dec 2026: GLM 5.3 Flash is absent because Cloudflare's model page says
+        // it needs the Workers Paid plan or prepaid AI Gateway credits, so it is not a free
+        // fallback and must not be recommended as one.
+        assert_eq!(cf[2], "@cf/qwen/qwen3.8-27b");
+        assert_eq!(cf.len(), 3);
+        assert!(!cf.contains(&"@cf/zai-org/glm-5.3-flash"), "GLM 5.3 Flash is Workers Paid-only");
         let at = |model: &str| cf.iter().position(|m| *m == model).expect("model must be on the board");
-        assert!(at("@cf/zai-org/glm-5.3-flash") < at("@cf/qwen/qwen3.8-27b"));
+        assert!(at("@cf/zai-org/glm-4.7-flash") < at("@cf/qwen/qwen3.8-27b"));
     }
 
     #[test]
