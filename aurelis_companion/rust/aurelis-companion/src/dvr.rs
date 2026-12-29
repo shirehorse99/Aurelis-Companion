@@ -1,6 +1,5 @@
 //! Headless Household DVR: scheduled captures, metadata persistence, stream pump and range streaming.
 
-use crate::guide_store::describe_err;
 use crate::bundle_store::write_atomic;
 use crate::state::{AppState, WallClock};
 use axum::body::Body;
@@ -8,7 +7,6 @@ use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
-use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -104,6 +102,44 @@ pub struct RecordingEntry {
     /// through, and always for a download, whose breaks are taken out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advert_breaks: Option<crate::downloads::Marks>,
+}
+
+/// A programme's own times, without the minutes recorded either side: what is listed, or the whole
+/// booking when only that is known.
+fn own_times(start_ms: i64, end_ms: i64, programme_start_ms: Option<i64>, programme_end_ms: Option<i64>) -> (i64, i64) {
+    let from = programme_start_ms.unwrap_or(start_ms).max(start_ms);
+    let to = programme_end_ms.unwrap_or(end_ms).min(end_ms);
+    if from < to { (from, to) } else { (start_ms, end_ms) }
+}
+
+impl RecordingEntry {
+    fn own_times(&self) -> (i64, i64) {
+        own_times(self.scheduled_start_ms, self.scheduled_end_ms, self.programme_start_ms, self.programme_end_ms)
+    }
+
+    /// Whether this already records what is on `channel_id` between `from` and `to`: the only reason to
+    /// refuse a booking. A channel shows one thing at a time, so two bookings are the same programme when
+    /// at least half of the shorter one is shared. Anything less is the next programme: the minutes added
+    /// at each end, or two guides that put the join a little apart. Three episodes in a row lost the
+    /// middle one to its neighbours' extra minutes (Sky Documentaries, 29 Dec 2026).
+    fn is_same_airing(&self, channel_id: &str, (from, to): (i64, i64)) -> bool {
+        if self.channel_id != channel_id || self.download.is_some() || !matches!(self.status, RecordingStatus::Scheduled | RecordingStatus::Recording) {
+            return false;
+        }
+        let (start, end) = self.own_times();
+        let shared = end.min(to) - start.max(from);
+        shared > 0 && shared * 2 >= (end - start).min(to - from)
+    }
+}
+
+/// What a refusal begins with when the programme is being recorded here already. The televisions go by
+/// these words (`CompanionDvrClient.ALREADY_BOOKED`): anything else refused, they may record themselves.
+pub const ALREADY_BOOKED: &str = "already booked";
+
+fn already_booked(there: &RecordingEntry) -> String {
+    let by = there.scheduled_by_device.trim();
+    let by = if by.is_empty() { String::new() } else { format!(", by {by}") };
+    format!("{ALREADY_BOOKED}: the Companion has {} on {} at that time{by}", there.title, there.channel_name)
 }
 
 /// Conflict resolution strategy for overlapping recordings
@@ -466,6 +502,8 @@ pub struct DvrStore {
     /// Who has a recording's file open, and when it was last asked for.
     readers: Mutex<HashMap<String, (std::sync::Weak<()>, i64)>>,
     event_callback: Mutex<Option<RecordingEventCallback>>,
+    /// The streams being recorded now, each opened once however many recordings want it.
+    pub feeds: Arc<crate::live_feed::LiveFeeds>,
 }
 
 fn generate_id() -> String {
@@ -525,6 +563,7 @@ impl DvrStore {
             total_bytes: AtomicU64::new(total_bytes),
             readers: Mutex::new(HashMap::new()),
             event_callback: Mutex::new(None),
+            feeds: Default::default(),
         })
     }
 
@@ -591,20 +630,8 @@ impl DvrStore {
         let location = self.pick_place(0).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
         let mut lock = self.lock();
 
-        // Check for conflicting overlap on the same channel
-        for existing in lock.values() {
-            if existing.channel_id == req.channel_id
-                && existing.download.is_none()
-                && matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording)
-            {
-                let overlap = !(req.end_ms <= existing.scheduled_start_ms || req.start_ms >= existing.scheduled_end_ms);
-                if overlap {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        format!("channel '{}' is already scheduled during that time window", req.channel_name),
-                    ));
-                }
-            }
+        if let Some(there) = lock.values().find(|e| e.is_same_airing(&req.channel_id, own_times(req.start_ms, req.end_ms, req.programme_start_ms, req.programme_end_ms))) {
+            return Err((StatusCode::CONFLICT, already_booked(there)));
         }
 
         let id = generate_id();
@@ -686,26 +713,11 @@ impl DvrStore {
             return Err((StatusCode::BAD_REQUEST, "programme is already in the past".to_string()));
         }
 
-        // Apply padding
-        let padded_start = start_ms.saturating_sub(padding_before_ms);
-        let padded_end = end_ms.saturating_add(padding_after_ms);
-
-        // Check for conflicts
         // Chosen before the lock: describing the places reads the recordings too.
         let location = self.pick_place(0).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
         let mut lock = self.lock();
-        for existing in lock.values() {
-            if existing.channel_id == channel_id
-                && matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording)
-            {
-                let overlap = !(padded_end <= existing.scheduled_start_ms || padded_start >= existing.scheduled_end_ms);
-                if overlap {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        format!("channel '{}' is already scheduled during that time window", channel_name),
-                    ));
-                }
-            }
+        if let Some(there) = lock.values().find(|e| e.is_same_airing(channel_id, (start_ms, end_ms))) {
+            return Err((StatusCode::CONFLICT, already_booked(there)));
         }
 
         let id = generate_id();
@@ -824,19 +836,13 @@ impl DvrStore {
         Ok(())
     }
 
-    /// Check for conflicts with a proposed recording time
+    /// Bookings that already record the programme proposed (`is_same_airing`).
     pub fn check_conflicts(&self, req: &CheckConflictRequest) -> Vec<ConflictInfo> {
         let lock = self.lock();
-        let padded_start = req.start_ms.saturating_sub(req.padding_before_ms);
-        let padded_end = req.end_ms.saturating_add(req.padding_after_ms);
-        
         let mut conflicts = Vec::new();
         
         for existing in lock.values() {
-            if existing.channel_id != req.channel_id {
-                continue;
-            }
-            if existing.download.is_some() || !matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording) {
+            if !existing.is_same_airing(&req.channel_id, (req.start_ms, req.end_ms)) {
                 continue;
             }
             if let Some(exclude_id) = &req.exclude_recording_id {
@@ -845,32 +851,31 @@ impl DvrStore {
                 }
             }
             
-            let existing_padded_start = existing.scheduled_start_ms.saturating_sub(existing.padding_before_ms);
-            let existing_padded_end = existing.scheduled_end_ms.saturating_add(existing.padding_after_ms);
-            
-            let overlap_start = padded_start.max(existing_padded_start);
-            let overlap_end = padded_end.min(existing_padded_end);
+            // The programmes themselves: the minutes recorded either side may overlap, and are kept.
+            let (existing_start, existing_end) = existing.own_times();
+            let overlap_start = req.start_ms.max(existing_start);
+            let overlap_end = req.end_ms.min(existing_end);
             
             if overlap_start < overlap_end {
                 let overlap_duration = overlap_end - overlap_start;
                 
                 // Calculate suggested trim times
-                let suggested_trim_new_start = if overlap_start == padded_start {
+                let suggested_trim_new_start = if overlap_start == req.start_ms {
                     Some(overlap_end)
                 } else {
                     None
                 };
-                let suggested_trim_new_end = if overlap_end == padded_end {
+                let suggested_trim_new_end = if overlap_end == req.end_ms {
                     Some(overlap_start)
                 } else {
                     None
                 };
-                let suggested_trim_existing_start = if overlap_start == existing_padded_start {
+                let suggested_trim_existing_start = if overlap_start == existing_start {
                     Some(overlap_end)
                 } else {
                     None
                 };
-                let suggested_trim_existing_end = if overlap_end == existing_padded_end {
+                let suggested_trim_existing_end = if overlap_end == existing_end {
                     Some(overlap_start)
                 } else {
                     None
@@ -946,6 +951,8 @@ impl DvrStore {
                     entry.padding_after_ms = 0; // Remove padding since we're trimming
                     let _ = self.persist_locked(&lock);
                 }
+                // `schedule` takes the lock itself: held on to here, no recording could be reached again.
+                drop(lock);
                 // Now schedule the new one
                 self.schedule(req.new_recording.clone(), free_disk_mb)
             }
@@ -1779,23 +1786,8 @@ impl DvrStore {
         let location = self.pick_place(0).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
         let mut lock = self.lock();
         
-        // Check for conflicts
-        let padded_start = req.start_ms.saturating_sub(req.padding_before_ms.unwrap_or(DEFAULT_PADDING_BEFORE_MS));
-        let padded_end = req.end_ms.saturating_add(req.padding_after_ms.unwrap_or(DEFAULT_PADDING_AFTER_MS));
-        
-        for existing in lock.values() {
-            if existing.channel_id == req.channel_id
-                && existing.download.is_none()
-                && matches!(existing.status, RecordingStatus::Scheduled | RecordingStatus::Recording)
-            {
-                let overlap = !(padded_end <= existing.scheduled_start_ms || padded_start >= existing.scheduled_end_ms);
-                if overlap {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        format!("channel '{}' is already scheduled during that time window", req.channel_name),
-                    ));
-                }
-            }
+        if let Some(there) = lock.values().find(|e| e.is_same_airing(&req.channel_id, (req.start_ms, req.end_ms))) {
+            return Err((StatusCode::CONFLICT, already_booked(there)));
         }
 
         let id = generate_id();
@@ -2028,10 +2020,6 @@ fn expected_mb(from_ms: i64, to_ms: i64) -> u64 {
     ((to_ms - from_ms).max(0) * ESTIMATE_MB_PER_HOUR / 3_600_000) as u64
 }
 
-/// How long a connect may take, and how long a live stream may go silent, before the capture
-/// treats it as dropped and reconnects.
-const CAPTURE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const CAPTURE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Waits between reconnects (the last repeats) so a dead provider is not hammered.
 const CAPTURE_RETRY_WAITS_S: &[u64] = &[5, 15, 30, 60];
 /// More time than this missing in drops marks the recording Partial rather than Finished.
@@ -2043,7 +2031,8 @@ const CAPTURE_GAP_PARTIAL_MS: i64 = 60_000;
 /// timeout cut every recording 15 s in (25 Nov 2026: two Channel 4 recordings, 7 MB each, both
 /// "Partial: stream disconnected"). Instead a silent stream counts as dropped, and a drop is
 /// reconnected and appended to the same file until the end, as an MPEG-TS stream allows. One that
-/// was `cut` off by a restart is a drop like any other.
+/// was `cut` off by a restart is a drop like any other. Recordings of the same stream share one
+/// connection (`live_feed.rs`): the extra minutes of two in a row are recorded at the same time.
 async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option<CutOff>) {
     state.dvr.update_status(&entry.id, RecordingStatus::Recording, None, None);
 
@@ -2065,19 +2054,6 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option
         }
     };
 
-    let client = match reqwest::Client::builder()
-        .connect_timeout(CAPTURE_CONNECT_TIMEOUT)
-        .read_timeout(CAPTURE_IDLE_TIMEOUT)
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let status = if already > 0 { RecordingStatus::Partial } else { RecordingStatus::Failed };
-            state.dvr.finish_recording(&entry.id, status, already, Some(format!("HTTP client error: {e}")));
-            return;
-        }
-    };
-
     let mut writer = tokio::io::BufWriter::new(file);
     let mut written = already;
     let mut last_progress = tokio::time::Instant::now();
@@ -2095,12 +2071,11 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option
             fatal = Some("cancelled".into());
             break;
         }
-        let attempt_error = match client.get(&entry.stream_url).send().await {
-            Ok(r) if r.status().is_success() => {
+        let attempt_error = match state.dvr.feeds.open(&entry.stream_url).await {
+            Ok(mut stream) => {
                 if let Some(at) = dropped_at.take() {
                     gap_ms += state.wall_ms() - at;
                 }
-                let mut stream = r.bytes_stream();
                 let mut error = None;
                 while let Some(chunk_res) = stream.next().await {
                     if state.wall_ms() >= entry.scheduled_end_ms {
@@ -2157,7 +2132,7 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option
                             }
                         }
                         Err(e) => {
-                            error = Some(format!("stream dropped: {}", describe_err(e)));
+                            error = Some(e);
                             break;
                         }
                     }
@@ -2166,16 +2141,11 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option
             }
             // A refusal of the first connection is final (wrong URL, no subscription); later
             // it is usually the provider's connection limit, so keep trying until the end.
-            Ok(r) if written == 0 && drops == 0 => {
-                fatal = Some(stream_refusal(r.status()));
+            Err(why) if written == 0 && drops == 0 => {
+                fatal = Some(why);
                 break;
             }
-            Ok(r) => stream_refusal(r.status()),
-            Err(e) if written == 0 && drops == 0 => {
-                fatal = Some(format!("stream connection failed: {}", describe_err(e)));
-                break;
-            }
-            Err(e) => format!("stream connection failed: {}", describe_err(e)),
+            Err(why) => why,
         };
         drops += 1;
         eprintln!("dvr {}: {attempt_error}; reconnecting (drop {drops})", entry.id);
@@ -3166,6 +3136,130 @@ mod tests {
         assert!(ran_ms >= 23_000 && done.bytes_written > 0, "ran {ran_ms} ms, {} bytes", done.bytes_written);
         assert!(done.failure_reason.as_deref().is_some_and(|r| r.starts_with("1 stream drop")), "{:?}", done.failure_reason);
     }
+
+    /// A booking as a television makes it: the programme's own times, and the minutes either side.
+    fn booking(title: &str, from_min: i64, to_min: i64, before: i64, after: i64, own_times: bool) -> ScheduleRequest {
+        let mut r = later_request(title);
+        (r.start_ms, r.end_ms) = ((from_min - before) * 60_000, (to_min + after) * 60_000);
+        r.programme_start_ms = own_times.then_some(from_min * 60_000);
+        r.programme_end_ms = own_times.then_some(to_min * 60_000);
+        r
+    }
+
+    /// 29 Dec 2026: episodes at 21:00, 22:00 and 23:00, a minute early and ten late, and the one booked
+    /// last was refused because of its neighbours' extra minutes.
+    #[test]
+    fn programmes_in_a_row_are_all_booked_in_any_order() {
+        let day = [("One", 6000), ("Two", 6060), ("Three", 6120)];
+        for own_times in [true, false] {
+            for order in [[0, 2, 1], [0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+                let tmp = temp_dir();
+                let store = test_store(&tmp.0);
+                for i in order {
+                    let (title, at) = day[i];
+                    let made = store.schedule(booking(title, at, at + 60, 1, 10, own_times), 100_000);
+                    assert!(made.is_ok(), "{title}, own times {own_times}, order {order:?}: {made:?}");
+                }
+                assert_eq!(store.list().len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_neighbour_is_not_the_same_programme_and_a_second_booking_of_one_is() {
+        let tmp = temp_dir();
+        let store = test_store(&tmp.0);
+        store.schedule(booking("The Film", 6000, 6060, 1, 10, true), 100_000).unwrap();
+        // The same from another television, with other minutes, or from a guide a little out.
+        for again in [booking("The Film", 6000, 6060, 5, 30, true), booking("The Film", 6000, 6060, 0, 0, false), booking("New: The Film", 6005, 6065, 1, 10, true)] {
+            let (code, why) = store.schedule(again, 100_000).unwrap_err();
+            assert_eq!(code, StatusCode::CONFLICT);
+            assert!(why.starts_with(ALREADY_BOOKED) && why.contains("The Film"), "{why}");
+        }
+        // Ten minutes of weather with ten minutes added, and one whose guide starts it four minutes early.
+        store.schedule(booking("Weather", 6060, 6070, 1, 10, true), 100_000).unwrap();
+        store.schedule(booking("The News", 6066, 6096, 1, 10, true), 100_000).unwrap();
+        // Asking first gives the same answer as booking.
+        let ask = |from: i64, to: i64| store.check_conflicts(&CheckConflictRequest {
+            channel_id: later_request("x").channel_id, start_ms: from * 60_000, end_ms: to * 60_000,
+            padding_before_ms: 60_000, padding_after_ms: 600_000, exclude_recording_id: None,
+        }).len();
+        assert_eq!((ask(6000, 6060), ask(6096, 6126)), (1, 0));
+    }
+
+    /// Every way of booking goes by the one rule, or the next way added brings the fault back.
+    #[test]
+    fn only_one_rule_refuses_a_booking() {
+        let source = include_str!("dvr.rs").split("mod tests {").next().unwrap();
+        assert_eq!(source.matches("is_same_airing(").count(), 5, "the rule, three ways to book and one to ask");
+        assert!(!source.contains("let overlap = "), "a booking is refused by is_same_airing only");
+    }
+
+    #[test]
+    fn shortening_a_booking_for_a_new_one_leaves_the_store_usable() {
+        let tmp = temp_dir();
+        let store = test_store(&tmp.0);
+        store.schedule(booking("Long", 6000, 6120, 0, 0, true), 100_000).unwrap();
+        let new_recording = booking("Within", 6030, 6060, 0, 0, true);
+        let conflict_info = store.check_conflicts(&CheckConflictRequest {
+            channel_id: new_recording.channel_id.clone(), start_ms: new_recording.start_ms, end_ms: new_recording.end_ms,
+            padding_before_ms: 0, padding_after_ms: 0, exclude_recording_id: None,
+        }).remove(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let there = store.clone();
+        std::thread::spawn(move || {
+            let req = ResolveConflictRequest { conflict_info, strategy: ConflictStrategy::TrimExisting, new_recording };
+            let _ = tx.send(there.resolve_conflict(&req, 100_000).map(|e| e.title));
+        });
+        let made = rx.recv_timeout(Duration::from_secs(10)).expect("waiting for itself");
+        assert_eq!(made.unwrap(), "Within");
+        assert_eq!(store.list().len(), 2);
+    }
+
+    /// Two in a row on a provider that allows one connection: both are whole, and it is asked once.
+    #[tokio::test]
+    async fn extra_minutes_that_overlap_are_recorded_twice_from_one_connection() {
+        use crate::state::{test_config, test_state};
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = asked.clone();
+        let app = axum::Router::new().route("/live.ts", axum::routing::get(move || {
+            let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if !first { return Err(StatusCode::FORBIDDEN); }
+                Ok(axum::body::Body::from_stream(futures_util::stream::unfold((), |_| async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![0x47u8; 188])), ()))
+                })))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/live.ts", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = temp_dir();
+        let mut config = test_config();
+        config.data_dir = dir.0.clone();
+        let state = Arc::new(test_state(config));
+        let now = state.wall_ms();
+        let book = |title: &str, from: i64, to: i64, own: (i64, i64)| {
+            let mut r = later_request(title);
+            (r.start_ms, r.end_ms, r.stream_url) = (now + from, now + to, url.clone());
+            (r.programme_start_ms, r.programme_end_ms) = (Some(now + own.0), Some(now + own.1));
+            state.dvr.schedule(r, 100_000).unwrap()
+        };
+        let one = book("One", 0, 6_000, (0, 5_000));
+        let two = book("Two", 1_000, 8_000, (5_000, 8_000));
+        let first = tokio::spawn(capture_stream(state.clone(), one.clone(), None));
+        // The second begins once the first is receiving, however long a busy computer takes over that.
+        while !state.dvr.feeds.has_open(&url) { tokio::time::sleep(Duration::from_millis(10)).await; }
+        capture_stream(state.clone(), two.clone(), None).await;
+        first.await.unwrap();
+        for id in [&one.id, &two.id] {
+            let done = state.dvr.get(id).unwrap();
+            assert_eq!((done.status, done.failure_reason.as_deref()), (RecordingStatus::Finished, None), "{}", done.title);
+            assert!(done.bytes_written > 0);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
 }
 
 /// A provider's refusal in words a viewer can read: "the provider refused the stream (HTTP 454)",
@@ -3183,4 +3277,3 @@ fn a_refusal_reads_plainly() {
     assert_eq!(stream_refusal(reqwest::StatusCode::from_u16(454).unwrap()), "the provider refused the stream (HTTP 454)");
     assert_eq!(stream_refusal(reqwest::StatusCode::NOT_FOUND), "the provider refused the stream (HTTP 404 Not Found)");
 }
-

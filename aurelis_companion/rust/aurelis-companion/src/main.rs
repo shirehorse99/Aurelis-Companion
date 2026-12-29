@@ -19,6 +19,7 @@ mod circuit_breaker;
 mod config;
 mod downloads;
 mod dvr;
+mod live_feed;
 mod glm_jwt;
 mod guide_parse;
 mod guide_store;

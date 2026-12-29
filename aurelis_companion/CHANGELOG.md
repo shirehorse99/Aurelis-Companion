@@ -2,10 +2,18 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
-## [Unreleased]
+## 0.2.74 — 29 Dec 2026
 
-- **Groq's default model is now `openai/gpt-oss-120b`, the production model, not `qwen/qwen3.8-27b`.** Both are free at 100 requests a day, but Groq labels Qwen a Preview model and may withdraw it. The board recommends gpt-oss first and keeps Qwen as the preview upgrade.
-- **Cloudflare's free default moves to Gemma 4 26B-A4B.** The board and the televisions ask for `@cf/google/gemma-4-26b-a4b-it` first, GLM 4.7 Flash second and Qwen 3.8 27B third. Gemma is 9,091/27,273 neurons per M tokens at AA 25.7 and 256K, against Qwen's 40,909/290,909 at 20.1 on the same 10,000-neuron free day; GLM 4.7 Flash (5,500/36,400) is the second choice.
+- **Programmes that follow one another on a channel are all recorded.** The minutes added before and after each programme made neighbours overlap,
+  and the Companion refused the one in the middle: the second of three episodes on Sky Documentaries was never booked. Only a booking of the same
+  programme is refused now, and it says which one it is.
+- **Recordings that overlap on one channel share one connection to the provider**, so the extra minutes do not take a second one from the household.
+- **Televisions can find one another's recordings again.** Each says where it shares them, sealed so that only the household's televisions can read
+  it, and the Companion passes that on. This needs the television app of the same day.
+- Choosing what to do about a clash on the Companion's page no longer hangs.
+- **Groq's default model is now `openai/gpt-oss-120b`**, a production model. Qwen 3.8 27B is free on the same terms, but Groq calls it a preview and may
+  withdraw it, so it stays on the board as an extra.
+- **Cloudflare's free default is Gemma 4 26B-A4B**, then GLM 4.7 Flash, then Qwen 3.8 27B: Gemma scores higher and uses far less of the day's free allowance.
 
 ## 0.2.73 — 26 Dec 2026
 

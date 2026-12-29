@@ -370,10 +370,12 @@ async fn borrow(state: &Arc<AppState>, entry: &RecordingEntry) -> Result<(usize,
     Err(format!("waiting for a free connection ({})", if busy.is_empty() { "all in use".into() } else { busy.join(", ") }))
 }
 
-/// What is being recorded, or is about to be, over the same provider's lines.
+/// What is being recorded, or is about to be, over the same provider's lines: one for each line, since
+/// recordings of the same stream share theirs.
 fn recordings_on(state: &Arc<AppState>, source: &Source) -> Vec<String> {
     let Some(host) = source.urls.first().and_then(|u| host_of(u)) else { return Vec::new() };
     let now = state.wall_ms();
+    let mut lines = std::collections::HashSet::new();
     state.dvr.list().into_iter()
         .filter(|e| e.download.is_none() && match e.status {
             RecordingStatus::Recording => true,
@@ -381,6 +383,7 @@ fn recordings_on(state: &Arc<AppState>, source: &Source) -> Vec<String> {
             _ => false,
         })
         .filter(|e| host_of(&e.stream_url).as_deref() == Some(host.as_str()))
+        .filter(|e| lines.insert(e.stream_url.clone()))
         .map(|e| format!("recording {}", e.title))
         .collect()
 }

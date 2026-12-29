@@ -8,6 +8,11 @@
 //! holds when that has changed, and is answered with what somebody has asked to be deleted. No login
 //! and no address of a file ever reaches the Companion. A request waits here, over a restart too,
 //! until that television is next on, and can be taken back until then.
+//!
+//! Each television also says where the others can read its recordings, in a note sealed by the household.
+//! The note is handed to the other televisions as it came: not opened, not shown and never written down.
+//! They used to hear it from one another, and stopped when the Companion took over the household's
+//! settings, so each forgot where the others were within a day (29 Dec 2026).
 use crate::{auth::Session, bundle_store::write_atomic, state::AppState};
 use axum::{body::Bytes, extract::State, http::StatusCode, response::Response, Extension};
 use serde::{Deserialize, Serialize};
@@ -22,6 +27,9 @@ const MAX_BOXES: usize = 16;
 const MAX_ROWS: usize = 1_000;
 /// A television not heard from for this long has gone for good, and its list with it.
 const FORGET_AFTER_MS: i64 = 60 * 86_400_000;
+/// As long as a television believes one it has heard (`DvrOptions.HOUSEHOLD_SHARE_TTL_MS`).
+const SHARE_LASTS_MS: i64 = 86_400_000;
+const MAX_SHARE: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -68,6 +76,9 @@ pub struct Television {
     /// What it could not delete, and why.
     #[serde(default)]
     pub refused: BTreeMap<String, String>,
+    /// Where it shares its recordings, sealed by the household.
+    #[serde(skip)]
+    share: Option<String>,
 }
 
 type Book = BTreeMap<String, Television>;
@@ -86,6 +97,9 @@ struct Report {
     /// What it was asked to delete and could not, with the reason.
     #[serde(default)]
     refused: BTreeMap<String, String>,
+    /// Absent when it has nothing new to say of it; one that has stopped sharing says so inside the note.
+    #[serde(default)]
+    share: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -95,6 +109,8 @@ struct Answer {
     delete: Vec<String>,
     /// What to put in the activity list.
     news: Vec<String>,
+    /// The other televisions' sealed notes.
+    shares: Vec<String>,
 }
 
 fn is_id(id: &str) -> bool {
@@ -122,6 +138,17 @@ fn clean(mut row: Row) -> Option<Row> {
 }
 
 fn take_in(book: &mut Book, report: Report, now: i64) -> Answer {
+    let asker = report.id.clone();
+    let mut answer = take_in_list(book, report, now);
+    answer.shares = book
+        .iter()
+        .filter(|(id, tv)| **id != asker && now - tv.seen_ms < SHARE_LASTS_MS)
+        .filter_map(|(_, tv)| tv.share.clone())
+        .collect();
+    answer
+}
+
+fn take_in_list(book: &mut Book, report: Report, now: i64) -> Answer {
     book.retain(|id, tv| *id == report.id || now - tv.seen_ms < FORGET_AFTER_MS);
     while book.len() >= MAX_BOXES && !book.contains_key(&report.id) {
         let Some(oldest) = book.iter().min_by_key(|(_, tv)| tv.seen_ms).map(|(id, _)| id.clone()) else { break };
@@ -131,6 +158,9 @@ fn take_in(book: &mut Book, report: Report, now: i64) -> Answer {
     let tv = book.entry(report.id).or_default();
     tv.name = report.name;
     tv.seen_ms = now;
+    if let Some(note) = report.share.filter(|n| (1..=MAX_SHARE).contains(&n.len()) && n.is_ascii()) {
+        tv.share = Some(note);
+    }
     let mut answer = Answer::default();
     for (id, why) in report.refused {
         if tv.asked.remove(&id).is_some() {
@@ -279,7 +309,7 @@ pub async fn report_route(State(state): State<Arc<AppState>>, Extension(session)
     }
     let answer = state.box_recordings.report(report, state.wall_ms());
     answer.news.iter().for_each(|line| state.push_job(line));
-    session.sealed_json(StatusCode::OK, &json!({ "list": answer.list, "delete": answer.delete }))
+    session.sealed_json(StatusCode::OK, &json!({ "list": answer.list, "delete": answer.delete, "shares": answer.shares }))
 }
 
 /// One television asking for a recording another one keeps to be deleted.
@@ -307,6 +337,7 @@ pub fn sample(name: &str, seen_ms: i64, rows: serde_json::Value, asked: &[&str],
         more: 0,
         asked: asked.iter().map(|id| (id.to_string(), seen_ms)).collect(),
         refused: refused.iter().map(|(id, why)| (id.to_string(), why.to_string())).collect(),
+        share: None,
     }
 }
 
@@ -322,6 +353,24 @@ mod tests {
 
     fn says(tv: &str, signature: &str, rows: Option<serde_json::Value>) -> Report {
         serde_json::from_value(json!({ "box": tv, "name": tv.to_uppercase(), "signature": signature, "rows": rows })).unwrap()
+    }
+
+    #[test]
+    fn each_television_is_told_where_the_others_share_theirs() {
+        let d = TempDir::new();
+        let b = BoxRecordings::open(&d.0);
+        let with = |tv: &str, note: Option<&str>| Report { share: note.map(str::to_string), ..says(tv, "s", Some(json!([row(tv, "box")]))) };
+        assert!(b.report(with("attic", Some("sealed-attic")), NOW).shares.is_empty(), "never its own");
+        assert_eq!(b.report(with("den", Some("sealed-den")), NOW).shares, ["sealed-attic"]);
+        assert_eq!(b.report(says("attic", "s", None), NOW + 1).shares, ["sealed-den"], "told when nothing else has changed");
+        assert_eq!(b.report(says("den", "other", None), NOW + 2).shares, ["sealed-attic"], "one that says nothing new keeps its note");
+        assert_eq!(b.report(with("den", Some("moved")), NOW + 3).shares, ["sealed-attic"]);
+        assert_eq!(b.report(says("attic", "s", None), NOW + 4).shares, ["moved"]);
+        b.report(with("den", Some(&"x".repeat(MAX_SHARE + 1))), NOW + 5);
+        assert_eq!(b.report(says("attic", "s", None), NOW + 6).shares, ["moved"], "one that is too long is not taken");
+        assert!(b.report(says("attic", "s", None), NOW + 6 + SHARE_LASTS_MS).shares.is_empty(), "one not heard from for a day has gone");
+        let kept = std::fs::read_to_string(d.0.join(FILE)).unwrap();
+        assert!(!kept.contains("moved") && !kept.contains("sealed"), "written down: {kept}");
     }
 
     #[test]
