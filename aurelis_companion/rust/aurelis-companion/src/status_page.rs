@@ -1192,7 +1192,7 @@ mod tests {
             padding_before_ms: 0,
             padding_after_ms: 0,
             programme_start_ms: None,
-            programme_end_ms: None,
+            programme_end_ms: None, sources: Vec::new(),
         }, 100_000).unwrap();
         let html = render(&state.page_view(), true);
         assert!(html.contains("action=\"ui/dvr_delete\"") && html.contains("Cancel this scheduled recording?"));

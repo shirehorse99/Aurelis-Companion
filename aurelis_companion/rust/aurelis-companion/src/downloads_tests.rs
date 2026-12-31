@@ -292,7 +292,7 @@ async fn a_recording_that_is_due_comes_first() {
     house.state.dvr.schedule(ScheduleRequest {
         channel_id: "bbc2".into(), channel_name: "BBC Two".into(), title: "Uncanny".into(), description: None,
         stream_url: format!("{}/live.ts", p.host), start_ms: now + 60_000, end_ms: now + 3_600_000, device_name: "tv".into(),
-        epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, padding_before_ms: 0, padding_after_ms: 0,
+        epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(), padding_before_ms: 0, padding_after_ms: 0,
     }, 100_000).unwrap();
     let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
     step(&house.state).await;

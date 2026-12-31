@@ -1,30 +1,82 @@
-//! One connection to the provider for every recording of the same stream.
+//! One connection to the provider for everything that is done here with the same stream.
 //!
-//! Programmes that follow each other on a channel are recorded with a few extra minutes at each end, so
-//! two recordings of one channel run side by side for those minutes. A connection each would be one more
-//! than many accounts allow, and a recording whose first connection is refused is over before it starts.
-//! The first recording opens the stream, the next one joins it, and it stays open until the last has left.
+//! Two recordings of one channel run side by side for the extra minutes each has at its ends, and a
+//! television may be watching the channel as well. A connection each would be more than many accounts
+//! allow, and the one that is refused is a recording lost (Sky Documentaries, 30 Dec 2026: "why isnt the
+//! same stream being used if on the same channel - no need for second connection"). So recordings and
+//! the relay the televisions watch through both come here for a stream: the first one opens it, the next
+//! joins it, and it stays open until the last has left. What is being recorded is also said here
+//! ([`LiveFeeds::recording`]), so that a television playing it straight from the provider can be asked to
+//! come through as well (`tuner.rs`).
 
 use axum::body::Bytes;
 use futures_util::StreamExt;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Notify};
 
 /// How long a connect may take, and how long a live stream may go silent, before it counts as dropped.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A television waits for its picture on the same connect, and goes elsewhere when it fails.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
-/// What one recording may be behind the stream, in pieces as they came.
+/// What one of them may be behind the stream, in pieces as they came.
 const BEHIND: usize = 256;
-/// A recording that takes nothing for this long (its disk has stopped) is let go of, so that it cannot
-/// hold up another recording of the same channel. It sees a drop, and reconnects like after any other.
+/// One that takes nothing for this long (its disk has stopped) is let go of, so that it cannot hold up
+/// the others. It sees a drop, and reconnects like after any other.
 const STUCK: Duration = Duration::from_secs(10);
+/// How long leaving waits for the provider's connection to be closed.
+const CLOSES_WITHIN: Duration = Duration::from_secs(2);
 /// The length of a packet of an MPEG transport stream, and the byte each one starts with.
 const PACKET: usize = 188;
 const SYNC: u8 = 0x47;
+/// What a provider is told is asking when the television that made the booking did not say: some answer
+/// only players they know, and the relay has always given this one.
+const USER_AGENT: &str = "VLC/3.0.18 LibVLC/3.0.18";
 
 type Piece = Result<Bytes, String>;
+
+/// The stream an address is of. An Xtream provider gives one stream under `/live/user/pass/7.ts` and
+/// `/user/pass/7`, and two televisions may have read the two from different lists.
+pub fn stream_of(url: &str) -> String {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let parts: Vec<&str> = path.strip_prefix("live/").unwrap_or(path).split('/').collect();
+    let number = parts.last().map(|n| n.strip_suffix(".ts").unwrap_or(n)).unwrap_or_default();
+    if parts.len() == 3 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("{}://{}/{}/{}/{number}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), parts[0], parts[1]);
+    }
+    url.to_string()
+}
+
+/// Whose connections an address uses: the provider's host, and the login where the address shows one.
+fn account_of(url: &str) -> (String, Option<String>) {
+    let stream = stream_of(url);
+    let host = crate::stream_relay::host_of(&stream);
+    let path = stream.split_once("://").map_or("", |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
+    let user = match path.split('/').collect::<Vec<_>>()[..] {
+        [user, _, number] if number.bytes().all(|b| b.is_ascii_digit()) => Some(user.to_string()),
+        // From its archive: /timeshift/user/pass/120/2026-12-30:21-00/7.ts
+        ["timeshift", user, _, _, _, _] => Some(user.to_string()),
+        _ => None,
+    };
+    (host, user)
+}
+
+/// Whether two addresses use one account's connections. Two of one provider whose logins cannot be told
+/// count as one: a connection thought to be free that is not costs somebody their picture.
+pub fn same_account(a: &str, b: &str) -> bool {
+    let ((host, user), (other_host, other_user)) = (account_of(a), account_of(b));
+    !host.is_empty() && host == other_host && (user == other_user || user.is_none() || other_user.is_none())
+}
+
+/// Whether two addresses are certain to use one account's connections: the login is in one of them, or it is a
+/// box at home, which has none. A website that only hosts streams, for anybody, is nobody's account.
+pub fn certainly_same_account(a: &str, b: &str) -> bool {
+    let shows_whose = |url: &str| account_of(url).1.is_some() || crate::stream_relay::at_home(&account_of(url).0);
+    same_account(a, b) && (shows_whose(a) || shows_whose(b))
+}
 
 #[derive(Default)]
 pub struct LiveFeeds {
@@ -35,11 +87,23 @@ pub struct LiveFeeds {
 
 #[derive(Default)]
 struct Inner {
-    /// Who is being sent each stream that is open, by its address.
-    open: HashMap<String, Vec<Listener>>,
-    /// Held while an address is being connected to, so that two recordings do not both do it.
+    /// What is open, by its stream.
+    open: HashMap<String, Feed>,
+    /// Held while a stream is being connected to, so that two do not both do it.
     connecting: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// What is being recorded, connected or not.
+    recording: BTreeMap<u64, Recorded>,
     next: u64,
+}
+
+struct Feed {
+    listeners: Vec<Listener>,
+    content_type: Arc<str>,
+    /// Told when one leaves, so that the last one's leaving closes the connection there and then: a
+    /// television goes to the provider itself next, and a slow channel sends a piece every ten seconds.
+    left: Arc<Notify>,
+    /// True once the provider's connection is closed.
+    closed: watch::Receiver<bool>,
 }
 
 struct Listener {
@@ -49,15 +113,54 @@ struct Listener {
     begun: bool,
 }
 
-/// One recording's share of a stream. Dropping it leaves the stream.
+/// Something being recorded, and the address it is being recorded from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recorded {
+    pub title: String,
+    pub url: String,
+}
+
+/// Says that a stream is being recorded, for as long as it is held.
+pub struct Recording {
+    feeds: Arc<LiveFeeds>,
+    number: u64,
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.feeds.lock().recording.remove(&self.number);
+    }
+}
+
+/// One share of a stream. Dropping it leaves the stream.
 pub struct Share {
+    feeds: Arc<LiveFeeds>,
+    stream: String,
+    number: u64,
     rx: mpsc::Receiver<Piece>,
+    closed: watch::Receiver<bool>,
+    /// What the provider says it is sending.
+    pub content_type: Arc<str>,
 }
 
 impl Share {
     /// The next piece, an error when the stream has dropped, or nothing once it is over.
     pub async fn next(&mut self) -> Option<Piece> {
         self.rx.recv().await
+    }
+
+    /// Leaves, and returns once the provider's connection is closed, or at once when others still have it.
+    pub async fn leave(self) {
+        let mut closed = self.closed.clone();
+        if self.feeds.leave(&self.stream, self.number) {
+            let _ = tokio::time::timeout(CLOSES_WITHIN, closed.wait_for(|closed| *closed)).await;
+        }
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.feeds.leave(&self.stream, self.number);
     }
 }
 
@@ -66,14 +169,15 @@ impl LiveFeeds {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Joins the stream if a recording has it open already, and opens it if not. The error is why not,
-    /// in words that can be shown.
-    pub async fn open(self: &Arc<Self>, url: &str) -> Result<Share, String> {
-        let gate = self.lock().connecting.entry(url.to_string()).or_default().clone();
+    /// Joins the stream if it is open here already, and opens it if not. The error is why not, in words
+    /// that can be shown.
+    pub async fn open(self: &Arc<Self>, url: &str, headers: &BTreeMap<String, String>) -> Result<Share, String> {
+        let stream = stream_of(url);
+        let gate = self.lock().connecting.entry(stream.clone()).or_default().clone();
         let turn = gate.lock().await;
-        let answer = match self.join(url) {
+        let answer = match self.join(&stream) {
             Some(share) => Ok(share),
-            None => self.connect(url).await,
+            None => self.connect(url, stream, headers).await,
         };
         drop(turn);
         drop(gate);
@@ -82,17 +186,30 @@ impl LiveFeeds {
         answer
     }
 
-    fn join(&self, url: &str) -> Option<Share> {
+    fn join(self: &Arc<Self>, stream: &str) -> Option<Share> {
         let mut inner = self.lock();
         inner.next += 1;
         let number = inner.next;
-        let listeners = inner.open.get_mut(url)?;
+        let feed = inner.open.get_mut(stream)?;
         let (tx, rx) = mpsc::channel(BEHIND);
-        listeners.push(Listener { number, tx, begun: false });
-        Some(Share { rx })
+        feed.listeners.push(Listener { number, tx, begun: false });
+        Some(Share { feeds: self.clone(), stream: stream.to_string(), number, rx, closed: feed.closed.clone(), content_type: feed.content_type.clone() })
     }
 
-    fn client(&self) -> Result<reqwest::Client, String> {
+    /// Whether that was the last one, whose leaving closes the connection.
+    fn leave(&self, stream: &str, number: u64) -> bool {
+        let mut inner = self.lock();
+        let Some(feed) = inner.open.get_mut(stream) else { return false };
+        let before = feed.listeners.len();
+        feed.listeners.retain(|l| l.number != number);
+        if feed.listeners.len() == before {
+            return false;
+        }
+        feed.left.notify_one();
+        feed.listeners.is_empty()
+    }
+
+    pub fn client(&self) -> Result<reqwest::Client, String> {
         if let Some(built) = self.client.get() {
             return Ok(built.clone());
         }
@@ -105,35 +222,78 @@ impl LiveFeeds {
         Ok(self.client.get_or_init(|| built).clone())
     }
 
-    /// Whether a recording has this stream open.
-    #[cfg(test)]
+    /// Whether this stream is open here, for whatever reason: joining it asks the provider nothing.
     pub fn has_open(&self, url: &str) -> bool {
-        self.lock().open.contains_key(url)
+        self.lock().open.contains_key(&stream_of(url))
     }
 
-    async fn connect(self: &Arc<Self>, url: &str) -> Result<Share, String> {
-        let response = self.client()?.get(url).send().await
-            .map_err(|e| format!("stream connection failed: {}", crate::guide_store::describe_err(e)))?;
+    /// Says that `url` is being recorded from now until what is returned is dropped.
+    pub fn recording(self: &Arc<Self>, url: &str, title: &str) -> Recording {
+        let mut inner = self.lock();
+        inner.next += 1;
+        let number = inner.next;
+        inner.recording.insert(number, Recorded { title: title.to_string(), url: url.to_string() });
+        Recording { feeds: self.clone(), number }
+    }
+
+    pub fn is_recorded(&self, url: &str) -> bool {
+        let stream = stream_of(url);
+        self.lock().recording.values().any(|r| stream_of(&r.url) == stream)
+    }
+
+    /// What is being recorded over the same account as `url`: one for each connection, since recordings
+    /// of the same stream share theirs.
+    pub fn recorded_on_account_of(&self, url: &str) -> Vec<Recorded> {
+        let mut lines: Vec<Recorded> = Vec::new();
+        for r in self.lock().recording.values().filter(|r| same_account(&r.url, url)) {
+            if !lines.iter().any(|l| stream_of(&l.url) == stream_of(&r.url)) {
+                lines.push(r.clone());
+            }
+        }
+        lines
+    }
+
+    async fn connect(self: &Arc<Self>, url: &str, stream: String, headers: &BTreeMap<String, String>) -> Result<Share, String> {
+        let mut request = self.client()?.get(url).header("Accept", "*/*");
+        if !headers.keys().any(|name| name.eq_ignore_ascii_case("user-agent")) {
+            request = request.header("User-Agent", USER_AGENT);
+        }
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let response = request.send().await
+            .map_err(|e| format!("the provider could not be reached: {}", crate::guide_store::describe_err(e)))?;
         if !response.status().is_success() {
             return Err(crate::dvr::stream_refusal(response.status()));
         }
-        self.lock().open.insert(url.to_string(), Vec::new());
-        let share = self.join(url).ok_or("the stream closed as it opened")?;
-        tokio::spawn(self.clone().pass_on(url.to_string(), response));
+        let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().into();
+        let (left, (closing, closed)) = (Arc::new(Notify::new()), watch::channel(false));
+        self.lock().open.insert(stream.clone(), Feed { listeners: Vec::new(), content_type, left: left.clone(), closed });
+        let share = self.join(&stream).ok_or("the stream closed as it opened")?;
+        tokio::spawn(self.clone().pass_on(stream, response, left, closing));
         Ok(share)
     }
 
-    /// Sends what the provider sends to every recording of it, until it stops or the last one leaves.
-    async fn pass_on(self: Arc<Self>, url: String, response: reqwest::Response) {
+    /// Sends what the provider sends to everyone who has joined, until it stops or the last one leaves.
+    async fn pass_on(self: Arc<Self>, name: String, response: reqwest::Response, left: Arc<Notify>, closing: watch::Sender<bool>) {
         let mut stream = response.bytes_stream();
         let mut sent = 0usize;
         let mut in_packets = false;
         let why = loop {
-            let piece = match stream.next().await {
+            let piece = tokio::select! {
+                piece = stream.next() => piece,
+                _ = left.notified() => {
+                    if self.close_if_empty(&name) {
+                        break None;
+                    }
+                    continue;
+                }
+            };
+            let piece = match piece {
                 Some(Ok(piece)) if piece.is_empty() => continue,
                 Some(Ok(piece)) => piece,
-                Some(Err(e)) => break format!("stream dropped: {}", crate::guide_store::describe_err(e)),
-                None => break "the provider ended the stream".to_string(),
+                Some(Err(e)) => break Some(format!("the provider's stream dropped: {}", crate::guide_store::describe_err(e))),
+                None => break Some("the provider ended the stream".to_string()),
             };
             if sent == 0 {
                 in_packets = piece[0] == SYNC;
@@ -143,33 +303,35 @@ impl LiveFeeds {
             sent += piece.len();
             let going_to: Vec<(u64, mpsc::Sender<Piece>, Bytes)> = {
                 let mut inner = self.lock();
-                let Some(listeners) = inner.open.get_mut(&url) else { return };
-                listeners.iter_mut().filter_map(|l| {
+                let Some(feed) = inner.open.get_mut(&name) else { break None };
+                feed.listeners.iter_mut().filter_map(|l| {
                     let theirs = if l.begun { piece.clone() } else if skip < piece.len() { piece.slice(skip..) } else { return None };
                     l.begun = true;
                     Some((l.number, l.tx.clone(), theirs))
                 }).collect()
             };
-            let mut gone = Vec::new();
             for (number, tx, theirs) in going_to {
                 if tx.send_timeout(Ok(theirs), STUCK).await.is_err() {
-                    gone.push(number);
-                }
-            }
-            if !gone.is_empty() {
-                let mut inner = self.lock();
-                let Some(listeners) = inner.open.get_mut(&url) else { return };
-                listeners.retain(|l| !gone.contains(&l.number));
-                if listeners.is_empty() {
-                    inner.open.remove(&url);
-                    return;
+                    self.leave(&name, number);
                 }
             }
         };
-        let left = self.lock().open.remove(&url).unwrap_or_default();
-        for l in left {
-            let _ = l.tx.send_timeout(Err(why.clone()), STUCK).await;
+        // Closed before anybody is told, since the next thing they may do is go to the provider.
+        drop(stream);
+        let others = why.as_ref().and_then(|_| self.lock().open.remove(&name)).map(|f| f.listeners).unwrap_or_default();
+        closing.send_replace(true);
+        for l in others {
+            let _ = l.tx.send_timeout(Err(why.clone().unwrap_or_default()), STUCK).await;
         }
+    }
+
+    fn close_if_empty(&self, name: &str) -> bool {
+        let mut inner = self.lock();
+        if inner.open.get(name).is_some_and(|f| !f.listeners.is_empty()) {
+            return false;
+        }
+        inner.open.remove(name);
+        true
     }
 }
 
@@ -177,6 +339,10 @@ impl LiveFeeds {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn none() -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
 
     /// A provider that allows one connection: a second is refused while the first is open.
     async fn provider(piece: &'static [u8]) -> (String, Arc<AtomicU32>, Arc<AtomicU32>) {
@@ -218,9 +384,9 @@ mod tests {
     async fn the_second_recording_joins_and_outlives_the_first_on_one_connection() {
         let (url, asked, open) = provider(b"abc").await;
         let feeds = Arc::new(LiveFeeds::default());
-        let mut first = feeds.open(&url).await.unwrap();
+        let mut first = feeds.open(&url, &none()).await.unwrap();
         assert!(first.next().await.unwrap().is_ok());
-        let mut second = feeds.open(&url).await.expect("the provider would have refused a second connection");
+        let mut second = feeds.open(&url, &none()).await.expect("the provider would have refused a second connection");
         assert!(second.next().await.unwrap().is_ok());
         drop(first);
         for _ in 0..50 {
@@ -230,14 +396,15 @@ mod tests {
         drop(second);
         until("the connection closes when the last one leaves", || open.load(Ordering::SeqCst) == 0).await;
         assert!(feeds.lock().open.is_empty() && feeds.lock().connecting.is_empty());
-        assert!(feeds.open(&url).await.is_ok(), "and it can be opened again");
+        assert!(feeds.open(&url, &none()).await.is_ok(), "and it can be opened again");
     }
 
     #[tokio::test]
     async fn two_that_ask_at_the_same_moment_share_one_connection() {
         let (url, asked, _) = provider(b"abc").await;
         let feeds = Arc::new(LiveFeeds::default());
-        let (a, b) = tokio::join!(feeds.open(&url), feeds.open(&url));
+        let nothing = none();
+        let (a, b) = tokio::join!(feeds.open(&url, &nothing), feeds.open(&url, &nothing));
         assert!(a.is_ok() && b.is_ok());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
@@ -256,10 +423,10 @@ mod tests {
         let url = format!("http://{}/live.ts", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let feeds = Arc::new(LiveFeeds::default());
-        let mut first = feeds.open(&url).await.unwrap();
+        let mut first = feeds.open(&url, &none()).await.unwrap();
         for joins in 0..5 {
             for _ in 0..=joins { first.next().await.unwrap().unwrap(); }
-            let mut late = feeds.open(&url).await.unwrap();
+            let mut late = feeds.open(&url, &none()).await.unwrap();
             let mut held = Vec::new();
             while held.len() < 188 * 3 { held.extend_from_slice(&late.next().await.unwrap().unwrap()); }
             assert!([0, 188, 376].iter().all(|&i| held[i] == SYNC), "join {joins}");
@@ -280,12 +447,99 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let feeds = Arc::new(LiveFeeds::default());
-        let mut both = [feeds.open(&format!("{base}/short.ts")).await.unwrap(), feeds.open(&format!("{base}/short.ts")).await.unwrap()];
+        let mut both = [feeds.open(&format!("{base}/short.ts"), &none()).await.unwrap(), feeds.open(&format!("{base}/short.ts"), &none()).await.unwrap()];
         for share in &mut both {
             let last = loop { if let Err(why) = share.next().await.unwrap() { break why; } };
             assert_eq!(last, "the provider ended the stream");
         }
-        let why = feeds.open(&format!("{base}/no.ts")).await.err().unwrap();
+        let why = feeds.open(&format!("{base}/no.ts"), &none()).await.err().unwrap();
         assert!(why.contains("HTTP 403"), "{why}");
+    }
+
+    /// A television goes from here to the provider itself, which allows one connection: "left" has to
+    /// mean closed, on a channel that sends nothing for a while too.
+    #[tokio::test]
+    async fn leaving_closes_the_connection_before_it_returns_though_nothing_is_coming() {
+        let closed = Arc::new(AtomicU32::new(0));
+        struct Line(Arc<AtomicU32>);
+        impl Drop for Line {
+            fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+        }
+        let c = closed.clone();
+        let app = axum::Router::new().route("/live.ts", axum::routing::get(move || {
+            let line = Line(c.clone());
+            async move {
+                axum::body::Body::from_stream(futures_util::stream::unfold((0, line), |(n, line)| async move {
+                    if n > 0 { std::future::pending::<()>().await; }
+                    Some((Ok::<_, std::io::Error>(Bytes::from_static(b"abc")), (n + 1, line)))
+                }))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/live.ts", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let feeds = Arc::new(LiveFeeds::default());
+        let mut one = feeds.open(&url, &none()).await.unwrap();
+        let two = feeds.open(&url, &none()).await.unwrap();
+        one.next().await.unwrap().unwrap();
+        two.leave().await;
+        assert!(feeds.has_open(&url), "the other one still has it");
+        let started = std::time::Instant::now();
+        one.leave().await;
+        assert!(started.elapsed() < Duration::from_secs(1) && !feeds.has_open(&url));
+        until("the provider sees it closed", || closed.load(Ordering::SeqCst) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn the_provider_is_told_what_the_booking_says_and_a_player_it_knows_otherwise() {
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Default::default();
+        let s = seen.clone();
+        let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let of = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            s.lock().unwrap().push((of("user-agent"), of("referer")));
+            async { "x" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let feeds = Arc::new(LiveFeeds::default());
+        feeds.open(&format!("{base}/1"), &none()).await.unwrap();
+        let theirs = BTreeMap::from([("user-agent".to_string(), "Box/1".to_string()), ("Referer".to_string(), "http://a.example/".to_string())]);
+        feeds.open(&format!("{base}/2"), &theirs).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(USER_AGENT.to_string(), String::new()), ("Box/1".to_string(), "http://a.example/".to_string())]);
+    }
+
+    #[test]
+    fn one_stream_is_known_by_either_of_its_addresses_and_no_other() {
+        let one = stream_of("http://tv.example:8080/live/me/secret/7.ts");
+        assert_eq!(one, stream_of("HTTP://TV.example:8080/me/secret/7"));
+        for other in ["http://tv.example:8080/live/me/secret/71.ts", "http://tv.example:8080/live/you/secret/7.ts", "http://tv.example:8080/live/me/secret/7.m3u8",
+            "http://tv.example/live/me/secret/7.ts", "http://tv.example:8080/play?id=7", "http://tv.example:8080/movie/me/secret/7.ts"] {
+            assert_ne!(one, stream_of(other), "{other}");
+        }
+        // The part after the question mark may be all that tells two channels apart.
+        assert_ne!(stream_of("http://x.example/play?id=7"), stream_of("http://x.example/play?id=8"));
+        let me = "http://tv.example:8080/live/me/secret/7.ts";
+        for (other, same) in [("http://tv.example:8080/me/secret/9", true), ("http://tv.example:8080/timeshift/me/secret/60/2026-12-30:21-00/7.ts", true),
+            ("http://tv.example:8080/live/you/secret/7.ts", false), ("http://tv.example:8080/play?id=7", true), ("http://x.example/live/me/secret/7.ts", false)] {
+            assert_eq!(same_account(me, other), same, "{other}");
+        }
+    }
+
+    #[test]
+    fn recordings_of_one_stream_count_as_one_line_until_the_last_is_over() {
+        let feeds = Arc::new(LiveFeeds::default());
+        let (a, b) = ("http://tv.example/live/me/pw/7.ts", "http://tv.example/live/me/pw/8.ts");
+        let one = feeds.recording(a, "One");
+        let two = feeds.recording("http://tv.example/me/pw/7", "Two");
+        let three = feeds.recording(b, "Three");
+        let titles = || feeds.recorded_on_account_of(b).into_iter().map(|r| r.title).collect::<Vec<_>>();
+        assert_eq!(titles(), ["One", "Three"]);
+        drop(one);
+        assert!(feeds.is_recorded(a));
+        assert_eq!(titles(), ["Two", "Three"]);
+        drop((two, three));
+        assert!(!feeds.is_recorded(a) && titles().is_empty());
+        assert!(feeds.recorded_on_account_of("http://other.example/live/me/pw/7.ts").is_empty());
     }
 }

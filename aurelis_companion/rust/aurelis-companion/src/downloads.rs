@@ -13,6 +13,7 @@
 //!   look like an ending, so the length is read off the stream's own clock.
 
 use crate::dvr::{RecordingEntry, RecordingStatus};
+use crate::live_feed::{same_account, stream_of};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -60,6 +61,13 @@ pub struct Source {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     pub urls: Vec<String>,
+}
+
+impl Source {
+    /// An address of the account it uses, by which its connections are counted.
+    fn address(&self) -> &str {
+        self.urls.first().map_or("", String::as_str)
+    }
 }
 
 fn one() -> u32 {
@@ -357,7 +365,7 @@ async fn borrow(state: &Arc<AppState>, entry: &RecordingEntry) -> Result<(usize,
     let mut busy = Vec::new();
     for (i, source) in job.sources.iter().enumerate().skip(job.source) {
         let recordings = recordings_on(state, source);
-        match state.tuner.borrow(&source.provider_id, source.max_connections, recordings.len(), &entry.channel_name).await {
+        match state.tuner.borrow(&source.provider_id, source.address(), source.max_connections, recordings.len(), &entry.channel_name).await {
             Ok(lease) => return Ok((i, lease)),
             Err(watching) => busy.extend(watching.into_iter().chain(recordings)),
         }
@@ -373,23 +381,17 @@ async fn borrow(state: &Arc<AppState>, entry: &RecordingEntry) -> Result<(usize,
 /// What is being recorded, or is about to be, over the same provider's lines: one for each line, since
 /// recordings of the same stream share theirs.
 fn recordings_on(state: &Arc<AppState>, source: &Source) -> Vec<String> {
-    let Some(host) = source.urls.first().and_then(|u| host_of(u)) else { return Vec::new() };
+    let Some(url) = source.urls.first() else { return Vec::new() };
     let now = state.wall_ms();
-    let mut lines = std::collections::HashSet::new();
-    state.dvr.list().into_iter()
-        .filter(|e| e.download.is_none() && match e.status {
-            RecordingStatus::Recording => true,
-            RecordingStatus::Scheduled => e.scheduled_start_ms <= now + 90_000 && e.scheduled_end_ms > now,
-            _ => false,
-        })
-        .filter(|e| host_of(&e.stream_url).as_deref() == Some(host.as_str()))
-        .filter(|e| lines.insert(e.stream_url.clone()))
-        .map(|e| format!("recording {}", e.title))
-        .collect()
-}
-
-fn host_of(url: &str) -> Option<String> {
-    reqwest::Url::parse(url).ok()?.host_str().map(str::to_ascii_lowercase)
+    // Where each is being recorded from, which may not be where it was booked.
+    let mut on = state.dvr.feeds.recorded_on_account_of(url);
+    for e in state.dvr.list() {
+        let soon = e.download.is_none() && e.status == RecordingStatus::Scheduled && e.scheduled_start_ms <= now + 90_000 && e.scheduled_end_ms > now;
+        if soon && same_account(&e.stream_url, url) && !on.iter().any(|r| stream_of(&r.url) == stream_of(&e.stream_url)) {
+            on.push(crate::live_feed::Recorded { title: e.title, url: e.stream_url });
+        }
+    }
+    on.into_iter().map(|r| format!("recording {}", r.title)).collect()
 }
 
 async fn fetch(state: &Arc<AppState>, entry: RecordingEntry, source_index: usize, lease: String) {
@@ -518,7 +520,7 @@ async fn interrupted(state: &Arc<AppState>, entry: &RecordingEntry, source: &Sou
         return Some(Ended::GaveWay("a television".into()));
     }
     let recordings = recordings_on(state, source);
-    if !recordings.is_empty() && recordings.len() + state.tuner.watching(Some(&source.provider_id)).await.len() >= source.max_connections.max(1) as usize {
+    if !recordings.is_empty() && recordings.len() + state.tuner.watching(Some((&source.provider_id, source.address()))).await.len() >= source.max_connections.max(1) as usize {
         return Some(Ended::GaveWay(recordings.join(", ")));
     }
     None

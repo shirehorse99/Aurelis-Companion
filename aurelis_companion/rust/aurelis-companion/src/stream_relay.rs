@@ -2,7 +2,8 @@
 //! in the household to share a single upstream IPTV provider connection over LAN.
 //!
 //! What comes in is kept for a while (`timeshift.rs`) and every television is served from there, so
-//! each can pause, go back and catch up on its own while the provider sees one connection.
+//! each can pause, go back and catch up on its own while the provider sees one connection. A channel that
+//! is being recorded here comes over the recording's connection (`live_feed.rs`), whichever was first.
 
 use crate::state::AppState;
 use crate::timeshift::{Reader, TimeshiftBuffer, TimeshiftInfo};
@@ -96,7 +97,7 @@ impl LeftOff {
 
 /// Why something a provider sent is not a stream that can be kept and passed on, if it is not: a
 /// playlist only names the pieces, which the television has to fetch itself.
-fn not_a_stream(content_type: &str, first: &[u8]) -> Option<&'static str> {
+pub(crate) fn not_a_stream(content_type: &str, first: &[u8]) -> Option<&'static str> {
     let kind = content_type.to_ascii_lowercase();
     let text = first.trim_ascii_start();
     if kind.contains("mpegurl") || text.starts_with(b"#EXTM3U") {
@@ -193,7 +194,8 @@ struct LeftOff {
 pub struct StreamRelayManager {
     relays: Arc<RwLock<HashMap<String, Arc<ActiveRelay>>>>,
     wall: crate::state::WallClock,
-    pub client: reqwest::Client,
+    /// Where every live stream comes in, for the recordings as well.
+    pub feeds: Arc<crate::live_feed::LiveFeeds>,
     timeshift_dir: Option<std::path::PathBuf>,
     timeshift_minutes: u64,
     /// When the provider refused the Companion before sending anything, and why (newest last).
@@ -266,16 +268,8 @@ impl StreamRelayManager {
         data_dir: Option<std::path::PathBuf>,
         timeshift_enabled: bool,
         timeshift_minutes: u64,
+        feeds: Arc<crate::live_feed::LiveFeeds>,
     ) -> Arc<Self> {
-        // A live stream never ends: no total timeout (15 s cut every relayed channel, 26 Nov 2026).
-        // A silent stream counts as dropped.
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(8))
-            .read_timeout(Duration::from_secs(20))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
         let refusals_file = data_dir.as_ref().map(|d| d.join("stream_relay_refusals.json"));
         let (refusals, last_success) = refusals_file.as_ref()
             .and_then(|f| std::fs::read(f).ok())
@@ -287,7 +281,7 @@ impl StreamRelayManager {
         Arc::new(Self {
             relays: Arc::new(RwLock::new(HashMap::new())),
             wall,
-            client,
+            feeds,
             timeshift_dir,
             timeshift_minutes,
             refusals: std::sync::Mutex::new(refusals),
@@ -489,7 +483,9 @@ impl StreamRelayManager {
                     // A new upstream connection: never to a provider that just refused, and never
                     // more than MAX_UPSTREAM_PER_HOST to one provider. The television goes direct.
                     let host = host_of(upstream_url);
-                    if let Some(why) = self.cooldown_reason(&host) {
+                    // One that is coming in already, for a recording, asks the provider for nothing.
+                    let coming_in = self.feeds.has_open(upstream_url);
+                    if let Some(why) = self.cooldown_reason(&host).filter(|_| !coming_in) {
                         return Err(why);
                     }
                     // A channel nobody is watching any more gives its connection up to this one, and
@@ -503,7 +499,7 @@ impl StreamRelayManager {
                         relay.stop_tx.send_replace(true);
                     }
                     let held = write.values().filter(|r| host_of(&r.upstream_url) == host).count();
-                    if held >= if at_home(&host) { MAX_AT_HOME } else { MAX_UPSTREAM_PER_HOST } {
+                    if !coming_in && held >= if at_home(&host) { MAX_AT_HOME } else { MAX_UPSTREAM_PER_HOST } {
                         return Err(format!("the Companion already holds {held} connections to {host}; play this one directly"));
                     }
                     let (broadcast_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
@@ -673,6 +669,7 @@ async fn run_upstream_ingest(
     let mut why_stopped: Option<String> = None;
     let host = host_of(&relay.upstream_url);
     let ours = at_home(&host);
+    let mut coming: Option<crate::live_feed::Share> = None;
 
     'outer: loop {
         if *stop_rx.borrow() {
@@ -689,25 +686,17 @@ async fn run_upstream_ingest(
                 break 'outer;
             }
         }
-        if let Some(why) = manager.cooldown_reason(&host) {
+        if let Some(why) = manager.cooldown_reason(&host).filter(|_| !manager.feeds.has_open(&relay.upstream_url)) {
             why_stopped = Some(why);
             break 'outer;
         }
-        let req = manager.client.get(&relay.upstream_url)
-            .header("User-Agent", "VLC/3.0.18 LibVLC/3.0.18")
-            .header("Accept", "*/*");
-
+        let headers = Default::default();
         let answer = tokio::select! {
-            answer = req.send() => answer,
+            answer = manager.feeds.open(&relay.upstream_url, &headers) => answer,
             _ = stop_rx.changed() => break 'outer,
         };
-        let failed = match answer {
-            Ok(r) if r.status().is_success() => Ok(r),
-            Ok(r) => Err(format!("the provider answered HTTP {}", r.status())),
-            Err(e) => Err(format!("the provider could not be reached: {}", crate::guide_store::describe_err(e))),
-        };
-        let resp = match failed {
-            Ok(r) => r,
+        let stream = match answer {
+            Ok(share) => coming.insert(share),
             Err(why) => {
                 eprintln!("stream relay {}: {why}", relay.key);
                 // Before any bytes, a refusal is final: the televisions go direct at once rather
@@ -724,8 +713,7 @@ async fn run_upstream_ingest(
             }
         };
 
-        let content_type = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-        let mut stream = resp.bytes_stream();
+        let content_type = stream.content_type.clone();
         let mut idle_since: Option<Instant> = None;
         let connected = Instant::now();
 
@@ -794,15 +782,13 @@ async fn run_upstream_ingest(
                                 }
                             }
                         }
-                        Some(Err(e)) => {
-                            let why = crate::guide_store::describe_err(e);
-                            eprintln!("stream relay {}: read error: {why}", relay.key);
-                            why_stopped = Some(format!("the provider's stream dropped: {why}"));
+                        Some(Err(why)) => {
+                            eprintln!("stream relay {}: {why}", relay.key);
+                            why_stopped = Some(why);
                             break;
                         }
                         None => {
-                            eprintln!("stream relay {}: upstream stream EOF", relay.key);
-                            why_stopped = Some("the provider ended the stream".into());
+                            why_stopped = Some("this Companion fell too far behind the stream".into());
                             break;
                         }
                     }
@@ -820,6 +806,11 @@ async fn run_upstream_ingest(
         if reconnects > MAX_RECONNECTS {
             break 'outer;
         }
+    }
+
+    // The provider's connection first, unless a recording still has it: what follows says it is closed.
+    if let Some(share) = coming.take() {
+        share.leave().await;
     }
 
     // Tell every television still attached that this relay is finished, so its player moves on
@@ -994,16 +985,16 @@ pub async fn live_relay_route(State(state): State<Arc<AppState>>, req: Request) 
     if !state.config.stream_relay {
         return (StatusCode::SERVICE_UNAVAILABLE, "stream relay is disabled").into_response();
     }
-    // A television that has not re-read the card since the relay stepped aside is answered here,
-    // without the provider being asked.
-    if let Some(why) = state.stream_relay.stepped_aside() {
-        return (StatusCode::SERVICE_UNAVAILABLE, format!("Companion relay: {why}")).into_response();
-    }
     let asked = asked(req.uri().query());
     let (upstream_url, key) = match admitted(&state, &asked, "a live channel") {
         Ok(ok) => ok,
         Err(refused) => return refused,
     };
+    // A television that has not re-read the card since the relay stepped aside is answered here,
+    // without the provider being asked. What is being recorded here comes in whatever was refused.
+    if let Some(why) = state.stream_relay.stepped_aside().filter(|_| !state.stream_relay.feeds.has_open(&upstream_url)) {
+        return (StatusCode::SERVICE_UNAVAILABLE, format!("Companion relay: {why}")).into_response();
+    }
     let back = asked.player.as_ref().and_then(|p| state.stream_relay.come_back(p, asked.opening.as_deref(), &key));
     let (pre_roll, rx_broadcast, guard) = match state.stream_relay.subscribe(&upstream_url, asked.channel_id, asked.channel_name).await {
         Ok(t) => t,
@@ -1190,7 +1181,7 @@ mod tests {
     #[tokio::test]
     async fn subscriber_guard_tracks_active_count() {
         let wall: crate::state::WallClock = Arc::new(|| 1_000_000);
-        let mgr = StreamRelayManager::new(wall, None, false, 0);
+        let mgr = StreamRelayManager::new(wall, None, false, 0, Default::default());
 
         let url = "http://127.0.0.1:9/fake.ts";
         let (_pre1, _rx1, guard1) = mgr.subscribe(url, Some("ch1".into()), Some("Channel 1".into())).await.unwrap();
@@ -1217,7 +1208,7 @@ mod tests {
     #[test]
     fn token_generation_and_verification() {
         let wall: crate::state::WallClock = Arc::new(|| 1_000_000);
-        let mgr = StreamRelayManager::new(wall, None, false, 0);
+        let mgr = StreamRelayManager::new(wall, None, false, 0, Default::default());
         let secret = [42u8; 32];
         let wrong_secret = [99u8; 32];
         let key = url_hash("http://provider.tv/1.ts");
@@ -1267,7 +1258,7 @@ mod tests {
     #[tokio::test]
     async fn ten_quick_zaps_to_a_refusing_provider_ask_it_once() {
         let (url, hits) = upstream_counted(502, 0).await;
-        let mgr = StreamRelayManager::new(Arc::new(crate::state::now_ms), None, false, 0);
+        let mgr = StreamRelayManager::new(Arc::new(crate::state::now_ms), None, false, 0, Default::default());
         let (_, _, guard) = mgr.subscribe(&url, None, None).await.unwrap();
         let mut stopped = guard.relay.stop_tx.subscribe();
         tokio::time::timeout(Duration::from_secs(3), stopped.changed()).await.unwrap().unwrap();
@@ -1283,7 +1274,7 @@ mod tests {
     #[tokio::test]
     async fn never_more_than_two_connections_to_one_provider() {
         let (url, hits) = upstream_counted(200, 30).await;
-        let mgr = StreamRelayManager::new(Arc::new(crate::state::now_ms), None, false, 0);
+        let mgr = StreamRelayManager::new(Arc::new(crate::state::now_ms), None, false, 0, Default::default());
         let (_, _, a) = mgr.subscribe(&format!("{url}?a"), None, None).await.unwrap();
         let (_, _, b) = mgr.subscribe(&format!("{url}?b"), None, None).await.unwrap();
         let third = mgr.subscribe(&format!("{url}?c"), None, None).await.err().expect("third refused");
@@ -1297,7 +1288,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_provider_stops_the_relay_at_once_and_says_why() {
         let url = upstream(502, 0).await;
-        let mgr = StreamRelayManager::new(std::sync::Arc::new(crate::state::now_ms), None, false, 0);
+        let mgr = StreamRelayManager::new(std::sync::Arc::new(crate::state::now_ms), None, false, 0, Default::default());
         let (_, mut rx, guard) = mgr.subscribe(&url, None, Some("CNN".into())).await.unwrap();
         let relay = guard.relay.clone();
         let started = Instant::now();
@@ -1315,7 +1306,7 @@ mod tests {
     #[ignore]
     async fn a_relayed_channel_keeps_flowing_past_fifteen_seconds() {
         let url = upstream(200, 60).await;
-        let mgr = StreamRelayManager::new(std::sync::Arc::new(crate::state::now_ms), None, false, 0);
+        let mgr = StreamRelayManager::new(std::sync::Arc::new(crate::state::now_ms), None, false, 0, Default::default());
         let (_, mut rx, guard) = mgr.subscribe(&url, None, None).await.unwrap();
         let started = Instant::now();
         let mut bytes = 0usize;
@@ -1334,7 +1325,7 @@ mod tests {
     async fn the_relay_steps_aside_after_three_refusals_and_says_why() {
         let url = upstream(502, 0).await;
         let (wall, now) = movable_clock();
-        let mgr = StreamRelayManager::new(wall, None, false, 0);
+        let mgr = StreamRelayManager::new(wall, None, false, 0, Default::default());
         for n in 1..=3 {
             assert!(mgr.stepped_aside().is_none(), "not after {} refusals", n - 1);
             let (_, _, guard) = mgr.subscribe(&url, None, None).await.unwrap();
@@ -1354,7 +1345,7 @@ mod tests {
         let dir = crate::household::TempDir::new();
         let url = upstream(502, 0).await;
         let (wall, now) = movable_clock();
-        let mgr = StreamRelayManager::new(wall.clone(), Some(dir.0.clone()), false, 0);
+        let mgr = StreamRelayManager::new(wall.clone(), Some(dir.0.clone()), false, 0, Default::default());
         for _ in 0..3 {
             let (_, _, guard) = mgr.subscribe(&url, None, None).await.unwrap();
             let mut stopped = guard.relay.stop_tx.subscribe();
@@ -1362,7 +1353,7 @@ mod tests {
             now.fetch_add(HOST_COOLDOWN_MAX_MS + 1, Ordering::SeqCst);
         }
         assert!(mgr.stepped_aside().is_some());
-        let again = StreamRelayManager::new(wall, Some(dir.0.clone()), false, 0);
+        let again = StreamRelayManager::new(wall, Some(dir.0.clone()), false, 0, Default::default());
         assert!(again.stepped_aside().is_some(), "still aside after a restart");
     }
 }

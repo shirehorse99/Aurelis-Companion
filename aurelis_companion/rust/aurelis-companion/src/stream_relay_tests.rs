@@ -334,7 +334,7 @@ async fn a_request_that_is_not_the_households_is_refused() {
 /// refused without a word on the screen.
 #[test]
 fn the_signature_both_sides_make() {
-    let mgr = StreamRelayManager::new(Arc::new(|| 0), None, false, 0);
+    let mgr = StreamRelayManager::new(Arc::new(|| 0), None, false, 0, Default::default());
     let token = mgr.generate_stream_token(&SECRET, &url_hash("http://provider.example/live/a+user/p%40ss/1.ts"), 1_800_000_000_000);
     assert_eq!(token.trim_end_matches('='), "IUETwbcbjOYo1ctYTkSNXSp535Le6qsxqL6xe45ELEc");
 }
@@ -417,4 +417,71 @@ fn an_address_is_read_as_java_writes_it() {
 fn only_a_box_in_the_house_is_at_home() {
     assert!(at_home("192.168.3.20") && at_home("10.0.0.4") && at_home("169.254.1.1"));
     assert!(!at_home("93.184.216.34") && !at_home("provider.example"));
+}
+
+/// Owner, 31 Dec 2026: "why isnt the same stream being used if on the same channel - no need for second
+/// connection". The provider here allows one: a second would be refused, and the recording lost.
+#[tokio::test]
+async fn a_television_watching_what_is_to_be_recorded_shares_its_only_connection_with_it() {
+    use crate::dvr::recorder::{book, provider, soon};
+    use crate::tuner::{TunerHeartbeatRequest, TunerLeaseRequest};
+    let (p, r) = (provider(1).await, rig(true).await);
+    let channel = p.channel(7);
+    let ask = |device: &str| TunerLeaseRequest {
+        device_id: device.into(), device_name: device.into(), provider_id: "p".into(), stream_url: channel.clone(), channel_name: "Sky Documentaries".into(), max_connections: 1,
+    };
+    // The lounge plays it straight from the provider, as televisions do.
+    let direct = r.http.get(&channel).send().await.unwrap();
+    assert_eq!(direct.status(), 200);
+    let lease = r.state.tuner.acquire(ask("lounge"), &SECRET, Some(&r.state.stream_relay)).await;
+    assert!(lease.granted && !lease.shared);
+
+    let entry = book(&r.state, &channel, vec![], 6_000);
+    let recording = tokio::spawn(crate::dvr::capture_stream(r.state.clone(), entry.clone(), None));
+    let now = || r.state.dvr.get(&entry.id).unwrap();
+    soon("it waits for the lounge", || now().waiting.as_deref() == Some("waiting for lounge to share its connection")).await;
+    let beat = r.state.tuner.heartbeat(TunerHeartbeatRequest { lease_id: lease.lease_id.unwrap(), device_id: "lounge".into() }).await;
+    assert!(beat.come_through);
+    // It lets go of the provider, and comes through here.
+    drop(direct);
+    soon("the provider's connection is closed", || p.open.load(Ordering::SeqCst) == 0).await;
+    let lease = r.state.tuner.acquire(ask("lounge"), &SECRET, Some(&r.state.stream_relay)).await;
+    let mut picture = r.http.get(format!("{}{}", r.base, lease.relay_url.unwrap())).send().await.unwrap().bytes_stream();
+    let mut held = Vec::new();
+    read_on(&mut picture, &mut held, 20 * 188).await;
+    soon("the recording has it too", || now().waiting.is_none() && r.state.dvr.feeds.has_open(&channel)).await;
+
+    // The bedroom turns it on as well.
+    let bedroom = r.state.tuner.acquire(ask("bedroom"), &SECRET, Some(&r.state.stream_relay)).await;
+    assert!(bedroom.shared && !bedroom.spare);
+    let mut second = r.http.get(format!("{}{}", r.base, bedroom.relay_url.unwrap())).send().await.unwrap().bytes_stream();
+    read_on(&mut second, &mut Vec::new(), 20 * 188).await;
+
+    recording.await.unwrap();
+    assert_eq!(now().status, crate::dvr::RecordingStatus::Finished, "{:?}", now().failure_reason);
+    assert!(now().bytes_written > 0);
+    // The recording is over, and the lounge is still watching.
+    held.clear();
+    read_on(&mut picture, &mut held, 20 * 188).await;
+    assert_eq!((p.most.load(Ordering::SeqCst), p.refused.load(Ordering::SeqCst)), (1, 0), "one connection for all three, and nobody refused");
+}
+
+/// The recording was there first, and the relay has stepped aside after refusals: what is coming in already is still shared.
+#[tokio::test]
+async fn a_channel_being_recorded_is_watched_over_the_recordings_connection() {
+    use crate::dvr::recorder::{book, provider, soon};
+    let (p, r) = (provider(1).await, rig(true).await);
+    let channel = p.channel(7);
+    let entry = book(&r.state, &channel, vec![], 3_000);
+    let recording = tokio::spawn(crate::dvr::capture_stream(r.state.clone(), entry.clone(), None));
+    soon("it is coming in", || r.state.dvr.feeds.has_open(&channel)).await;
+    for _ in 0..REFUSALS_TO_STEP_ASIDE {
+        r.state.stream_relay.note_refusal("HTTP 401");
+    }
+    assert!(r.state.stream_relay.stepped_aside().is_some());
+    let answer = r.open("live", &channel, "&player=tv-1").await;
+    assert_eq!(answer.status(), 200);
+    read_on(&mut answer.bytes_stream(), &mut Vec::new(), 20 * 188).await;
+    recording.await.unwrap();
+    assert_eq!((p.asked.load(Ordering::SeqCst), p.most.load(Ordering::SeqCst)), (1, 1));
 }

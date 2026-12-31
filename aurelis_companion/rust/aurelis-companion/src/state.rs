@@ -185,6 +185,9 @@ impl AppState {
         let auth = Arc::new(Auth::new(config.data_dir.clone(), clock));
         let view = auth.snapshot();
         let wall: WallClock = Arc::new(now_ms);
+        let dvr = crate::dvr::DvrStore::open_with_places(&config.data_dir, config.recording_dirs.clone(), config.recording_max_gb.map(|g| g * 1024), wall.clone());
+        // One connection a channel, whether it is recorded, watched through here, or both.
+        let feeds = dvr.feeds.clone();
         AppState {
             budget_mb,
             disk: Box::new(stores.budget.clone()),
@@ -192,9 +195,9 @@ impl AppState {
             bundle: crate::bundle_store::BundleStore::open(&config.data_dir),
             ai_jobs: crate::ai_jobs::JobStore::open(&config.data_dir, wall.clone()),
             betfair: crate::betfair_relay::Relay::new(),
-            dvr: crate::dvr::DvrStore::open_with_places(&config.data_dir, config.recording_dirs.clone(), config.recording_max_gb.map(|g| g * 1024), wall.clone()),
+            dvr,
             stage: crate::stage::StageStore::open(&config.data_dir, wall.clone()),
-            tuner: crate::tuner::TunerStore::new(wall.clone()),
+            tuner: crate::tuner::TunerStore::with_feeds(wall.clone(), feeds.clone()),
             ha: crate::homeassistant::HaManager::with_data_dir(
                 config.homeassistant_enabled,
                 config.hass_url.clone(),
@@ -220,6 +223,7 @@ impl AppState {
                 Some(config.data_dir.clone()),
                 config.timeshift_enabled,
                 config.timeshift_minutes,
+                feeds,
             ),
             stores,
             auth,
@@ -270,6 +274,7 @@ impl AppState {
             Some(self.config.data_dir.clone()),
             self.config.timeshift_enabled,
             self.config.timeshift_minutes,
+            self.dvr.feeds.clone(),
         );
         self.wall = wall;
         self

@@ -325,6 +325,13 @@ pub mod tests {
 <programme channel="old.uk" start="20261222090000 +0000" stop="20261222100000 +0000"><title>Yesterday</title></programme>
 </tv>"#;
 
+    /// [`XML`] as it would be sent today. A route goes by the clock on the wall and leaves out what ended over a
+    /// week ago, so programmes with a date written here pass for a week and fail from then on (31 Dec 2026).
+    fn dated(now: i64) -> String {
+        let day = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).unwrap().format("%Y%m%d").to_string();
+        XML.replace("20261223", &day(now)).replace("20261222", &day(now - 86_400_000)).replace("20261201", &day(now - 22 * 86_400_000))
+    }
+
     pub fn guide_at(dir: &Path, name: &str, xml: &str) -> Guide {
         let body = dir.join(name);
         std::fs::write(&body, xml).unwrap();
@@ -353,7 +360,7 @@ pub mod tests {
         let mut config = crate::state::test_config();
         config.data_dir = dir.0.clone();
         let state = Arc::new(crate::state::test_state(config));
-        hold_guide(&state, "src-1", "Resoluted", XML).await;
+        hold_guide(&state, "src-1", "Resoluted", &dated(state.wall_ms())).await;
         state.lineup.report_channels(serde_json::from_value(json!([{ "id": "mx", "name": "Mystery X", "epgId": "mysteryx.uk" }])).unwrap()).unwrap();
         let app = crate::router(state.clone());
         let send = |guide: &str| app.clone().oneshot(Request::builder().method("POST").uri("/ui/channel_guide")

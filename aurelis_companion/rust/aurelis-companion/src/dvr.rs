@@ -1,7 +1,10 @@
 //! Headless Household DVR: scheduled captures, metadata persistence, stream pump and range streaming.
 
 use crate::bundle_store::write_atomic;
+use crate::downloads::Source;
+use crate::live_feed::stream_of;
 use crate::state::{AppState, WallClock};
+use crate::tuner::Standing;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{header, StatusCode};
@@ -11,7 +14,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -102,6 +105,49 @@ pub struct RecordingEntry {
     /// through, and always for a download, whose breaks are taken out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advert_breaks: Option<crate::downloads::Marks>,
+    /// Where else the channel can be had, best first, for when the address it was booked at refuses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Source>,
+    /// Why nothing is coming in just now though it is being recorded, in words for the viewer. It keeps
+    /// asking until the programme is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
+}
+
+/// The channel a booking is for, as whoever asks knows it. A television numbers its channels itself, so
+/// the same one has another id in the next room.
+struct Channel<'a> {
+    id: &'a str,
+    name: &'a str,
+    stream_url: &'a str,
+}
+
+impl Channel<'_> {
+    fn is(&self, other: &Channel) -> bool {
+        self.id == other.id
+            || (!self.stream_url.is_empty() && stream_of(self.stream_url) == stream_of(other.stream_url))
+            || named(self.name).is_some_and(|name| named(other.name) == Some(name))
+    }
+}
+
+/// A channel's name without what a provider adds to it, its country and whether it runs an hour late
+/// beside it: "UK: Sky Documentaries HD" and "Sky Documentaries" may be two countries' channels, and
+/// recording one twice costs less than not recording the other.
+fn named(name: &str) -> Option<(String, String, bool)> {
+    use aurelis_heuristics::channel_name_keys as keys;
+    let key = keys::normalize_for_plan_match(name);
+    let country = name.split_once([':', '|']).map(|(c, _)| c.trim().to_ascii_uppercase()).filter(|c| (2..=3).contains(&c.len())).unwrap_or_default();
+    (!key.is_empty()).then(|| (key, if country == "GB" { "UK".into() } else { country }, keys::is_timeshift(name)))
+}
+
+/// One address a recording can be made from.
+#[derive(Debug, Clone, PartialEq)]
+struct Address {
+    /// Unknown for a booking whose television did not say.
+    provider_id: Option<String>,
+    max_connections: u32,
+    headers: std::collections::BTreeMap<String, String>,
+    url: String,
 }
 
 /// A programme's own times, without the minutes recorded either side: what is listed, or the whole
@@ -117,19 +163,48 @@ impl RecordingEntry {
         own_times(self.scheduled_start_ms, self.scheduled_end_ms, self.programme_start_ms, self.programme_end_ms)
     }
 
-    /// Whether this already records what is on `channel_id` between `from` and `to`: the only reason to
+    /// Where it can be recorded from: the address it was booked at, then the channel's others, best first.
+    fn addresses(&self) -> Vec<Address> {
+        let mut all: Vec<Address> = Vec::new();
+        for (source, url) in self.sources.iter().flat_map(|s| s.urls.iter().map(move |u| (s, u))) {
+            if !all.iter().any(|a| stream_of(&a.url) == stream_of(url)) {
+                all.push(Address { provider_id: Some(source.provider_id.clone()), max_connections: source.max_connections, headers: source.headers.clone(), url: url.clone() });
+            }
+        }
+        if !self.stream_url.is_empty() {
+            let booked = match all.iter().position(|a| stream_of(&a.url) == stream_of(&self.stream_url)) {
+                Some(i) => all.remove(i),
+                None => Address { provider_id: None, max_connections: 0, headers: Default::default(), url: self.stream_url.clone() },
+            };
+            all.insert(0, booked);
+        }
+        all
+    }
+
+    /// Whether this already records what is on `channel` between `from` and `to`: the only reason to
     /// refuse a booking. A channel shows one thing at a time, so two bookings are the same programme when
     /// at least half of the shorter one is shared. Anything less is the next programme: the minutes added
     /// at each end, or two guides that put the join a little apart. Three episodes in a row lost the
     /// middle one to its neighbours' extra minutes (Sky Documentaries, 29 Dec 2026).
-    fn is_same_airing(&self, channel_id: &str, (from, to): (i64, i64)) -> bool {
-        if self.channel_id != channel_id || self.download.is_some() || !matches!(self.status, RecordingStatus::Scheduled | RecordingStatus::Recording) {
+    fn is_same_airing(&self, channel: &Channel, (from, to): (i64, i64)) -> bool {
+        if self.download.is_some() || !matches!(self.status, RecordingStatus::Scheduled | RecordingStatus::Recording)
+            || !channel.is(&Channel { id: &self.channel_id, name: &self.channel_name, stream_url: &self.stream_url }) {
             return false;
         }
         let (start, end) = self.own_times();
         let shared = end.min(to) - start.max(from);
         shared > 0 && shared * 2 >= (end - start).min(to - from)
     }
+}
+
+/// The addresses a television sent that can be asked at all.
+fn usable(mut sources: Vec<Source>) -> Vec<Source> {
+    let web = |u: &String| reqwest::Url::parse(u.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
+    for source in &mut sources {
+        source.urls.retain(web);
+    }
+    sources.retain(|s| !s.urls.is_empty());
+    sources
 }
 
 /// What a refusal begins with when the programme is being recorded here already. The televisions go by
@@ -308,6 +383,8 @@ pub struct ScheduleRequest {
     pub programme_start_ms: Option<i64>,
     #[serde(default)]
     pub programme_end_ms: Option<i64>,
+    #[serde(default)]
+    pub sources: Vec<Source>,
 }
 
 /// External Scheduler API request/response types
@@ -630,7 +707,7 @@ impl DvrStore {
         let location = self.pick_place(0).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
         let mut lock = self.lock();
 
-        if let Some(there) = lock.values().find(|e| e.is_same_airing(&req.channel_id, own_times(req.start_ms, req.end_ms, req.programme_start_ms, req.programme_end_ms))) {
+        if let Some(there) = lock.values().find(|e| e.is_same_airing(&Channel { id: &req.channel_id, name: &req.channel_name, stream_url: &req.stream_url }, own_times(req.start_ms, req.end_ms, req.programme_start_ms, req.programme_end_ms))) {
             return Err((StatusCode::CONFLICT, already_booked(there)));
         }
 
@@ -672,6 +749,8 @@ impl DvrStore {
             programme_end_ms: req.programme_end_ms.filter(|t| *t > req.start_ms && *t <= req.end_ms),
             advert_breaks: None,
             download: None,
+            sources: usable(req.sources),
+            waiting: None,
         };
 
         lock.insert(id, entry.clone());
@@ -716,7 +795,7 @@ impl DvrStore {
         // Chosen before the lock: describing the places reads the recordings too.
         let location = self.pick_place(0).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
         let mut lock = self.lock();
-        if let Some(there) = lock.values().find(|e| e.is_same_airing(channel_id, (start_ms, end_ms))) {
+        if let Some(there) = lock.values().find(|e| e.is_same_airing(&Channel { id: channel_id, name: channel_name, stream_url: &stream_url }, (start_ms, end_ms))) {
             return Err((StatusCode::CONFLICT, already_booked(there)));
         }
 
@@ -761,6 +840,8 @@ impl DvrStore {
             programme_start_ms: None,
             programme_end_ms: None,
             advert_breaks: None,
+            sources: Vec::new(),
+            waiting: None,
         };
 
         lock.insert(id, entry.clone());
@@ -842,7 +923,7 @@ impl DvrStore {
         let mut conflicts = Vec::new();
         
         for existing in lock.values() {
-            if !existing.is_same_airing(&req.channel_id, (req.start_ms, req.end_ms)) {
+            if !existing.is_same_airing(&Channel { id: &req.channel_id, name: "", stream_url: "" }, (req.start_ms, req.end_ms)) {
                 continue;
             }
             if let Some(exclude_id) = &req.exclude_recording_id {
@@ -1064,24 +1145,45 @@ impl DvrStore {
     /// The provider moved: a recording still to come is made at the channel's address as it is now. Changed where it stands, so
     /// nothing else about the booking can be lost, and never one that has begun (owner, 26 Dec 2026: "companion should change
     /// immediately if any source changes").
-    pub fn move_address(&self, id: &str, stream_url: &str) -> Result<(), (StatusCode, String)> {
+    ///
+    /// The channel's other addresses come the same way, and may come once it has begun: they are what it turns to when the one
+    /// it is using refuses.
+    pub fn move_address(&self, id: &str, stream_url: &str, sources: Option<Vec<Source>>) -> Result<(), (StatusCode, String)> {
         let there = reqwest::Url::parse(stream_url.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
         if there.is_none() {
             return Err((StatusCode::BAD_REQUEST, "the new address is not a web address".to_string()));
         }
         let mut lock = self.lock();
         let entry = lock.get_mut(id).ok_or((StatusCode::NOT_FOUND, "recording not found".to_string()))?;
-        if entry.status != RecordingStatus::Scheduled || entry.download.is_some() {
+        let same = stream_of(&entry.stream_url) == stream_of(stream_url);
+        let allowed = match entry.status {
+            RecordingStatus::Scheduled => true,
+            RecordingStatus::Recording => same,
+            _ => false,
+        };
+        if !allowed || entry.download.is_some() {
             return Err((StatusCode::CONFLICT, "only a recording still to come can be given another address".to_string()));
         }
-        let before = std::mem::replace(&mut entry.stream_url, stream_url.trim().to_string());
+        let before = (entry.stream_url.clone(), entry.sources.clone());
+        entry.stream_url = stream_url.trim().to_string();
+        if let Some(sources) = sources {
+            entry.sources = usable(sources);
+        }
         if let Err(e) = self.persist_locked(&lock) {
             if let Some(entry) = lock.get_mut(id) {
-                entry.stream_url = before;
+                (entry.stream_url, entry.sources) = before;
             }
             return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist: {e}")));
         }
         Ok(())
+    }
+
+    /// Why nothing is coming in for a recording, or that it is again.
+    fn say_waiting(&self, id: &str, why: Option<String>) {
+        let mut lock = self.lock();
+        let Some(entry) = lock.get_mut(id).filter(|e| e.waiting != why) else { return };
+        entry.waiting = why;
+        let _ = self.persist_locked(&lock);
     }
 
     pub fn prune_oldest_unprotected(&self, target_free_mb: u64, current_free_mb: u64) -> usize {
@@ -1339,6 +1441,7 @@ impl DvrStore {
                 entry.bytes_written = bytes;
                 // One cut off by a restart may be closed long after its programme ended.
                 entry.actual_end_ms = Some((self.wall)().min(entry.scheduled_end_ms));
+                entry.waiting = None;
                 if let Some(err) = error {
                     entry.failure_reason = Some(err);
                 }
@@ -1537,6 +1640,8 @@ impl DvrStore {
             programme_start_ms: Some(req.start_ms),
             programme_end_ms: Some(req.end_ms),
             advert_breaks: None,
+            sources: Vec::new(),
+            waiting: None,
         };
         let mut lock = self.lock();
         lock.insert(id, entry.clone());
@@ -1786,7 +1891,7 @@ impl DvrStore {
         let location = self.pick_place(0).map_err(|why| (StatusCode::INSUFFICIENT_STORAGE, why))?;
         let mut lock = self.lock();
         
-        if let Some(there) = lock.values().find(|e| e.is_same_airing(&req.channel_id, (req.start_ms, req.end_ms))) {
+        if let Some(there) = lock.values().find(|e| e.is_same_airing(&Channel { id: &req.channel_id, name: &req.channel_name, stream_url: &req.stream_url }, (req.start_ms, req.end_ms))) {
             return Err((StatusCode::CONFLICT, already_booked(there)));
         }
 
@@ -1827,6 +1932,8 @@ impl DvrStore {
             programme_start_ms: None,
             programme_end_ms: None,
             advert_breaks: None,
+            sources: Vec::new(),
+            waiting: None,
         };
 
         lock.insert(id, entry.clone());
@@ -1984,7 +2091,7 @@ pub async fn run_dvr_scheduler(state: Arc<AppState>) {
 }
 
 /// A recording this Companion was making when it stopped.
-struct CutOff {
+pub(crate) struct CutOff {
     /// What it had written, in order.
     pieces: Vec<PathBuf>,
     /// When it last wrote.
@@ -2021,11 +2128,78 @@ fn expected_mb(from_ms: i64, to_ms: i64) -> u64 {
 }
 
 /// Waits between reconnects (the last repeats) so a dead provider is not hammered.
-const CAPTURE_RETRY_WAITS_S: &[u64] = &[5, 15, 30, 60];
+const CAPTURE_RETRY_WAITS_MS: &[u64] = if cfg!(test) { &[300, 600] } else { &[5_000, 15_000, 30_000, 60_000] };
 /// More time than this missing in drops marks the recording Partial rather than Finished.
 const CAPTURE_GAP_PARTIAL_MS: i64 = 60_000;
 
-/// Records `entry.stream_url` until the scheduled end.
+/// A stream that has come in for this long since its last drop starts its waits from the shortest again.
+const FLOWING_AGAIN: Duration = Duration::from_secs(60);
+/// How long a recording waits for a television to come over to the shared connection when the provider has
+/// no other: a television is told within fifteen seconds and takes two or three over it.
+const SHARE_WAIT: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(25) };
+
+/// The addresses worth asking, in the order to ask them: one that is open here already, then those with a
+/// connection to spare, then those that have none. `only` keeps to the one it was coming from.
+async fn where_from(state: &Arc<AppState>, entry: &RecordingEntry, only: Option<&Address>) -> VecDeque<(Address, Standing)> {
+    // Read again each time: a television may have sent the channel's other addresses since.
+    let mut all = state.dvr.get(&entry.id).unwrap_or_else(|| entry.clone()).addresses();
+    if let Some(only) = only.filter(|a| all.contains(a)) {
+        all = vec![only.clone()];
+    }
+    let mut asked = Vec::with_capacity(all.len());
+    for at in all {
+        let standing = state.tuner.standing(at.provider_id.as_deref(), at.max_connections, &at.url).await;
+        asked.push((at, standing));
+    }
+    asked.sort_by_key(|(_, standing)| match standing {
+        Standing::Open => 0,
+        Standing::Free | Standing::Watched { full: false, .. } => 1,
+        Standing::Watched { full: true, .. } => 2,
+        Standing::Full(_) => 3,
+    });
+    asked.into()
+}
+
+fn still_wanted(state: &Arc<AppState>, entry: &RecordingEntry) -> bool {
+    state.wall_ms() < entry.scheduled_end_ms && state.dvr.get(&entry.id).is_some_and(|e| e.status == RecordingStatus::Recording)
+}
+
+/// Waits for a television to bring its connection here, where the recording joins it. One that cannot (an
+/// older Aurelis, a VPN) is not waited for longer than that: the provider is asked all the same.
+async fn wait_to_share(state: &Arc<AppState>, entry: &RecordingEntry, at: &Address, by: &str) {
+    let by = if by.trim().is_empty() { "a television" } else { by };
+    state.dvr.say_waiting(&entry.id, Some(format!("waiting for {by} to share its connection")));
+    let until = tokio::time::Instant::now() + SHARE_WAIT;
+    while tokio::time::Instant::now() < until && still_wanted(state, entry) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !matches!(state.tuner.standing(at.provider_id.as_deref(), at.max_connections, &at.url).await, Standing::Watched { full: true, .. }) {
+            return;
+        }
+    }
+}
+
+/// Rests before the provider is asked again, for less when there is no need to: somebody else has opened
+/// the stream here, or a connection that was taken is free.
+async fn rest(state: &Arc<AppState>, entry: &RecordingEntry, for_ms: u64) {
+    let taken = |s: &Standing| matches!(s, Standing::Full(_) | Standing::Watched { full: true, .. });
+    let before = where_from(state, entry, None).await;
+    let until = tokio::time::Instant::now() + Duration::from_millis(for_ms);
+    while tokio::time::Instant::now() < until && still_wanted(state, entry) {
+        let over = Duration::from_millis((entry.scheduled_end_ms - state.wall_ms()).max(0) as u64);
+        tokio::time::sleep(over.min(until - tokio::time::Instant::now()).min(Duration::from_secs(1))).await;
+        let now = where_from(state, entry, None).await;
+        let freed = |(at, s): &(Address, Standing)| !taken(s) && before.iter().any(|(b, then)| b == at && taken(then));
+        if now.iter().any(|on| on.1 == Standing::Open || freed(on)) {
+            return;
+        }
+    }
+}
+
+/// Records a channel until the scheduled end.
+///
+/// Nothing but the viewer, a full disk or the end of the programme ends it. A provider that refuses is
+/// asked again, at the channel's other addresses first: a refusal is usually its connection limit, which
+/// passes, and until 31 Dec 2026 the first one was final (three programmes in one evening, HTTP 401).
 ///
 /// A live stream never ends, so the client has no total timeout: the old 15-second total
 /// timeout cut every recording 15 s in (25 Nov 2026: two Channel 4 recordings, 7 MB each, both
@@ -2033,7 +2207,7 @@ const CAPTURE_GAP_PARTIAL_MS: i64 = 60_000;
 /// reconnected and appended to the same file until the end, as an MPEG-TS stream allows. One that
 /// was `cut` off by a restart is a drop like any other. Recordings of the same stream share one
 /// connection (`live_feed.rs`): the extra minutes of two in a row are recorded at the same time.
-async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option<CutOff>) {
+pub(crate) async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option<CutOff>) {
     state.dvr.update_status(&entry.id, RecordingStatus::Recording, None, None);
 
     let file_path = state.dvr.file_path(&entry.id);
@@ -2063,6 +2237,12 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option
     let mut last_error = resuming.then(|| "the Companion restarted while recording".to_string());
     let mut dropped_at = cut_at;
 
+    let mut tries = 0usize;
+    let mut to_try: VecDeque<(Address, Standing)> = VecDeque::new();
+    // Where it has been coming from, and that it is being recorded from there.
+    let mut from: Option<Address> = None;
+    let mut _claim: Option<crate::live_feed::Recording> = None;
+
     'connect: loop {
         if state.wall_ms() >= entry.scheduled_end_ms {
             break;
@@ -2071,12 +2251,24 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option
             fatal = Some("cancelled".into());
             break;
         }
-        let attempt_error = match state.dvr.feeds.open(&entry.stream_url).await {
+        if to_try.is_empty() {
+            // The one it was coming from is asked first by itself: another provider's copy of the channel
+            // is laid out differently, so the file changes part way through.
+            to_try = where_from(&state, &entry, from.as_ref().filter(|_| tries < 1)).await;
+        }
+        let Some((at, standing)) = to_try.pop_front() else {
+            fatal = Some("the booking has no address to record from".into());
+            break;
+        };
+        // From now on a television playing it straight from the provider is asked to come through here.
+        _claim = Some(state.dvr.feeds.recording(&at.url, &entry.title));
+        if let Standing::Watched { by, full: true } = &standing {
+            wait_to_share(&state, &entry, &at, by).await;
+        }
+        let attempt_error = match state.dvr.feeds.open(&at.url, &at.headers).await {
             Ok(mut stream) => {
-                if let Some(at) = dropped_at.take() {
-                    gap_ms += state.wall_ms() - at;
-                }
                 let mut error = None;
+                let mut flowing: Option<tokio::time::Instant> = None;
                 while let Some(chunk_res) = stream.next().await {
                     if state.wall_ms() >= entry.scheduled_end_ms {
                         break 'connect;
@@ -2119,6 +2311,20 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option
                     }
                     match chunk_res {
                         Ok(chunk) => {
+                            if flowing.is_none() {
+                                if let Some(why) = crate::stream_relay::not_a_stream(&stream.content_type, &chunk) {
+                                    error = Some(why.to_string());
+                                    break;
+                                }
+                                if let Some(at) = dropped_at.take() {
+                                    gap_ms += (state.wall_ms() - at).max(0);
+                                    eprintln!("dvr {}: coming in, {} s missing so far", entry.id, gap_ms / 1000);
+                                }
+                                flowing = Some(tokio::time::Instant::now());
+                                from = Some(at.clone());
+                                to_try.clear();
+                                state.dvr.say_waiting(&entry.id, None);
+                            }
                             if let Err(e) = writer.write_all(&chunk).await {
                                 eprintln!("dvr write error {}: {e}", entry.id);
                                 fatal = Some(format!("disk write error: {e}"));
@@ -2137,31 +2343,32 @@ async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, cut: Option
                         }
                     }
                 }
+                if flowing.is_some_and(|since| since.elapsed() >= FLOWING_AGAIN) {
+                    tries = 0;
+                }
                 error.unwrap_or_else(|| "the provider ended the stream".into())
-            }
-            // A refusal of the first connection is final (wrong URL, no subscription); later
-            // it is usually the provider's connection limit, so keep trying until the end.
-            Err(why) if written == 0 && drops == 0 => {
-                fatal = Some(why);
-                break;
             }
             Err(why) => why,
         };
-        drops += 1;
-        eprintln!("dvr {}: {attempt_error}; reconnecting (drop {drops})", entry.id);
-        last_error = Some(attempt_error);
-        dropped_at.get_or_insert(state.wall_ms());
-        let _ = writer.flush().await;
-        state.dvr.update_bytes(&entry.id, written);
-        let wait = CAPTURE_RETRY_WAITS_S[(drops as usize - 1).min(CAPTURE_RETRY_WAITS_S.len() - 1)];
-        let remaining = entry.scheduled_end_ms - state.wall_ms();
-        if remaining <= 0 {
-            break;
+        if dropped_at.is_none() {
+            drops += 1;
+            // It may be asked for up to half a minute early, and nothing is missing until it is due.
+            dropped_at = Some(state.wall_ms().max(entry.scheduled_start_ms));
+            let _ = writer.flush().await;
+            state.dvr.update_bytes(&entry.id, written);
         }
-        tokio::time::sleep(Duration::from_millis((wait * 1000).min(remaining as u64))).await;
+        eprintln!("dvr {}: {attempt_error}; {} more to try before a rest", entry.id, to_try.len());
+        state.dvr.say_waiting(&entry.id, Some(attempt_error.clone()));
+        last_error = Some(attempt_error);
+        if !to_try.is_empty() {
+            continue;
+        }
+        let wait = CAPTURE_RETRY_WAITS_MS[tries.min(CAPTURE_RETRY_WAITS_MS.len() - 1)];
+        tries += 1;
+        rest(&state, &entry, wait).await;
     }
     if let Some(at) = dropped_at {
-        gap_ms += state.wall_ms().min(entry.scheduled_end_ms) - at;
+        gap_ms += (state.wall_ms().min(entry.scheduled_end_ms) - at).max(0);
     }
 
     let _ = writer.flush().await;
@@ -2232,7 +2439,10 @@ fn capture_outcome(
             let reason = match drop_note { Some(note) => format!("{reason} ({note})"), None => reason };
             (status, Some(reason))
         }
-        None if written == 0 => (RecordingStatus::Failed, Some(drop_note.unwrap_or_else(|| "no data received".into()))),
+        None if written == 0 => (RecordingStatus::Failed, Some(match last_error {
+            Some(why) => format!("{why}; it was asked again until the programme ended"),
+            None => "no data received".into(),
+        })),
         None if gap_ms > CAPTURE_GAP_PARTIAL_MS => (RecordingStatus::Partial, drop_note),
         None => (RecordingStatus::Finished, drop_note),
     }
@@ -2384,6 +2594,11 @@ pub async fn list_route(
         if let Some(d) = &mut entry.download {
             d.sources.clear();
         }
+        // A booking still to come keeps its own: the television that looks after bookings compares them
+        // with where the channel is now.
+        if entry.status != RecordingStatus::Scheduled {
+            entry.sources.clear();
+        }
         if matches!(entry.status, RecordingStatus::Recording | RecordingStatus::Finished | RecordingStatus::Partial) {
             let token = state.dvr.generate_stream_token(&secret, &entry.id, expires);
             let encoded_token = urlencoding_simple(&token);
@@ -2440,6 +2655,9 @@ pub async fn protect_route(
 #[serde(rename_all = "camelCase")]
 pub struct AddressRequest {
     pub stream_url: String,
+    /// Absent from a television that knows of only the one.
+    #[serde(default)]
+    pub sources: Option<Vec<Source>>,
 }
 
 pub async fn address_route(
@@ -2452,9 +2670,9 @@ pub async fn address_route(
     let Ok(req) = serde_json::from_slice::<AddressRequest>(&body) else {
         return session.sealed_reason(StatusCode::BAD_REQUEST, "provide 'streamUrl'");
     };
-    match state.dvr.move_address(&id, &req.stream_url) {
+    match state.dvr.move_address(&id, &req.stream_url, req.sources) {
         Ok(()) => {
-            tracing::info!("recording {id}: its provider moved, so it is booked at the new address");
+            tracing::info!("recording {id}: told where its channel is now");
             session.sealed_json(StatusCode::OK, &serde_json::json!({ "moved": true }))
         }
         Err((status, reason)) => session.sealed_reason(status, &reason),
@@ -2646,7 +2864,7 @@ mod tests {
         ScheduleRequest {
             channel_id: "bbc1".into(), channel_name: "BBC One".into(), title: title.into(), description: None,
             stream_url: "http://iptv/bbc1.ts".into(), start_ms: 2_000_000, end_ms: 3_000_000,
-            device_name: "Living Room TV".into(), epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, padding_before_ms: 0, padding_after_ms: 0,
+            device_name: "Living Room TV".into(), epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(), padding_before_ms: 0, padding_after_ms: 0,
         }
     }
 
@@ -2753,7 +2971,7 @@ mod tests {
             start_ms: 2_000_000,
             end_ms: 1_500_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(),
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2770,7 +2988,7 @@ mod tests {
             start_ms: 1_100_000,
             end_ms: 1_200_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(),
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2788,7 +3006,7 @@ mod tests {
             start_ms: 1_150_000,
             end_ms: 1_250_000,
             device_name: "Bedroom TV".into(),
-            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(),
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2805,7 +3023,7 @@ mod tests {
             start_ms: 1_200_000,
             end_ms: 1_300_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(),
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2822,7 +3040,7 @@ mod tests {
             start_ms: 1_150_000,
             end_ms: 1_250_000,
             device_name: "Bedroom TV".into(),
-            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(),
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2843,7 +3061,7 @@ mod tests {
             start_ms: 1_100_000,
             end_ms: 1_200_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(),
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2868,7 +3086,7 @@ mod tests {
             start_ms: 1_500_000,
             end_ms: 1_600_000,
             device_name: "Living Room TV".into(),
-            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(),
             padding_before_ms: 0,
             padding_after_ms: 0,
         };
@@ -2923,7 +3141,7 @@ mod tests {
         req.padding_before_ms = 60_000;
         let booked = store.schedule(req, 10_000).unwrap();
         store.set_protected(&booked.id, true).unwrap();
-        store.move_address(&booked.id, " https://new.example:8274/live/u/p/7.ts ").unwrap();
+        store.move_address(&booked.id, " https://new.example:8274/live/u/p/7.ts ", None).unwrap();
 
         let kept = test_store(&tmp.0).external_get(&booked.id).expect("kept over a restart");
         assert_eq!(kept.stream_url, "https://new.example:8274/live/u/p/7.ts");
@@ -2933,11 +3151,11 @@ mod tests {
         assert_eq!(serde_json::to_value(&kept).unwrap(), as_it_was);
 
         for wrong in ["", "pvr://x", "new.example/7.ts"] {
-            assert_eq!(store.move_address(&booked.id, wrong).unwrap_err().0, StatusCode::BAD_REQUEST, "{wrong}");
+            assert_eq!(store.move_address(&booked.id, wrong, None).unwrap_err().0, StatusCode::BAD_REQUEST, "{wrong}");
         }
-        assert_eq!(store.move_address("nobody", "http://a.example/1").unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(store.move_address("nobody", "http://a.example/1", None).unwrap_err().0, StatusCode::NOT_FOUND);
         store.finish_recording(&booked.id, RecordingStatus::Finished, 1, None);
-        assert_eq!(store.move_address(&booked.id, "http://a.example/1").unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(store.move_address(&booked.id, "http://a.example/1", None).unwrap_err().0, StatusCode::CONFLICT);
         assert_eq!(store.external_get(&booked.id).unwrap().stream_url, "https://new.example:8274/live/u/p/7.ts");
     }
 
@@ -2957,7 +3175,7 @@ mod tests {
                 start_ms: 1_000_000 + i * 100_000,
                 end_ms: 1_000_000 + i * 100_000 + 50_000,
                 device_name: "TV".into(),
-                epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
+                epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(),
                 padding_before_ms: 0,
                 padding_after_ms: 0,
             };
@@ -3000,7 +3218,7 @@ mod tests {
         assert_eq!(status, RecordingStatus::Cancelled);
         let (status, reason) = capture_outcome(None, 0, 2, 30_000, Some("stream connection failed: refused".into()));
         assert_eq!(status, RecordingStatus::Failed);
-        assert!(reason.unwrap().contains("2 stream drops"));
+        assert_eq!(reason.as_deref(), Some("stream connection failed: refused; it was asked again until the programme ended"));
     }
 
     /// The 25 Nov 2026 failure: a live stream was cut 15 s in by a total request timeout.
@@ -3123,7 +3341,7 @@ mod tests {
             start_ms: now,
             end_ms: now + 24_000,
             device_name: "test".into(),
-            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None,
+            epg_programme_id: None, programme_start_ms: None, programme_end_ms: None, sources: Vec::new(),
             padding_before_ms: 0,
             padding_after_ms: 0,
         }, 100_000).unwrap();
@@ -3261,6 +3479,10 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "recorder_tests.rs"]
+pub(crate) mod recorder;
 
 /// A provider's refusal in words a viewer can read: "the provider refused the stream (HTTP 454)",
 /// never reqwest's "<unknown status code>" for a code outside the standard list.

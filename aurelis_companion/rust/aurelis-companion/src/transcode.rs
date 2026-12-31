@@ -243,7 +243,11 @@ pub async fn probe_route(
         return (StatusCode::UNAUTHORIZED, "invalid or expired stream token").into_response();
     }
 
-    match crate::stream_probe::probe_stream_url(&state.stream_relay.client, &upstream_url).await {
+    let client = match state.stream_relay.feeds.client() {
+        Ok(client) => client,
+        Err(why) => return (StatusCode::BAD_GATEWAY, format!("probe failed: {why}")).into_response(),
+    };
+    match crate::stream_probe::probe_stream_url(&client, &upstream_url).await {
         Ok(result) => {
             let json = serde_json::to_string(&result).unwrap_or_default();
             (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], json).into_response()

@@ -229,6 +229,13 @@ fn recording_reason(raw: &str) -> String {
     s
 }
 
+/// Why nothing is coming in for a recording at the moment, and what is being done about it.
+fn waiting_words(why: &str, some: bool) -> String {
+    let state = if some { "Interrupted" } else { "Not recording yet" };
+    let why = recording_reason(why);
+    format!("{state}. {why} It keeps asking until the programme ends.")
+}
+
 /// What was done about a download's adverts: "3 advert breaks taken out · 5 min taken off the start · runs 1 h 33 min".
 fn adverts_words(a: &crate::downloads::Adverts) -> String {
     if let Some(why) = &a.why {
@@ -273,6 +280,7 @@ fn recording(r: &RecordingEntry, now: i64, operator: bool) -> String {
     let (badge, word) = match r.status {
         RecordingStatus::Recording if tidying => ("running", "Taking the adverts out"),
         RecordingStatus::Recording if fetching => ("running", "Downloading"),
+        RecordingStatus::Recording if r.waiting.is_some() => ("pending", "Asking again"),
         RecordingStatus::Recording => ("running", "Recording"),
         RecordingStatus::Scheduled if fetching => ("pending", "Waiting to download"),
         RecordingStatus::Scheduled => ("", ""),
@@ -294,6 +302,7 @@ fn recording(r: &RecordingEntry, now: i64, operator: bool) -> String {
         let pct = (got.clamp(0, whole) * 100 / whole).clamp(0, 100);
         progress = format!("<div class=\"bar\" role=\"progressbar\" aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"{pct}\" aria-label=\"{}\"><i style=\"width:{pct}%\"></i></div><div class=\"meta\">{says}</div>", escape(title));
     }
+    let waiting = r.waiting.as_deref().map(|w| format!("<div class=\"meta bad\" title=\"{}\">{}</div>", escape(w), escape(&waiting_words(w, r.bytes_written > 0)))).unwrap_or_default();
     let raw = r.failure_reason.as_deref().or(r.download.as_ref().and_then(|d| d.note.as_deref())).filter(|w| !tidying && !w.trim().is_empty());
     let why = raw.map(|w| format!("<div class=\"meta\" title=\"{}\">{}</div>", escape(w), escape(&recording_reason(w)))).unwrap_or_default();
     let adverts = r.download.as_ref().and_then(|d| d.adverts.as_ref()).map(adverts_words)
@@ -316,7 +325,7 @@ fn recording(r: &RecordingEntry, now: i64, operator: bool) -> String {
         )
     };
     format!(
-        "<li class=\"rec\"><div class=\"rec-main\"><div><strong>{}</strong> {badge}{keep}</div><div class=\"meta\">{} · {times}</div>{why}{adverts}{progress}</div><div class=\"rec-side\"><span class=\"num\">{size}</span>{action}</div></li>",
+        "<li class=\"rec\"><div class=\"rec-main\"><div><strong>{}</strong> {badge}{keep}</div><div class=\"meta\">{} · {times}</div>{waiting}{why}{adverts}{progress}</div><div class=\"rec-side\"><span class=\"num\">{size}</span>{action}</div></li>",
         escape(title), escape(&r.channel_name),
     )
 }
@@ -920,6 +929,17 @@ mod tests {
             "status": format!("{status:?}").to_lowercase(), "scheduledByDevice": "tv", "createdAtMs": 0,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_recording_with_nothing_coming_in_says_so_and_why() {
+        let mut r = entry("w", "Fred and Rose", RecordingStatus::Recording);
+        r.waiting = Some("the provider refused the stream (HTTP 401 Unauthorized)".into());
+        let html = recording(&r, r.scheduled_start_ms + 60_000, false);
+        assert!(html.contains("Asking again") && !html.contains(">Recording<"), "{html}");
+        assert!(html.contains("Not recording yet. The provider refused the stream (HTTP 401 Unauthorized). It keeps asking until the programme ends."), "{html}");
+        r.bytes_written = 5;
+        assert!(recording(&r, r.scheduled_start_ms + 60_000, false).contains("Interrupted. The provider"));
     }
 
     #[test]

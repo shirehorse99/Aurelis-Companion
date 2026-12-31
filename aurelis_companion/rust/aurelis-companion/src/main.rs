@@ -1272,6 +1272,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/stage/item", get(stage::list_route))
         .route("/v1/stage/item/:id", axum::routing::delete(stage::delete_route))
         .route("/v1/tuner/acquire", post(tuner::acquire_route))
+        .route("/v1/tuner/coming", post(tuner::coming_route))
         .route("/v1/tuner/heartbeat", post(tuner::heartbeat_route))
         .route("/v1/tuner/release", post(tuner::release_route))
         .route("/v1/tuner/status", get(tuner::status_route))

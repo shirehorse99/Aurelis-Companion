@@ -2,6 +2,19 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.75 — 31 Dec 2026
+
+- **A recording is no longer lost to one refusal.** Three programmes in one evening were given up the moment the provider said no. It is now asked again until the
+  programme ends, at the channel's other addresses and providers first, and never more than once a minute for long. The Overview page says when
+  a recording is waiting, and why.
+- **One connection for a channel, whoever wants it.** A recording and a television watching the same channel took one connection each. The television is now asked to take its
+  picture from the Companion, which is receiving the channel already.
+- **Recordings count.** The Companion now counts its own recordings when a television asks whether a provider has a connection to spare.
+- **A provider's connections are counted for the whole house.** Each television has an id of its own for a provider, and the Companion counted by that, so two televisions never
+  counted against each other, and a recording booked on one did not know that another was watching. They are counted by the account now.
+- **A channel that is being received can be watched with every connection in use.** A television asks which of a channel's addresses is coming in here already, before it tells anybody that all lines are busy.
+- This needs the television app of the same day. With an older one, recordings are still asked for again, but at the one address they were booked with.
+
 ## 0.2.74 — 29 Dec 2026
 
 - **Programmes that follow one another on a channel are all recorded.** The minutes added before and after each programme made neighbours overlap,
