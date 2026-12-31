@@ -95,6 +95,10 @@ pub struct TunerLeaseResponse {
 pub struct TunerHeartbeatRequest {
     pub lease_id: String,
     pub device_id: String,
+    /// Its picture comes straight from the provider now, whatever it was given: the shared stream would not
+    /// play there, or its viewer chose so. From 0.2.76.
+    #[serde(default)]
+    pub straight: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -105,6 +109,10 @@ pub struct TunerHeartbeatResponse {
     /// The channel is being recorded here: ask for a lease again, and it comes over that connection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub come_through: bool,
+    /// With `come_through`: it is open here already, so the television need not let go of its own first. It
+    /// must when this is not said, since the recording may be waiting for that very connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open_here: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -458,10 +466,15 @@ impl TunerStore {
         if let Some(lease) = inner.leases.get_mut(&req.lease_id) {
             if lease.device_id == req.device_id {
                 lease.last_heartbeat_ms = now;
+                // On a connection of its own again, it counts as one, and is asked back. A television that
+                // left the shared stream used to stay on a second connection unnoticed (31 Dec 2026).
+                lease.shared &= !req.straight;
+                let come_through = !lease.shared && self.feeds.is_recorded(&lease.stream_url);
                 return TunerHeartbeatResponse {
                     extended: true,
                     expires_in_sec: DEFAULT_LEASE_EXPIRY_SEC,
-                    come_through: !lease.shared && self.feeds.is_recorded(&lease.stream_url),
+                    come_through,
+                    open_here: come_through && self.feeds.has_open(&lease.stream_url),
                 };
             }
         }
@@ -470,6 +483,7 @@ impl TunerStore {
             extended: false,
             expires_in_sec: 0,
             come_through: false,
+            open_here: false,
         }
     }
 
@@ -793,6 +807,7 @@ mod tests {
         let hb = store.heartbeat(TunerHeartbeatRequest {
             lease_id: lease_id.clone(),
             device_id: "tv_living_room".into(),
+            straight: false,
         }).await;
         assert!(hb.extended);
 
@@ -838,15 +853,23 @@ mod tests {
         let secret = [0x42u8; 32];
         let lounge = store.acquire(on("lounge", 7), &secret, Some(&relay)).await;
         assert!(lounge.granted && !lounge.shared);
-        let beat = |id: String| TunerHeartbeatRequest { lease_id: id, device_id: "lounge".into() };
+        let beat = |id: String| TunerHeartbeatRequest { lease_id: id, device_id: "lounge".into(), straight: false };
         assert!(!store.heartbeat(beat(lounge.lease_id.clone().unwrap())).await.come_through);
 
         // The recording begins while the lounge is watching: the lounge is asked over, and stays one line.
         let recording = feeds.recording("http://stream.example.com/me/pw/7", "Fred and Rose");
-        assert!(store.heartbeat(beat(lounge.lease_id.unwrap())).await.come_through);
+        let asked = store.heartbeat(beat(lounge.lease_id.unwrap())).await;
+        assert!(asked.come_through && !asked.open_here, "the recording is waiting for the lounge's own connection");
         let lounge = store.acquire(on("lounge", 7), &secret, Some(&relay)).await;
         assert!(lounge.shared && lounge.spare && lounge.relay_url.unwrap().starts_with("/v1/relay/live?"));
-        assert!(!store.heartbeat(beat(lounge.lease_id.unwrap())).await.come_through, "asked once");
+        let lounge = lounge.lease_id.unwrap();
+        assert!(!store.heartbeat(beat(lounge.clone())).await.come_through, "asked once");
+        // The shared stream stood still there, and its player went to the provider (`.246`, 31 Dec 2026).
+        let straight = |id: &str| TunerHeartbeatRequest { straight: true, ..beat(id.into()) };
+        assert!(store.heartbeat(straight(&lounge)).await.come_through, "it is asked back");
+        assert_eq!(store.borrow("provider_alpha", &on("", 7).stream_url, 2, 1, "x").await.is_ok(), false, "and it is a connection of its own until it is");
+        let back = store.acquire(on("lounge", 7), &secret, Some(&relay)).await;
+        assert!(back.shared && !store.heartbeat(beat(back.lease_id.unwrap())).await.come_through);
         assert_eq!(store.status().await.total_active, 1, "the lease it had before is not kept beside it");
 
         // Another television on the same channel shares it too, and the second line is still free.

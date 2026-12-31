@@ -8,12 +8,16 @@
 //! joins it, and it stays open until the last has left. What is being recorded is also said here
 //! ([`LiveFeeds::recording`]), so that a television playing it straight from the provider can be asked to
 //! come through as well (`tuner.rs`).
+//!
+//! What has come lately is kept for a television that joins to watch ([`LiveFeeds::join_with_lately`]). A
+//! picture can only start at a whole one, and some providers send ten seconds at once every ten seconds:
+//! joining with nothing in hand was ten seconds of still picture, and two more stops after it (31 Dec 2026).
 
 use axum::body::Bytes;
 use futures_util::StreamExt;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 
 /// How long a connect may take, and how long a live stream may go silent, before it counts as dropped.
@@ -27,6 +31,10 @@ const BEHIND: usize = 256;
 const STUCK: Duration = Duration::from_secs(10);
 /// How long leaving waits for the provider's connection to be closed.
 const CLOSES_WITHIN: Duration = Duration::from_secs(2);
+/// How much of a stream is kept for one that joins it, by when it came and by its size. The time is two of
+/// the longest waits between pieces that have been seen, so that one whole wait is always covered.
+const LATELY: Duration = Duration::from_secs(20);
+const LATELY_BYTES: usize = 32 * 1024 * 1024;
 /// The length of a packet of an MPEG transport stream, and the byte each one starts with.
 const PACKET: usize = 188;
 const SYNC: u8 = 0x47;
@@ -104,6 +112,44 @@ struct Feed {
     left: Arc<Notify>,
     /// True once the provider's connection is closed.
     closed: watch::Receiver<bool>,
+    lately: Lately,
+}
+
+/// The newest part of a stream, in the pieces it came in.
+#[derive(Default)]
+struct Lately {
+    pieces: VecDeque<Came>,
+    bytes: usize,
+}
+
+struct Came {
+    came: Instant,
+    /// Where the first whole packet in it begins.
+    whole_from: usize,
+    bytes: Bytes,
+}
+
+impl Lately {
+    fn add(&mut self, came: Instant, whole_from: usize, bytes: Bytes) {
+        self.bytes += bytes.len();
+        self.pieces.push_back(Came { came, whole_from, bytes });
+        while self.pieces.len() > 1 && (self.bytes > LATELY_BYTES || self.pieces.front().is_some_and(|p| came.duration_since(p.came) > LATELY)) {
+            self.bytes -= self.pieces.pop_front().map_or(0, |p| p.bytes.len());
+        }
+    }
+
+    /// All of it, from a whole packet on, each piece with when it came.
+    fn all(&self) -> Vec<(Instant, Bytes)> {
+        let mut out: Vec<(Instant, Bytes)> = Vec::new();
+        for p in &self.pieces {
+            if !out.is_empty() {
+                out.push((p.came, p.bytes.clone()));
+            } else if p.whole_from < p.bytes.len() {
+                out.push((p.came, p.bytes.slice(p.whole_from..)));
+            }
+        }
+        out
+    }
 }
 
 struct Listener {
@@ -187,13 +233,25 @@ impl LiveFeeds {
     }
 
     fn join(self: &Arc<Self>, stream: &str) -> Option<Share> {
+        self.join_from(stream, false).map(|(_, share)| share)
+    }
+
+    /// Joins the stream `url` is of if it is open here already, for a picture: with what has come lately, and
+    /// when each piece came, before the first piece that is still to come.
+    pub fn join_with_lately(self: &Arc<Self>, url: &str) -> Option<(Vec<(Instant, Bytes)>, Share)> {
+        self.join_from(&stream_of(url), true)
+    }
+
+    fn join_from(self: &Arc<Self>, stream: &str, lately: bool) -> Option<(Vec<(Instant, Bytes)>, Share)> {
         let mut inner = self.lock();
         inner.next += 1;
         let number = inner.next;
         let feed = inner.open.get_mut(stream)?;
         let (tx, rx) = mpsc::channel(BEHIND);
-        feed.listeners.push(Listener { number, tx, begun: false });
-        Some(Share { feeds: self.clone(), stream: stream.to_string(), number, rx, closed: feed.closed.clone(), content_type: feed.content_type.clone() })
+        let before = if lately { feed.lately.all() } else { Vec::new() };
+        // With what came before in hand, the next piece carries straight on from it.
+        feed.listeners.push(Listener { number, tx, begun: !before.is_empty() });
+        Some((before, Share { feeds: self.clone(), stream: stream.to_string(), number, rx, closed: feed.closed.clone(), content_type: feed.content_type.clone() }))
     }
 
     /// Whether that was the last one, whose leaving closes the connection.
@@ -268,7 +326,7 @@ impl LiveFeeds {
         }
         let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().into();
         let (left, (closing, closed)) = (Arc::new(Notify::new()), watch::channel(false));
-        self.lock().open.insert(stream.clone(), Feed { listeners: Vec::new(), content_type, left: left.clone(), closed });
+        self.lock().open.insert(stream.clone(), Feed { listeners: Vec::new(), content_type, left: left.clone(), closed, lately: Lately::default() });
         let share = self.join(&stream).ok_or("the stream closed as it opened")?;
         tokio::spawn(self.clone().pass_on(stream, response, left, closing));
         Ok(share)
@@ -304,6 +362,7 @@ impl LiveFeeds {
             let going_to: Vec<(u64, mpsc::Sender<Piece>, Bytes)> = {
                 let mut inner = self.lock();
                 let Some(feed) = inner.open.get_mut(&name) else { break None };
+                feed.lately.add(Instant::now(), skip, piece.clone());
                 feed.listeners.iter_mut().filter_map(|l| {
                     let theirs = if l.begun { piece.clone() } else if skip < piece.len() { piece.slice(skip..) } else { return None };
                     l.begun = true;
@@ -397,6 +456,54 @@ mod tests {
         until("the connection closes when the last one leaves", || open.load(Ordering::SeqCst) == 0).await;
         assert!(feeds.lock().open.is_empty() && feeds.lock().connecting.is_empty());
         assert!(feeds.open(&url, &none()).await.is_ok(), "and it can be opened again");
+    }
+
+    /// 31 Dec 2026, `.246`: a picture that joined a recording had nothing in hand, and stood still for ten seconds.
+    #[tokio::test]
+    async fn a_picture_that_joins_is_handed_what_came_lately_and_then_every_piece_once() {
+        // Numbered packets, in pieces of a packet and a half.
+        let app = axum::Router::new().route("/live.ts", axum::routing::get(|| async {
+            axum::body::Body::from_stream(futures_util::stream::unfold(0u32, |n| async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let packet = |n: u32| { let mut p = [0u8; PACKET]; p[0] = SYNC; p[1..5].copy_from_slice(&n.to_be_bytes()); p };
+                let half = PACKET / 2;
+                let both = if n % 3 == 0 { [&packet(n / 3 * 2)[..], &packet(n / 3 * 2 + 1)[..half]].concat() } else { packet(n / 3 * 2 + 1)[half..].to_vec() };
+                Some((Ok::<_, std::io::Error>(Bytes::from(both)), if n % 3 == 0 { n + 1 } else { n + 2 }))
+            }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/live.ts", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let feeds = Arc::new(LiveFeeds::default());
+        assert!(feeds.join_with_lately(&url).is_none(), "it opens nothing");
+        let mut recording = feeds.open(&url, &none()).await.unwrap();
+        for joins in 0..20 {
+            for _ in 0..20 + joins { recording.next().await.unwrap().unwrap(); }
+            let (lately, mut share) = feeds.join_with_lately(&url).unwrap();
+            assert!(lately.len() >= 10 && lately.is_sorted_by_key(|(came, _)| *came));
+            let mut held: Vec<u8> = lately.iter().flat_map(|(_, b)| b.to_vec()).collect();
+            for _ in 0..5 { held.extend_from_slice(&share.next().await.unwrap().unwrap()); }
+            let numbers: Vec<u32> = held.chunks_exact(PACKET).map(|p| { assert_eq!(p[0], SYNC); u32::from_be_bytes(p[1..5].try_into().unwrap()) }).collect();
+            assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1), "one missing, or twice: {numbers:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_kept_of_a_stream_is_the_newest_and_no_more_than_it_may_be() {
+        let (mut lately, start) = (Lately::default(), Instant::now());
+        for s in 0..60 {
+            lately.add(start + Duration::from_secs(s), 0, Bytes::from(vec![s as u8; 1000]));
+        }
+        assert_eq!(lately.all().iter().map(|(_, b)| b[0]).collect::<Vec<_>>(), (39..60).collect::<Vec<u8>>());
+        assert_eq!(lately.bytes, 21_000);
+        lately.add(start + Duration::from_secs(60), 0, Bytes::from(vec![1; LATELY_BYTES - 5_500]));
+        assert_eq!((lately.all().len(), lately.bytes), (6, LATELY_BYTES - 500), "by its size as well");
+        // The first piece in it is cut to where a packet begins, or left out when none does.
+        let mut lately = Lately::default();
+        for (whole_from, piece) in [(9, "abc"), (2, "defg"), (0, "hi")] {
+            lately.add(start, whole_from, Bytes::from(piece));
+        }
+        assert_eq!(lately.all().iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), ["fg", "hi"]);
     }
 
     #[tokio::test]

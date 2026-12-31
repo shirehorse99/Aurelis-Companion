@@ -21,6 +21,11 @@ const BLOCK: u64 = 256 * 1024;
 /// A television joining a channel already kept starts this far from its newest end, at a whole
 /// picture: enough for its player to fill up at once.
 pub const JOIN_BEHIND_MS: i64 = 3_000;
+/// The furthest back a television starts because the channel comes in pieces with a wait between them.
+const JOIN_MOST_BEHIND_MS: i64 = 15_000;
+/// A wait between two pieces that a player notices, and for how long it is remembered.
+const WAIT_MS: i64 = 1_000;
+const WAITS_KEPT_MS: i64 = 60_000;
 /// How far back a whole picture is looked for before starting without one.
 const PICTURE_WITHIN_MS: i64 = 10_000;
 /// A place in the stream is noted at every whole picture, and at least this often without one.
@@ -233,6 +238,9 @@ struct Inner {
     scan: Scan,
     marks: VecDeque<Mark>,
     room_checked_ms: i64,
+    came_ms: i64,
+    /// The waits between pieces lately: when each was over, and how long it was.
+    waits: VecDeque<(i64, i64)>,
 }
 
 enum Place {
@@ -290,10 +298,14 @@ impl TimeshiftBuffer {
     }
 
     pub fn write_chunk(&self, chunk: &[u8]) -> std::io::Result<()> {
+        self.write_as_of((self.wall)(), chunk)
+    }
+
+    /// As [`TimeshiftBuffer::write_chunk`], for a piece that came at `now` and was held until this began.
+    pub fn write_as_of(&self, now: i64, chunk: &[u8]) -> std::io::Result<()> {
         if self.ended.load(Ordering::SeqCst) || chunk.is_empty() {
             return Ok(());
         }
-        let now = (self.wall)();
         let end = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let inner = &mut *guard;
@@ -310,6 +322,13 @@ impl TimeshiftBuffer {
             }
             if let Some(file) = &mut inner.file {
                 file.write_all(chunk)?;
+            }
+            if inner.end > 0 && now - inner.came_ms >= WAIT_MS {
+                inner.waits.push_back((now, now - inner.came_ms));
+            }
+            inner.came_ms = now;
+            while inner.waits.front().is_some_and(|(over, _)| now - over > WAITS_KEPT_MS) {
+                inner.waits.pop_front();
             }
             inner.end += chunk.len() as u64;
             inner.kept += chunk.len() as u64;
@@ -398,18 +417,29 @@ impl TimeshiftBuffer {
         before.checked_sub(1).and_then(|i| inner.marks.get(i)).or(inner.marks.front()).map(|m| m.at)
     }
 
+    #[cfg(test)]
+    fn scan_at(&self) -> i64 {
+        self.inner.read().unwrap().scan.at()
+    }
+
     /// A reader for a television that wants the channel as it goes out, and where on the channel's
     /// clock it starts (none: at the very beginning).
+    ///
+    /// It starts a little behind the newest, and further back by what may be left of a wait for the next
+    /// piece, going by the longest there has lately been: or its picture would stop until that came.
     pub fn read_live(self: &Arc<Self>) -> (Reader, Option<i64>) {
-        let newest = {
+        let start = {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             let at = inner.scan.at();
+            let longest = inner.waits.iter().map(|(_, wait)| *wait).max().unwrap_or(0);
+            let left_of_it = (longest - ((self.wall)() - inner.came_ms).max(0)).max(0);
+            let behind = (JOIN_BEHIND_MS + left_of_it).min(JOIN_MOST_BEHIND_MS);
             let whole = inner.segments.front().is_none_or(|s| s.from == 0);
-            (!whole || (inner.end > 0 && at - inner.scan.epoch_ms > JOIN_BEHIND_MS)).then_some(at)
+            (!whole || (inner.end > 0 && at - inner.scan.epoch_ms > behind)).then_some(at - behind)
         };
-        match newest {
+        match start {
             Some(at) => {
-                let (reader, from) = self.read_from(at - JOIN_BEHIND_MS);
+                let (reader, from) = self.read_from(at);
                 (reader, Some(from))
             }
             None => (self.reader(0, Vec::new()), None),

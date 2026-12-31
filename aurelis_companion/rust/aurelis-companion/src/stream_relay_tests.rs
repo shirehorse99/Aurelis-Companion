@@ -440,8 +440,8 @@ async fn a_television_watching_what_is_to_be_recorded_shares_its_only_connection
     let recording = tokio::spawn(crate::dvr::capture_stream(r.state.clone(), entry.clone(), None));
     let now = || r.state.dvr.get(&entry.id).unwrap();
     soon("it waits for the lounge", || now().waiting.as_deref() == Some("waiting for lounge to share its connection")).await;
-    let beat = r.state.tuner.heartbeat(TunerHeartbeatRequest { lease_id: lease.lease_id.unwrap(), device_id: "lounge".into() }).await;
-    assert!(beat.come_through);
+    let beat = r.state.tuner.heartbeat(TunerHeartbeatRequest { lease_id: lease.lease_id.unwrap(), device_id: "lounge".into(), straight: false }).await;
+    assert!(beat.come_through && !beat.open_here, "the recording cannot begin until the lounge lets go");
     // It lets go of the provider, and comes through here.
     drop(direct);
     soon("the provider's connection is closed", || p.open.load(Ordering::SeqCst) == 0).await;
@@ -484,4 +484,71 @@ async fn a_channel_being_recorded_is_watched_over_the_recordings_connection() {
     read_on(&mut answer.bytes_stream(), &mut Vec::new(), 20 * 188).await;
     recording.await.unwrap();
     assert_eq!((p.asked.load(Ordering::SeqCst), p.most.load(Ordering::SeqCst)), (1, 1));
+}
+
+/// Sends `stream` at once every `every` ms, in `lumps` parts, to one viewer at a time.
+async fn lumpy(stream: Vec<u8>, lumps: usize, every: u64) -> (String, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (a, size) = (asked.clone(), stream.len().div_ceil(lumps * 188) * 188);
+    let stream = Bytes::from(stream);
+    let app = axum::Router::new().fallback(move || {
+        let refused = a.fetch_add(1, Ordering::SeqCst) > 0;
+        let stream = stream.clone();
+        async move {
+            if refused {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            Ok(Body::from_stream(futures_util::stream::unfold(0usize, move |at| {
+                let stream = stream.clone();
+                async move {
+                    if at > 0 { tokio::time::sleep(Duration::from_millis(every)).await; }
+                    if at >= stream.len() { std::future::pending::<()>().await; }
+                    let to = (at + size).min(stream.len());
+                    Some((Ok::<_, std::io::Error>(stream.slice(at..to)), to))
+                }
+            })))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/live/me/pw/7.ts", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, asked)
+}
+
+/// 31 Dec 2026, `.246`: a television that joined a recording stood still for ten seconds, and twice more after it.
+/// The provider sent ten seconds at a time, and there was nothing to show until the next ten came.
+#[tokio::test]
+async fn a_television_that_joins_a_recording_has_a_picture_at_once_and_enough_of_it() {
+    use crate::dvr::recorder::{book, soon};
+    let stream = crate::adverts::tests::made(40.0, &[]);
+    let of_a_second = stream.len() / 40;
+    for kept in [true, false] {
+        let r = rig(kept).await;
+        let (channel, asked) = lumpy(stream.clone(), 20, 2_000).await;
+        let entry = book(&r.state, &channel, vec![], 60_000);
+        let recording = tokio::spawn(crate::dvr::capture_stream(r.state.clone(), entry.clone(), None));
+        soon("it is coming in", || r.state.dvr.feeds.has_open(&channel)).await;
+        tokio::time::sleep(Duration::from_millis(6_300)).await;
+
+        let from = Instant::now();
+        let answer = r.open("live", &channel, "&player=tv-1").await;
+        assert_eq!(answer.status(), 200);
+        let (mut picture, mut held) = (answer.bytes_stream(), Vec::new());
+        // The next piece is 1.7 seconds away.
+        read_on(&mut picture, &mut held, of_a_second * 5 / 2).await;
+        assert!(from.elapsed() < Duration::from_millis(1_000), "kept {kept}: {:?}", from.elapsed());
+        if kept {
+            // What came before the television did is kept as of then: how far behind live it is depends on it.
+            let begun = r.state.stream_relay.get_relay(&url_hash(&channel)).unwrap().timeshift.as_ref().unwrap().epoch_ms().unwrap();
+            assert!((6_000..12_000).contains(&(r.state.wall_ms() - begun)), "{} ms", r.state.wall_ms() - begun);
+        }
+        let had = held.len();
+        read_on(&mut picture, &mut held, had + of_a_second * 3).await;
+        // What is in the stream is told first when it begins at a whole picture; from there on nothing is missing.
+        let runs_on = |held: &[u8]| (0..stream.len() / 188).any(|n| stream[n * 188..].starts_with(held));
+        assert!((0..4).any(|told| runs_on(&held[told * 188..])), "kept {kept}: something is missing, or came twice");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        r.state.dvr.delete(&entry.id).unwrap();
+        recording.await.unwrap();
+    }
 }

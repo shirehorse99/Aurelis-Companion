@@ -16,7 +16,6 @@ use serde_json::json;
 use sha2::Sha256;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -112,6 +111,10 @@ pub struct RecordingEntry {
     /// asking until the programme is over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
+    /// Deleted while it was being recorded or fetched: it goes, file and all, as soon as whoever is writing it
+    /// has stopped, and is listed no longer from the moment it was asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleting: bool,
 }
 
 /// The channel a booking is for, as whoever asks knows it. A television numbers its channels itself, so
@@ -575,7 +578,6 @@ pub struct DvrStore {
     series_rules: Mutex<HashMap<String, SeriesRecordingRule>>,
     gate: tokio::sync::Mutex<()>,
     wall: WallClock,
-    total_bytes: AtomicU64,
     /// Who has a recording's file open, and when it was last asked for.
     readers: Mutex<HashMap<String, (std::sync::Weak<()>, i64)>>,
     event_callback: Mutex<Option<RecordingEventCallback>>,
@@ -600,7 +602,6 @@ impl DvrStore {
         let _ = std::fs::create_dir_all(&files_dir);
 
         let mut recordings = HashMap::new();
-        let mut total_bytes = 0u64;
 
         let index_path = dir.join(RECORDINGS_FILE);
         if let Ok(content) = std::fs::read_to_string(&index_path) {
@@ -608,9 +609,7 @@ impl DvrStore {
                 for mut entry in stored.recordings {
                     let file = entry.location.as_deref().map(PathBuf::from).unwrap_or_else(|| files_dir.clone()).join(format!("{}.ts", entry.id));
                     if let Ok(meta) = std::fs::metadata(&file) {
-                        let actual_len = meta.len();
-                        entry.bytes_written = actual_len;
-                        total_bytes += actual_len;
+                        entry.bytes_written = meta.len();
                     }
                     recordings.insert(entry.id.clone(), entry);
                 }
@@ -628,7 +627,7 @@ impl DvrStore {
             }
         }
 
-        Arc::new(DvrStore {
+        let store = Arc::new(DvrStore {
             dir,
             files_dir,
             places,
@@ -637,11 +636,16 @@ impl DvrStore {
             series_rules: Mutex::new(series_rules),
             gate: tokio::sync::Mutex::new(()),
             wall,
-            total_bytes: AtomicU64::new(total_bytes),
             readers: Mutex::new(HashMap::new()),
             event_callback: Mutex::new(None),
             feeds: Default::default(),
-        })
+        });
+        // Deleted as they were being recorded, and the Companion stopped before they had gone.
+        let left: Vec<String> = store.lock().values().filter(|e| e.deleting).map(|e| e.id.clone()).collect();
+        for id in left {
+            store.delete_stopped(&id, &store.pieces_on_disk(&id));
+        }
+        store
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, RecordingEntry>> {
@@ -751,6 +755,7 @@ impl DvrStore {
             download: None,
             sources: usable(req.sources),
             waiting: None,
+            deleting: false,
         };
 
         lock.insert(id, entry.clone());
@@ -842,6 +847,7 @@ impl DvrStore {
             advert_breaks: None,
             sources: Vec::new(),
             waiting: None,
+            deleting: false,
         };
 
         lock.insert(id, entry.clone());
@@ -1087,9 +1093,19 @@ impl DvrStore {
 
     pub fn list(&self) -> Vec<RecordingEntry> {
         let lock = self.lock();
-        let mut list: Vec<RecordingEntry> = lock.values().cloned().collect();
+        let mut list: Vec<RecordingEntry> = lock.values().filter(|e| !e.deleting).cloned().collect();
         list.sort_by_key(|r| r.scheduled_start_ms);
         list
+    }
+
+    /// Deletes one that was stopped to be deleted, with every `file` it was being recorded into. Until 31 Dec
+    /// 2026 "Stop and delete" stopped it and left it there, 407 MB of it, under a tab for conflicts.
+    fn delete_stopped(&self, id: &str, files: &[PathBuf]) {
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
+        let _ = self.delete(id);
+        eprintln!("dvr {id}: stopped and deleted");
     }
 
     pub fn get(&self, id: &str) -> Option<RecordingEntry> {
@@ -1104,10 +1120,12 @@ impl DvrStore {
         };
 
         if entry.status == RecordingStatus::Recording {
-            // If recording is active, transition to Cancelled
+            // Whoever is recording it sees this within a second, stops, and deletes it for good
+            // (`capture_stream`, `downloads::fetch`). It is listed no longer from now on.
             let now = (self.wall)();
             if let Some(e) = lock.get_mut(id) {
                 e.status = RecordingStatus::Cancelled;
+                e.deleting = true;
                 e.actual_end_ms = Some(now);
             }
             let _ = self.persist_locked(&lock);
@@ -1120,10 +1138,7 @@ impl DvrStore {
 
         // Delete underlying file
         let path = self.path_in(location.as_deref(), id);
-        if let Ok(meta) = std::fs::metadata(&path) {
-            self.total_bytes.fetch_sub(meta.len(), Ordering::Relaxed);
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = std::fs::remove_file(path);
 
         Ok(())
     }
@@ -1211,9 +1226,7 @@ impl DvrStore {
                 let location = lock.remove(&id).and_then(|e| e.location);
                 let path = self.path_in(location.as_deref(), &id);
                 if let Ok(meta) = std::fs::metadata(&path) {
-                    let file_len = meta.len();
-                    self.total_bytes.fetch_sub(file_len, Ordering::Relaxed);
-                    freed_bytes += file_len;
+                    freed_bytes += meta.len();
                     let _ = std::fs::remove_file(path);
                 } else {
                     freed_bytes += bytes;
@@ -1312,9 +1325,7 @@ impl DvrStore {
                 let location = lock.remove(&id).and_then(|e| e.location);
                 let path = self.path_in(location.as_deref(), &id);
                 if let Ok(meta) = std::fs::metadata(&path) {
-                    let file_len = meta.len();
-                    self.total_bytes.fetch_sub(file_len, Ordering::Relaxed);
-                    freed_bytes += file_len;
+                    freed_bytes += meta.len();
                     let _ = std::fs::remove_file(path);
                 } else {
                     freed_bytes += bytes;
@@ -1430,13 +1441,16 @@ impl DvrStore {
     }
 
     pub fn finish_recording(&self, id: &str, status: RecordingStatus, bytes: u64, error: Option<String>) {
+        // Deleted while its end was being seen to: that would have brought it back.
+        if self.get(id).is_some_and(|e| e.deleting) {
+            return self.delete_stopped(id, &[]);
+        }
         let mut event_to_emit: Option<RecordingEvent> = None;
         
         {
             let mut lock = self.lock();
             if let Some(entry) = lock.get_mut(id) {
                 let old_status = entry.status;
-                let old_bytes = entry.bytes_written;
                 entry.status = status;
                 entry.bytes_written = bytes;
                 // One cut off by a restart may be closed long after its programme ended.
@@ -1444,9 +1458,6 @@ impl DvrStore {
                 entry.waiting = None;
                 if let Some(err) = error {
                     entry.failure_reason = Some(err);
-                }
-                if bytes > old_bytes {
-                    self.total_bytes.fetch_add(bytes - old_bytes, Ordering::Relaxed);
                 }
                 // Drop mutable reference to entry before calling persist_locked
                 drop(entry);
@@ -1642,6 +1653,7 @@ impl DvrStore {
             advert_breaks: None,
             sources: Vec::new(),
             waiting: None,
+            deleting: false,
         };
         let mut lock = self.lock();
         lock.insert(id, entry.clone());
@@ -1743,11 +1755,6 @@ impl DvrStore {
     pub fn download_progress(&self, id: &str, bytes: u64, got_ms: i64) {
         let mut lock = self.lock();
         let Some(e) = lock.get_mut(id) else { return };
-        if bytes >= e.bytes_written {
-            self.total_bytes.fetch_add(bytes - e.bytes_written, Ordering::Relaxed);
-        } else {
-            self.total_bytes.fetch_sub(e.bytes_written - bytes, Ordering::Relaxed);
-        }
         e.bytes_written = bytes;
         if let Some(d) = e.download.as_mut() {
             d.got_ms = got_ms;
@@ -1818,8 +1825,10 @@ impl DvrStore {
         self.wall = wall;
     }
 
+    /// Added up from the recordings each time. A total kept beside them went wrong: a recording that had just
+    /// finished was hardly in it, and deleting that one took all of it off, to below nothing.
     pub fn used_bytes(&self) -> u64 {
-        self.total_bytes.load(Ordering::Relaxed)
+        self.lock().values().map(|e| e.bytes_written).sum()
     }
 
     pub fn used_mb(&self) -> u64 {
@@ -1838,7 +1847,6 @@ impl DvrStore {
             }
             lock.clear();
         }
-        self.total_bytes.store(0, Ordering::Relaxed);
         let _ = tokio::fs::remove_dir_all(&self.dir).await;
         let _ = tokio::fs::create_dir_all(&self.files_dir).await;
         Ok(())
@@ -1934,6 +1942,7 @@ impl DvrStore {
             advert_breaks: None,
             sources: Vec::new(),
             waiting: None,
+            deleting: false,
         };
 
         lock.insert(id, entry.clone());
@@ -1953,6 +1962,7 @@ impl DvrStore {
     pub fn external_list(&self, filter: ExternalListFilter) -> Vec<RecordingEntry> {
         let lock = self.lock();
         lock.values()
+            .filter(|r| !r.deleting)
             .filter(|r| {
                 if let Some(status) = filter.status {
                     if r.status != status {
@@ -1999,22 +2009,12 @@ impl DvrStore {
 
     /// External Scheduler API: Delete a recording (removes file and entry)
     pub fn external_delete(&self, id: &str) -> Result<(), (StatusCode, String)> {
-        let mut lock = self.lock();
-        let Some(removed) = lock.remove(id) else {
-            return Err((StatusCode::NOT_FOUND, "recording not found".to_string()));
-        };
-        let path = self.path_in(removed.location.as_deref(), id);
-        if let Ok(meta) = std::fs::metadata(&path) {
-            self.total_bytes.fetch_sub(meta.len(), Ordering::Relaxed);
-            let _ = std::fs::remove_file(path);
-        }
-        let _ = self.persist_locked(&lock);
-        Ok(())
+        self.delete(id)
     }
 
     /// External Scheduler API: Get disk usage info
     pub fn external_disk_info(&self, free_mb: u64) -> DiskInfo {
-        let used_bytes = self.total_bytes.load(Ordering::Relaxed);
+        let used_bytes = self.used_bytes();
         let pressure = self.check_disk_pressure(free_mb);
         DiskInfo {
             used_bytes,
@@ -2134,6 +2134,9 @@ const CAPTURE_GAP_PARTIAL_MS: i64 = 60_000;
 
 /// A stream that has come in for this long since its last drop starts its waits from the shortest again.
 const FLOWING_AGAIN: Duration = Duration::from_secs(60);
+/// How long a recording waits for the next piece before it looks up whether it is over, or wanted no longer. Some
+/// channels send one every ten seconds.
+const LOOKS_UP: Duration = Duration::from_secs(1);
 /// How long a recording waits for a television to come over to the shared connection when the provider has
 /// no other: a television is told within fifteen seconds and takes two or three over it.
 const SHARE_WAIT: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(25) };
@@ -2161,7 +2164,12 @@ async fn where_from(state: &Arc<AppState>, entry: &RecordingEntry, only: Option<
 }
 
 fn still_wanted(state: &Arc<AppState>, entry: &RecordingEntry) -> bool {
-    state.wall_ms() < entry.scheduled_end_ms && state.dvr.get(&entry.id).is_some_and(|e| e.status == RecordingStatus::Recording)
+    state.wall_ms() < entry.scheduled_end_ms && !deleted(state, entry)
+}
+
+/// Whether it has been deleted, or everything has, while it is being recorded.
+fn deleted(state: &Arc<AppState>, entry: &RecordingEntry) -> bool {
+    state.dvr.get(&entry.id).is_none_or(|e| e.status != RecordingStatus::Recording)
 }
 
 /// Waits for a television to bring its connection here, where the recording joins it. One that cannot (an
@@ -2247,7 +2255,7 @@ pub(crate) async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, 
         if state.wall_ms() >= entry.scheduled_end_ms {
             break;
         }
-        if state.dvr.get(&entry.id).is_some_and(|curr| curr.status == RecordingStatus::Cancelled) {
+        if deleted(&state, &entry) {
             fatal = Some("cancelled".into());
             break;
         }
@@ -2264,19 +2272,28 @@ pub(crate) async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, 
         _claim = Some(state.dvr.feeds.recording(&at.url, &entry.title));
         if let Standing::Watched { by, full: true } = &standing {
             wait_to_share(&state, &entry, &at, by).await;
+            if !still_wanted(&state, &entry) {
+                continue;
+            }
         }
         let attempt_error = match state.dvr.feeds.open(&at.url, &at.headers).await {
             Ok(mut stream) => {
                 let mut error = None;
                 let mut flowing: Option<tokio::time::Instant> = None;
-                while let Some(chunk_res) = stream.next().await {
+                loop {
+                    let next = tokio::time::timeout(LOOKS_UP, stream.next()).await;
                     if state.wall_ms() >= entry.scheduled_end_ms {
                         break 'connect;
                     }
-                    if state.dvr.get(&entry.id).is_some_and(|curr| curr.status == RecordingStatus::Cancelled) {
+                    if deleted(&state, &entry) {
                         fatal = Some("cancelled".into());
                         break 'connect;
                     }
+                    let chunk_res = match next {
+                        Ok(Some(piece)) => piece,
+                        Ok(None) => break,
+                        Err(_) => continue,
+                    };
                     if written % (8 * 1024 * 1024) < 65536 {
                         // The place has run low or reached its limit: carry on in another place
                         // with room, and join the pieces when the recording ends.
@@ -2373,6 +2390,12 @@ pub(crate) async fn capture_stream(state: Arc<AppState>, entry: RecordingEntry, 
 
     let _ = writer.flush().await;
     drop(writer);
+
+    // Whatever ended it, one that is to be deleted has nothing more to say.
+    if state.dvr.get(&entry.id).is_none_or(|e| e.deleting) {
+        pieces.push(current_path);
+        return state.dvr.delete_stopped(&entry.id, &pieces);
+    }
 
     let (final_status, mut reason) = capture_outcome(fatal, written, drops, gap_ms, last_error);
     if !pieces.is_empty() {
@@ -2840,6 +2863,7 @@ fn parse_range_spec(spec: &str, total: u64) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TestDir(PathBuf);
     impl Drop for TestDir {

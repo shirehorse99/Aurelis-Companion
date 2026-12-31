@@ -56,6 +56,8 @@ const NAMED_GRACE_SECS: u64 = 3;
 /// opens the next, and one that was slow to stop took four and a half seconds over it: the channel was let go in between,
 /// and with it the half hour that was kept (`.246`, 24 Dec 2026). One that is leaving says so, and is not waited for.
 const JUMP_GRACE_SECS: u64 = 15;
+/// How long a television waits for what came before it joined to be put in place. It takes well under one.
+const READY_WITHIN: Duration = Duration::from_secs(2);
 /// How long a new connection waits for the one it replaces to be closed.
 const LET_GO: Duration = Duration::from_secs(1);
 /// After the disk would not take what is kept, channels go through without being kept for this long.
@@ -127,6 +129,8 @@ pub struct ActiveRelay {
     pub timeshift: Option<Arc<TimeshiftBuffer>>,
     /// True once the provider's connection is closed.
     pub over_tx: watch::Sender<bool>,
+    /// False while what a stream that was open here already has sent lately is being put in place.
+    ready: watch::Sender<bool>,
     /// Watched by a player that gives its name, and so says when it has gone.
     pub named: AtomicBool,
     /// When a television last asked what is kept of it.
@@ -528,6 +532,7 @@ impl StreamRelayManager {
                         stop_tx,
                         timeshift,
                         over_tx: watch::channel(false).0,
+                        ready: watch::channel(!coming_in).0,
                         named: AtomicBool::new(false),
                         asked_at: std::sync::Mutex::new(None),
                         failure: Arc::new(RwLock::new(None)),
@@ -553,6 +558,8 @@ impl StreamRelayManager {
 
         // Increment subscribers
         relay.active_subscribers.fetch_add(1, Ordering::SeqCst);
+        let guard = SubscriberGuard { relay: relay.clone(), released: AtomicBool::new(false) };
+        let _ = tokio::time::timeout(READY_WITHIN, relay.ready.subscribe().wait_for(|ready| *ready)).await;
 
         // Pre-roll buffer snapshot
         let pre_roll: Vec<Bytes> = {
@@ -561,7 +568,6 @@ impl StreamRelayManager {
         };
 
         let rx = relay.broadcast_tx.subscribe();
-        let guard = SubscriberGuard { relay: relay.clone(), released: AtomicBool::new(false) };
 
         Ok((pre_roll, rx, guard))
     }
@@ -660,6 +666,29 @@ impl StreamRelayManager {
     }
 }
 
+/// Puts away what came of a channel at `at_ms`, for every television that watches it. The error is why the
+/// relay has to stop.
+fn put_away(manager: &StreamRelayManager, relay: &ActiveRelay, at_ms: i64, chunk: &Bytes) -> Result<(), String> {
+    // Every television is served from what is kept, when it is kept.
+    if let Some(ts) = &relay.timeshift {
+        return ts.write_as_of(at_ms, chunk).map_err(|e| {
+            eprintln!("live rewind {}: the disk would not take it: {e}", relay.key);
+            manager.disk_trouble_until.store((manager.wall)() + DISK_TROUBLE_MS, Ordering::Relaxed);
+            format!("the Companion's disk would not take the stream: {e}")
+        });
+    }
+    let mut recent = relay.recent_chunks.write().unwrap_or_else(|e| e.into_inner());
+    recent.push_back(chunk.clone());
+    let mut total = relay.recent_bytes.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+    while total > PRE_ROLL_BYTES_MAX && recent.len() > 1 {
+        if let Some(front) = recent.pop_front() {
+            relay.recent_bytes.fetch_sub(front.len(), Ordering::Relaxed);
+            total = total.saturating_sub(front.len());
+        }
+    }
+    Ok(())
+}
+
 async fn run_upstream_ingest(
     manager: Arc<StreamRelayManager>,
     relay: Arc<ActiveRelay>,
@@ -670,9 +699,22 @@ async fn run_upstream_ingest(
     let host = host_of(&relay.upstream_url);
     let ours = at_home(&host);
     let mut coming: Option<crate::live_feed::Share> = None;
+    // What is open here already, for a recording, comes with its last seconds: a television that joins has a
+    // picture to start on, and enough of it to last until the provider sends more.
+    let mut joined = None;
+    if let Some((lately, share)) = manager.feeds.join_with_lately(&relay.upstream_url) {
+        joined = Some(share);
+        let (manager, relay, now, wall) = (manager.clone(), relay.clone(), Instant::now(), (manager.wall)());
+        let put = tokio::task::spawn_blocking(move || {
+            lately.iter().try_for_each(|(came, piece)| put_away(&manager, &relay, wall - now.saturating_duration_since(*came).as_millis() as i64, piece))
+        }).await;
+        why_stopped = put.unwrap_or_else(|e| Err(e.to_string())).err();
+    }
+    relay.ready.send_replace(true);
+    let disk_refused = why_stopped.is_some();
 
     'outer: loop {
-        if *stop_rx.borrow() {
+        if disk_refused || *stop_rx.borrow() {
             break 'outer;
         }
         if reconnects > 0 {
@@ -691,9 +733,12 @@ async fn run_upstream_ingest(
             break 'outer;
         }
         let headers = Default::default();
-        let answer = tokio::select! {
-            answer = manager.feeds.open(&relay.upstream_url, &headers) => answer,
-            _ = stop_rx.changed() => break 'outer,
+        let answer = match joined.take() {
+            Some(share) => Ok(share),
+            None => tokio::select! {
+                answer = manager.feeds.open(&relay.upstream_url, &headers) => answer,
+                _ = stop_rx.changed() => break 'outer,
+            },
         };
         let stream = match answer {
             Ok(share) => coming.insert(share),
@@ -740,25 +785,9 @@ async fn run_upstream_ingest(
                             relay.upstream_bytes_received.fetch_add(len as u64, Ordering::Relaxed);
                             relay.last_chunk_at_ms.store((manager.wall)(), Ordering::Relaxed);
 
-                            // Every television is served from what is kept, when it is kept.
-                            if let Some(ts) = &relay.timeshift {
-                                if let Err(e) = ts.write_chunk(&chunk) {
-                                    eprintln!("live rewind {}: the disk would not take it: {e}", relay.key);
-                                    manager.disk_trouble_until.store((manager.wall)() + DISK_TROUBLE_MS, Ordering::Relaxed);
-                                    why_stopped = Some(format!("the Companion's disk would not take the stream: {e}"));
-                                    break 'outer;
-                                }
-                            } else {
-                                let mut recent = relay.recent_chunks.write().unwrap_or_else(|e| e.into_inner());
-                                recent.push_back(chunk.clone());
-                                let mut total = relay.recent_bytes.fetch_add(len, Ordering::Relaxed) + len;
-                                while total > PRE_ROLL_BYTES_MAX && recent.len() > 1 {
-                                    if let Some(front) = recent.pop_front() {
-                                        let front_len = front.len();
-                                        relay.recent_bytes.fetch_sub(front_len, Ordering::Relaxed);
-                                        total = total.saturating_sub(front_len);
-                                    }
-                                }
+                            if let Err(why) = put_away(&manager, &relay, (manager.wall)(), &chunk) {
+                                why_stopped = Some(why);
+                                break 'outer;
                             }
 
                             let sub_count = relay.active_subscribers.load(Ordering::Relaxed);

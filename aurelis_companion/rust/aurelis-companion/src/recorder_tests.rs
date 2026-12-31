@@ -2,7 +2,7 @@
 //! the next one (30 Dec 2026: three programmes on Sky Documentaries, HTTP 401 each).
 use super::*;
 use crate::state::{test_config, test_state};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A provider that allows so many connections.
 pub(crate) struct Provider {
@@ -228,4 +228,121 @@ fn the_same_programme_booked_from_two_televisions_is_recorded_once() {
     ask("5", "BBC One Wales", "http://a.example/live/me/pw/9.ts").unwrap();
     ask("6", "BBC One Scotland", "http://a.example/live/me/pw/10.ts").unwrap();
     ask("7", "US: Sky Documentaries", "http://a.example/live/me/pw/11.ts").unwrap();
+}
+
+/// "Stop and delete this recording" stopped it and left it there, 407 MB, under a tab for conflicts (31 Dec 2026).
+#[tokio::test]
+async fn one_that_is_stopped_to_be_deleted_goes_at_once_with_its_file() {
+    let (p, h) = (provider(1).await, house());
+    let entry = book(&h.state, &p.channel(7), vec![], 60_000);
+    let running = tokio::spawn(capture_stream(h.state.clone(), entry.clone(), None));
+    let file = h.state.dvr.file_path(&entry.id);
+    soon("it is coming in", || h.state.dvr.feeds.has_open(&p.channel(7)) && file.exists()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.state.dvr.delete(&entry.id).unwrap();
+    assert!(h.state.dvr.list().is_empty() && h.state.dvr.external_list(Default::default()).is_empty(), "nobody is shown it again");
+    tokio::time::timeout(Duration::from_secs(3), running).await.expect("it stops at once").unwrap();
+    assert!(h.state.dvr.get(&entry.id).is_none() && !file.exists());
+    soon("the provider's connection is closed", || p.open.load(Ordering::SeqCst) == 0).await;
+    assert_eq!(h.state.dvr.used_bytes(), 0);
+}
+
+/// One that a restart cut off, or that ran out of room, is in several files.
+#[tokio::test]
+async fn one_in_several_files_is_deleted_with_all_of_them() {
+    let (p, h) = (provider(1).await, house());
+    let entry = book(&h.state, &p.channel(7), vec![], 60_000);
+    let first = h.state.dvr.file_path(&entry.id);
+    let files = [first.clone(), first.with_file_name(format!("{}.part1.ts", entry.id)), first.with_file_name(format!("{}.part2.ts", entry.id))];
+    for file in &files { std::fs::write(file, vec![0x47u8; 188]).unwrap(); }
+    let cut = CutOff { pieces: h.state.dvr.pieces_on_disk(&entry.id), at_ms: h.state.wall_ms() };
+    assert_eq!(cut.pieces, files);
+    let running = tokio::spawn(capture_stream(h.state.clone(), entry.clone(), Some(cut)));
+    soon("it goes on", || std::fs::metadata(&files[2]).unwrap().len() > 188).await;
+    h.state.dvr.delete(&entry.id).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), running).await.expect("it stops at once").unwrap();
+    assert_eq!(files.iter().filter(|f| f.exists()).count(), 0);
+}
+
+/// The same when nothing is coming in: a channel that is silent, or a provider that refuses.
+#[tokio::test]
+async fn one_that_gets_nothing_is_stopped_and_deleted_as_quickly() {
+    let app = axum::Router::new().fallback(|| async {
+        Body::from_stream(futures_util::stream::unfold(0, |n| async move {
+            if n > 0 { std::future::pending::<()>().await; }
+            Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![0x47u8; 188])), n + 1))
+        }))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("http://{}/live/me/pw/7.ts", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let refuses = provider(1).await;
+    refuses.refusing.store(true, Ordering::SeqCst);
+    for (url, by_the_other_door) in [(silent, false), (refuses.channel(7), true)] {
+        let h = house();
+        let entry = book(&h.state, &url, vec![], 60_000);
+        let running = tokio::spawn(capture_stream(h.state.clone(), entry.clone(), None));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Home Assistant's delete took the entry away and left the recording running to its end.
+        if by_the_other_door { h.state.dvr.external_delete(&entry.id).unwrap() } else { h.state.dvr.delete(&entry.id).unwrap() }
+        tokio::time::timeout(Duration::from_secs(3), running).await.expect("it stops at once").unwrap();
+        assert!(h.state.dvr.get(&entry.id).is_none() && !h.state.dvr.file_path(&entry.id).exists());
+    }
+}
+
+/// Deleted, and the Companion restarted before it had gone. One that was left there by an older Companion is
+/// not deleted behind anybody's back.
+#[tokio::test]
+async fn what_was_being_deleted_is_gone_after_a_restart_and_nothing_else_is() {
+    let h = house();
+    let dir = h.state.config.data_dir.clone();
+    let recording = |n: u32| {
+        let e = book(&h.state, &format!("http://p.example/live/me/pw/{n}.ts"), vec![], 60_000);
+        h.state.dvr.update_status(&e.id, RecordingStatus::Recording, None, None);
+        std::fs::write(h.state.dvr.file_path(&e.id), vec![1u8; 1000]).unwrap();
+        e
+    };
+    let going = recording(7);
+    let part = h.state.dvr.file_path(&going.id).with_file_name(format!("{}.part1.ts", going.id));
+    std::fs::write(&part, vec![1u8; 1000]).unwrap();
+    h.state.dvr.delete(&going.id).unwrap();
+    let older = recording(8);
+    h.state.dvr.update_status(&older.id, RecordingStatus::Cancelled, None, None);
+
+    let again = DvrStore::open_with_places(&dir, vec![], None, Arc::new(crate::state::now_ms));
+    assert_eq!(again.list().into_iter().map(|e| e.id).collect::<Vec<_>>(), [older.id.clone()]);
+    assert!(!again.file_path(&going.id).exists() && !part.exists() && again.file_path(&older.id).exists());
+    assert_eq!(again.used_bytes(), 1000);
+}
+
+/// Deleted in the moment its end was being written down, which brought it back as finished.
+#[test]
+fn a_recording_deleted_as_it_ends_is_not_brought_back() {
+    let h = house();
+    let entry = book(&h.state, "http://p.example/live/me/pw/7.ts", vec![], 60_000);
+    h.state.dvr.update_status(&entry.id, RecordingStatus::Recording, None, None);
+    std::fs::write(h.state.dvr.file_path(&entry.id), b"some of it").unwrap();
+    h.state.dvr.delete(&entry.id).unwrap();
+    h.state.dvr.finish_recording(&entry.id, RecordingStatus::Finished, 10, None);
+    assert!(h.state.dvr.get(&entry.id).is_none() && !h.state.dvr.file_path(&entry.id).exists());
+}
+
+/// A total kept beside the list went below nothing when the recording that had just finished was deleted.
+#[tokio::test]
+async fn the_space_used_is_what_the_recordings_take() {
+    let (p, h) = (provider(1).await, house());
+    let entry = book(&h.state, &p.channel(7), vec![], 1_500);
+    capture_stream(h.state.clone(), entry.clone(), None).await;
+    let size = std::fs::metadata(h.state.dvr.file_path(&entry.id)).unwrap().len();
+    assert!(size > 0);
+    assert_eq!(h.state.dvr.used_bytes(), size);
+    let another = book(&h.state, &p.channel(8), vec![], 1_500);
+    capture_stream(h.state.clone(), another.clone(), None).await;
+    let both = size + std::fs::metadata(h.state.dvr.file_path(&another.id)).unwrap().len();
+    assert!(both > size);
+    assert_eq!(h.state.dvr.used_bytes(), both);
+    h.state.dvr.delete(&entry.id).unwrap();
+    assert_eq!(h.state.dvr.used_bytes(), both - size);
+    h.state.dvr.delete(&another.id).unwrap();
+    assert_eq!(h.state.dvr.used_bytes(), 0);
 }

@@ -2,6 +2,17 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.76 — 31 Dec 2026
+
+- **A television that joins a recording has a picture at once.** Some providers send ten seconds of a channel at a time, and a television that joined between two of them had to wait for the next. The Companion now
+  keeps the last 20 seconds of each channel it is receiving, and starts a television far enough back that the picture lasts until more arrives.
+- **"Stop and delete" deletes.** A recording that was running was stopped, and then left on the disk. It now goes within a second or two, with every part of it, and is no longer listed from the moment you ask. Recordings that were
+  stopped before this update are left where they are: delete them from the list if you do not want them.
+- **A television that leaves the shared connection is counted.** It used to go to the provider by itself when its picture stopped, and the Companion went on counting one connection where there were two. The
+  television now says so, and is asked to come back.
+- **The space used is added up from the recordings themselves.** The total could go wrong after a delete, even below nothing.
+- The third needs the television app of the same day. With an older one the picture still stops for two or three seconds as it moves over.
+
 ## 0.2.75 — 31 Dec 2026
 
 - **A recording is no longer lost to one refusal.** Three programmes in one evening were given up the moment the provider said no. It is now asked again until the

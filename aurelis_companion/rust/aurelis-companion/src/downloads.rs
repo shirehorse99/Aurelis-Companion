@@ -465,7 +465,9 @@ fn next_wait(attempts: u32, unreachable: bool, asked_for_ms: i64) -> Option<i64>
 /// Writes down how it ended, or when to go on. One that came whole is only finished once its adverts are out.
 fn settle(state: &Arc<AppState>, entry: &RecordingEntry, source: usize, ended: Ended, took: Duration, had_ms: i64) {
     let id = entry.id.as_str();
-    let Some((bytes, job)) = state.dvr.get(id).and_then(|e| Some((e.bytes_written, e.download?))) else { return };
+    let Some((bytes, deleting, job)) = state.dvr.get(id).and_then(|e| Some((e.bytes_written, e.deleting, e.download?))) else { return };
+    // However it ended, one that was deleted meanwhile is not put back in the queue.
+    let ended = if deleting { Ended::Cancelled } else { ended };
     let got = job.got_ms;
     let secs = took.as_secs_f64().max(0.1);
     eprintln!(

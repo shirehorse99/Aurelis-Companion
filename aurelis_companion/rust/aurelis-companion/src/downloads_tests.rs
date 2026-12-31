@@ -369,6 +369,20 @@ async fn cancelling_takes_the_file_away() {
     assert!(!house.state.dvr.file_path(&asked.id).exists());
 }
 
+/// Cancelled in the moment its provider let go of it: it was put back in the queue, where nobody could see it.
+#[tokio::test]
+async fn one_that_is_cancelled_as_it_fails_is_not_fetched_again() {
+    for ended in [Ended::Dropped("the provider closed it".into()), Ended::GaveWay("the lounge".into()), Ended::Short("half of it".into())] {
+        let house = house();
+        let p = provider(vec![], Manner::Gone).await;
+        let asked = house.ask(vec![source("a", &p, 1)]).unwrap();
+        house.state.dvr.update_status(&asked.id, RecordingStatus::Recording, None, None);
+        house.state.dvr.delete(&asked.id).unwrap();
+        settle(&house.state, &asked, 0, ended, Duration::from_secs(1), 0);
+        assert!(house.state.dvr.get(&asked.id).is_none());
+    }
+}
+
 #[tokio::test]
 async fn what_may_be_asked_for() {
     let house = house();

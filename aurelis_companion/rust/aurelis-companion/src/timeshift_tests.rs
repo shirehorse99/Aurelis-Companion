@@ -176,6 +176,45 @@ async fn a_second_television_joins_a_little_behind_at_a_whole_picture() {
     assert_eq!(pid(&got), 0);
 }
 
+/// Ten seconds at once, every ten seconds, as one provider sends its channels (`.246`, 23 and 31 Dec 2026).
+/// A picture that starts now must last until the next ten come, whenever it is started.
+#[tokio::test]
+async fn a_television_joins_far_enough_back_to_last_until_the_next_piece() {
+    let r = rig(60, PLENTY);
+    r.write(&channel(120.0), 12, 10_000);
+    let last = r.now.load(Ordering::SeqCst) - 10_000;
+    for since in [100, 2_000, 5_000, 9_900] {
+        r.now.store(last + since, Ordering::SeqCst);
+        let (_, at) = r.kept.read_live();
+        let behind = r.kept.scan_at() - at.unwrap();
+        let next_in = 10_000 - since;
+        assert!(behind >= next_in + 2_000 && behind <= next_in + JOIN_BEHIND_MS + 2_100, "{since} ms after a piece: {behind}");
+    }
+    // It sends evenly now: a minute later nobody is kept further back than need be.
+    r.now.store(last + 10_000, Ordering::SeqCst);
+    r.write(&channel(70.0), 140, 500);
+    let (_, at) = r.kept.read_live();
+    let behind = r.kept.scan_at() - at.unwrap();
+    assert!((JOIN_BEHIND_MS..=JOIN_BEHIND_MS + 2_600).contains(&behind), "{behind}");
+    // A stream that was silent for a minute does not put anybody a minute back.
+    r.now.fetch_add(60_000, Ordering::SeqCst);
+    r.write(&channel(20.0), 20, 100);
+    let (_, at) = r.kept.read_live();
+    assert!(r.kept.scan_at() - at.unwrap() <= JOIN_MOST_BEHIND_MS + 2_100);
+}
+
+/// What was held of it before this began is put in place with the times it came at.
+#[test]
+fn pieces_that_came_before_this_began_are_kept_as_of_when_they_came() {
+    let r = rig(60, PLENTY);
+    for (n, piece) in channel(20.0).chunks(channel(20.0).len().div_ceil(20)).enumerate() {
+        r.kept.write_as_of(START - 20_000 + n as i64 * 1000, piece).unwrap();
+    }
+    assert_eq!(r.kept.epoch_ms(), Some(START - 20_000));
+    let info = r.kept.info();
+    assert!((START - 2_000..=START).contains(&info.end_ms), "{} of {START}", info.end_ms);
+}
+
 /// Radio in a stream, or a kind of picture that cannot be read: places go by the clock alone, and one
 /// with no clock by when it came.
 #[tokio::test]
