@@ -32,11 +32,16 @@ pub struct Pace {
     pub all_heard: Duration,
     /// How often the box is asked whether somebody else has taken a tuner meanwhile.
     pub look_every: Duration,
+    /// The box may be silent for this long before the tuner goes back: nobody can be seen to want one meanwhile.
+    pub silence: Duration,
+    /// Cut short before this it is no guide for the house. Every television listens for as long as this by itself.
+    pub enough: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Pace {
-        Pace { listen: Duration::from_secs(60), all_heard: Duration::from_secs(20), look_every: Duration::from_secs(2) }
+        let s = Duration::from_secs;
+        Pace { listen: s(60), all_heard: s(20), look_every: s(2), silence: s(20), enough: s(30) }
     }
 }
 
@@ -50,18 +55,24 @@ pub struct Failure {
     pub rest_ms: i64,
     /// Whoever was asked has said no: a television is not to ask it either.
     pub leave_alone: bool,
+    /// A television may well be able to, so it is left to them.
+    pub theirs: bool,
 }
 
 impl Failure {
     pub fn now(why: impl Into<String>) -> Failure {
-        Failure { why: why.into(), rest_ms: 0, leave_alone: false }
+        Failure { why: why.into(), rest_ms: 0, leave_alone: false, theirs: false }
     }
     /// A tuner was taken, for nothing: it is not taken again for every television that asks next.
     pub fn in_vain(why: impl Into<String>) -> Failure {
-        Failure { why: why.into(), rest_ms: 25 * 60_000, leave_alone: false }
+        Failure { why: why.into(), rest_ms: 25 * 60_000, leave_alone: false, theirs: false }
     }
     pub fn refused(why: impl Into<String>, rest_ms: i64) -> Failure {
-        Failure { why: why.into(), rest_ms, leave_alone: true }
+        Failure { why: why.into(), rest_ms, leave_alone: true, theirs: false }
+    }
+    /// What keeps the Companion from it does not keep a television from it, so nothing old is given out in its place.
+    pub fn theirs(self) -> Failure {
+        Failure { theirs: true, ..self }
     }
 }
 
@@ -184,26 +195,26 @@ impl Tuner {
 
     /// The broadcaster's own guide, off the air. `due` says why a tuner may be wanted in a moment, if it may.
     pub async fn listen(&self, due: Option<String>, pace: Pace) -> Result<(Box_, Tables), Failure> {
-        let who = self.who().await?;
+        let who = self.who().await.map_err(Failure::theirs)?;
         if let Some(why) = due {
             return Err(Failure::now(why));
         }
-        match self.in_use().await? {
+        match self.in_use().await.map_err(Failure::theirs)? {
             (_, busy) if busy > 0 => return Err(Failure::now("a tuner is in use, and the guide waits until none is")),
             // Held for a minute here, its only tuner would be missed. A television takes it for seconds.
             (0 | 1, _) => return Err(Failure::now("the box has one tuner, and that is kept for watching")),
             _ => {}
         }
-        let at = self.stream(self.frequency().await?);
+        let at = self.stream(self.frequency().await.map_err(Failure::theirs)?);
         let mut stream = tokio::time::timeout(PAGE_TIMEOUT, client()?.get(at).send()).await
-            .map_err(|_| Failure::now("the tuner did not begin to send"))?
-            .map_err(|e| Failure::now(format!("the tuner did not begin to send: {}", describe_err(e))))?;
+            .map_err(|_| Failure::now("the tuner did not begin to send").theirs())?
+            .map_err(|e| Failure::now(format!("the tuner did not begin to send: {}", describe_err(e))).theirs())?;
         if !stream.status().is_success() {
             return Err(Failure::now(format!("the tuner would not tune (HTTP {})", stream.status().as_u16())));
         }
         let (mut tables, mut came) = (Tables::default(), 0);
         let (begun, mut news) = (Instant::now(), Instant::now());
-        let wanted = self.another_is_taken(pace.look_every);
+        let wanted = self.another_is_taken(pace);
         tokio::pin!(wanted);
         let stopped = loop {
             tokio::select! {
@@ -217,38 +228,41 @@ impl Tuner {
                             news = Instant::now();
                         }
                     }
-                    Ok(None) => break Some("the tuner stopped sending".to_string()),
-                    Err(e) => break Some(format!("the tuner stopped sending: {}", describe_err(e))),
+                    Ok(None) => break Some(Failure::in_vain("the tuner stopped sending").theirs()),
+                    Err(e) => break Some(Failure::in_vain(format!("the tuner stopped sending: {}", describe_err(e))).theirs()),
                 },
             }
         };
         // Gives the tuner back.
         drop(stream);
+        if let Some(why) = stopped {
+            let (held, counts) = (begun.elapsed(), begun.elapsed() >= pace.enough && !tables.is_empty());
+            println!("aerial guide: {} after {} s and {} KB; {}", why.why, held.as_secs(), came / 1024, if counts { "what was heard by then counts" } else { "too little to be a guide for the house" });
+            if !counts {
+                return Err(why);
+            }
+        }
         if came < TOO_LITTLE {
-            return Err(stopped.map_or_else(|| Failure::in_vain("the aerial sent next to nothing: there may be no reception"), Failure::now));
+            return Err(Failure::in_vain("the aerial sent next to nothing: there may be no reception"));
         }
         if tables.is_empty() {
-            return Err(match stopped {
-                Some(why) => Failure::now(why),
-                None => Failure::refused("the broadcaster sends no guide that can be read", 24 * 3_600_000),
-            });
-        }
-        if let Some(why) = stopped {
-            println!("aerial guide: {} after {} s; what was heard by then counts", why, begun.elapsed().as_secs());
+            return Err(Failure::refused("the broadcaster sends no guide that can be read", 24 * 3_600_000));
         }
         Ok((who, tables))
     }
 
-    /// Ends when somebody else is using a tuner besides this, or the box no longer says.
-    async fn another_is_taken(&self, look_every: Duration) -> String {
-        let mut silent = 0;
+    /// Ends when somebody else is using a tuner besides this, or the box has not said for too long.
+    async fn another_is_taken(&self, pace: Pace) -> Failure {
+        let mut said = Instant::now();
         loop {
-            tokio::time::sleep(look_every).await;
+            tokio::time::sleep(pace.look_every).await;
             match self.in_use().await {
-                Ok((_, busy)) if busy > 1 => return "somebody wanted a tuner".to_string(),
-                Ok(_) => silent = 0,
-                Err(_) if silent == 2 => return "the tuner stopped saying what it is doing".to_string(),
-                Err(_) => silent += 1,
+                Ok((_, busy)) if busy > 1 => return Failure::now("somebody wanted a tuner"),
+                Ok(_) => said = Instant::now(),
+                Err(f) if said.elapsed() >= pace.silence => {
+                    return Failure::in_vain(format!("the box did not say for {} s whether anybody wanted a tuner: {}", said.elapsed().as_secs(), f.why)).theirs();
+                }
+                Err(_) => {}
             }
         }
     }

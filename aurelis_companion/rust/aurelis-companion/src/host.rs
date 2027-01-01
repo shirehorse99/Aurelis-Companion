@@ -25,6 +25,18 @@ pub struct HostFacts {
     pub cores: u32,
     pub load_1m: f64,
     pub label: String,
+    /// What the network card and the other end of its cable agreed on; `None` on Wi-Fi, or where it cannot be told.
+    pub line_mbps: Option<u32>,
+}
+
+/// Below this a line is somebody's fault to mend: every card of the last twenty years does 100, and most do 1000.
+pub const SLOW_LINE_MBPS: u32 = 100;
+
+impl HostFacts {
+    /// The line's speed, when it is too slow for what the Companion does.
+    pub fn slow_line(&self) -> Option<u32> {
+        self.line_mbps.filter(|m| *m < SLOW_LINE_MBPS)
+    }
 }
 
 /// What the operator chose for the picture store.
@@ -275,6 +287,19 @@ fn parse_vm_stat_reclaimable(text: &str) -> Option<u64> {
     seen.then(|| pages * page)
 }
 
+/// The speed of the line that leads out of here, as the kernel has it under `root`. The house's ran at 10 Mbps for a day
+/// after a restart, with a cable that had done 100, and nothing said so (1 Jan 2027).
+fn line_mbps(root: &Path) -> Option<u32> {
+    let routes = std::fs::read_to_string(root.join("proc/net/route")).ok()?;
+    let card = routes.lines().skip(1).find_map(|l| {
+        let mut f = l.split_whitespace();
+        let (card, to) = (f.next()?, f.next()?);
+        (to == "00000000" && !card.contains('/')).then_some(card)
+    })?;
+    // -1 where it is not known, and no answer at all on Wi-Fi.
+    std::fs::read_to_string(root.join("sys/class/net").join(card).join("speed")).ok()?.trim().parse().ok().filter(|m| *m > 0)
+}
+
 /// Measures the machine. `bench_score` is carried over from the last benchmark, because the
 /// benchmark is slow and runs on its own schedule.
 pub fn gather_facts(data_dir: &Path, picture_dir: Option<&Path>, bench_score: u64) -> Result<HostFacts, String> {
@@ -306,6 +331,7 @@ pub fn gather_facts(data_dir: &Path, picture_dir: Option<&Path>, bench_score: u6
         cores,
         load_1m: sysinfo::System::load_average().one,
         label: host_label(),
+        line_mbps: line_mbps(Path::new("/")),
     })
 }
 
@@ -341,6 +367,7 @@ mod tests {
             cores: 4,
             load_1m: 0.5,
             label: "Test host".into(),
+            line_mbps: Some(1000),
         }
     }
 
@@ -350,6 +377,25 @@ mod tests {
 
     fn on() -> PicturePolicy {
         PicturePolicy { enabled: true, picture_dir: None }
+    }
+
+    #[test]
+    fn the_line_is_the_one_that_leads_out() {
+        let root = crate::household::TempDir::new();
+        let put = |at: &str, text: &str| {
+            let p = root.0.join(at);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        assert_eq!(line_mbps(&root.0), None);
+        put("proc/net/route", "Iface\tDestination\tGateway \tFlags\nhassio\t00201EAC\t00000000\t0001\neno1\t00000000\t0101A8C0\t0003\n");
+        put("sys/class/net/hassio/speed", "10000\n");
+        assert_eq!(line_mbps(&root.0), None, "Wi-Fi has no speed to read");
+        for (text, want, slow) in [("10\n", Some(10), Some(10)), ("100\n", Some(100), None), ("1000\n", Some(1000), None), ("-1\n", None, None)] {
+            put("sys/class/net/eno1/speed", text);
+            assert_eq!(line_mbps(&root.0), want);
+            assert_eq!(HostFacts { line_mbps: want, ..good() }.slow_line(), slow);
+        }
     }
 
     #[test]

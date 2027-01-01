@@ -137,6 +137,8 @@ pub fn now_ms() -> i64 {
 /// What the status page prints beside the card.
 pub struct PageView {
     pub card: Card,
+    /// The speed of this machine's network line, when it is too slow.
+    pub slow_line: Option<u32>,
     pub paused: bool,
     pub pairing_code: Option<String>,
     pub jobs: Vec<(i64, String)>,
@@ -339,6 +341,7 @@ impl AppState {
         let now_ms = self.wall_ms();
         let inner = self.lock();
         PageView {
+            slow_line: inner.facts.slow_line(),
             card: {
                 let mut card = build_card(&inner, self.budget_mb, used, self.bundle.captured_at_ms());
                 apply_ai_runner(&mut card, self.config.ai_runner, inner.paused);
@@ -895,6 +898,7 @@ pub fn test_state_with(mut config: Config, clock: Clock) -> AppState {
         cores: 4,
         load_1m: 0.5,
         label: "Test host".into(),
+        line_mbps: Some(1000),
     };
     // The stores live in the data folder; a test that names none gets a private one.
     if !config.data_dir.is_dir() {

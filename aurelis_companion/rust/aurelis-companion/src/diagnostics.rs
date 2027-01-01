@@ -294,6 +294,10 @@ pub async fn startup_validation(state: &Arc<AppState>) -> Result<(), Vec<String>
         warnings.push(format!("Low free RAM: {} MB", facts.free_ram_mb));
     }
 
+    if let Some(mbps) = facts.slow_line() {
+        warnings.push(format!("Slow network line: {mbps} Mbps (most run at 1000); try another cable or socket"));
+    }
+
     // Load household bundle
     if let Err(e) = state.bundle.get().await {
         if !e.to_string().contains("no household settings are held") {

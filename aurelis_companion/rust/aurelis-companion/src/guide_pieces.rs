@@ -419,6 +419,10 @@ async fn fetch(state: &Arc<AppState>, ask: &Ask) -> Result<(), Failure> {
             (ready(ask, body).await?, who.name)
         }
         Ask::Tables(t) => {
+            // All a mast sends is some 25 Mbps. On a slower line most of it is lost, and the rest crowds out a recording.
+            if let Some(mbps) = state.facts().slow_line() {
+                return Err(Failure::now(format!("the Companion's network line is running at {mbps} Mbps, too slow for all that an aerial sends, so each television reads it for itself")).theirs());
+            }
             // One box is listened to at a time, and never by two at once.
             let gate = pieces.gate("aerial", 1);
             let _permit = gate.acquire().await;
@@ -438,7 +442,7 @@ async fn fetch(state: &Arc<AppState>, ask: &Ask) -> Result<(), Failure> {
             let _permit = gate.acquire().await;
             // It may have said no while this one waited its turn.
             if let Some(r) = pieces.resting("freeview", state.wall_ms()) {
-                return Err(Failure { why: r.why, rest_ms: 0, leave_alone: r.leave_alone });
+                return Err(Failure { leave_alone: r.leave_alone, ..Failure::now(r.why) });
             }
             let base = &from.freeview;
             let url = match ask {
@@ -564,7 +568,13 @@ fn settle(state: &AppState, ask: &Ask, outcome: &Result<(), Failure>) {
         }
         match ask {
             Ask::Listings(t) => book.aerials.entry(t.host.clone()).or_default().listings_trouble = trouble,
-            Ask::Tables(t) => book.aerials.entry(t.host.clone()).or_default().tables_trouble = trouble,
+            Ask::Tables(t) => {
+                let a = book.aerials.entry(t.host.clone()).or_default();
+                a.tables_trouble = trouble;
+                if f.theirs {
+                    a.tables = None;
+                }
+            }
             Ask::Week { region, .. } => book.regions.entry(*region).or_default().trouble = trouble,
             Ask::Region { .. } => {}
             Ask::Channel { guide, .. } => book.channels.entry(guide.clone()).or_default().trouble = trouble,
@@ -588,6 +598,9 @@ fn send_for(state: &Arc<AppState>, ask: &Ask) -> watch::Receiver<Landed> {
         // In a task of its own, so that whatever happens in it this one still says that it is over.
         let outcome = tokio::spawn(async move { fetch(&s, &a).await }).await.unwrap_or_else(|e| Err(Failure::now(format!("the work stopped: {e}"))));
         settle(&state, &ask, &outcome);
+        if outcome.as_ref().is_err_and(|f| f.theirs) && matches!(ask, Ask::Tables(_)) {
+            state.stores.guide.discard(&key, "as the televisions can have a newer one for themselves").await;
+        }
         state.pieces.lock().flying.remove(&key);
         let code = |f: &Failure| if f.leave_alone { StatusCode::LOCKED } else { StatusCode::BAD_GATEWAY };
         let _ = tx.send(Some(outcome.map_err(|f| (code(&f), f.why))));
@@ -761,6 +774,8 @@ mod tests {
         others: AtomicUsize,
         tuners: AtomicUsize,
         hushed: AtomicBool,
+        /// Its pages do not answer while it sends, for this many looks.
+        mute: AtomicUsize,
         /// How much of the sample is sent, in packets; 0 is all of it.
         part: AtomicUsize,
         listings: AtomicUsize,
@@ -800,6 +815,9 @@ mod tests {
             }
         }
         async fn status(AxState(t): T) -> axum::Json<Value> {
+            if t.listening.load(SeqCst) > 0 && t.mute.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return axum::Json(json!("busy"));
+            }
             let busy = t.others.load(SeqCst) + t.listening.load(SeqCst);
             axum::Json(json!((0..t.tuners.load(SeqCst)).map(|i| if i < busy { json!({"Resource": format!("tuner{i}"), "TargetIP": "192.168.3.9", "NetworkRate": 1}) } else { json!({"Resource": format!("tuner{i}")}) }).collect::<Vec<_>>()))
         }
@@ -857,7 +875,7 @@ mod tests {
             let clock = Arc::new(AtomicI64::new(NOW));
             let c = clock.clone();
             Arc::get_mut(&mut rig.state).unwrap().set_wall(Arc::new(move || c.load(SeqCst)));
-            let pace = Pace { listen: Duration::from_secs(3), all_heard: Duration::from_millis(150), look_every: Duration::from_millis(20) };
+            let pace = Pace { listen: Duration::from_secs(3), all_heard: Duration::from_millis(150), look_every: Duration::from_millis(20), silence: Duration::from_millis(300), enough: Duration::from_millis(600) };
             *rig.state.pieces.origins.lock().unwrap() = Origins { makers_guide: format!("http://{at}/api/guide"), freeview: format!("http://{at}"), pace };
             House { rig, town, at, clock }
         }
@@ -952,19 +970,85 @@ mod tests {
         h.town.tuners.store(2, SeqCst);
         h.rig.state.pieces.origins.lock().unwrap().pace.all_heard = Duration::from_secs(30);
         h.rig.state.pieces.origins.lock().unwrap().pace.listen = Duration::from_secs(30);
-        let town = h.town.clone();
-        let watches = async move {
-            while town.listening.load(SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        let watches = |after: u64| {
+            let town = h.town.clone();
+            async move {
+                while town.listening.load(SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                town.others.store(1, SeqCst);
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            town.others.store(1, SeqCst);
         };
         let begun = std::time::Instant::now();
-        let (heard, ()) = tokio::join!(h.ask(&ask), watches);
-        assert!(heard.is_ok(), "what was heard by then counts: {heard:?}");
+        let (heard, ()) = tokio::join!(h.ask(&ask), watches(200));
+        let (code, why) = heard.unwrap_err();
+        assert!(code == 502 && why.contains("somebody wanted a tuner"), "{code} {why}");
         h.free_again().await;
         assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        // They have finished, so the next to ask has it heard; and by half a minute there is a guide whoever comes.
+        h.town.others.store(0, SeqCst);
+        let (heard, ()) = tokio::join!(h.ask(&ask), watches(900));
+        assert_eq!(heard.expect("what was heard by then counts").1, "ok");
+        h.free_again().await;
+        assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
+    }
+
+    /// The first live reading (1 Jan 2027): three looks in a row failed, it stopped after 18 s, and the 2,645 programmes
+    /// it had by then were given to the house for an hour. A television by itself hears 10,000.
+    #[tokio::test]
+    async fn a_box_that_is_slow_to_say_is_listened_to_all_the_same() {
+        let h = House::new().await;
+        let ask = h.aerial("tables");
+        let pace = |listen, silence| {
+            let mut from = h.rig.state.pieces.origins.lock().unwrap();
+            from.pace = Pace { listen, all_heard: listen, silence, enough: Duration::from_secs(8), ..from.pace };
+        };
+        pace(Duration::from_secs(1), Duration::from_secs(10));
+        h.town.mute.store(5, SeqCst);
+        assert_eq!(h.ask(&ask).await.unwrap().1, "ok");
+        h.free_again().await;
+        // One that never says has its tuner back, nothing is given out, and the reason is kept.
+        h.later(HOUR);
+        h.rig.state.pieces.write(|b| b.aerials.clear());
+        h.rig.state.stores.guide.discard(&format!("piece:aerial:{}:tables", h.at), "for the test").await;
+        h.town.mute.store(usize::MAX, SeqCst);
+        pace(Duration::from_secs(30), Duration::from_millis(300));
+        let begun = std::time::Instant::now();
+        let (code, why) = h.ask(&ask).await.unwrap_err();
+        h.free_again().await;
+        assert!(code == 502 && why.contains("whether anybody wanted a tuner: the tuner did not say what it is doing"), "{code} {why}");
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert!(h.town.mute.load(SeqCst) < usize::MAX - 1, "one look is not silence");
+        // Nor is a tuner taken again for each television that asks next.
+        let tuned = h.town.tuned.load(SeqCst);
+        for _ in 0..4 {
+            assert_eq!(h.ask(&ask).await.unwrap_err().0, 503);
+        }
+        assert_eq!(h.town.tuned.load(SeqCst), tuned);
+    }
+
+    /// The house's own state on 1 Jan 2027: a 10 Mbps line, and a poor reading already held. It was to be given out for
+    /// twelve hours, and a television that is given one does not listen for itself.
+    #[tokio::test]
+    async fn on_a_slow_line_the_aerial_is_left_to_the_televisions() {
+        let h = House::new().await;
+        let (ask, makers) = (h.aerial("tables"), h.aerial("listings"));
+        h.ask(&ask).await.unwrap();
+        h.free_again().await;
+        let line = |mbps| h.rig.state.update_facts(crate::host::HostFacts { line_mbps: mbps, ..h.rig.state.facts() });
+        line(Some(10));
+        h.later(2 * HOUR);
+        for _ in 0..2 {
+            let (code, why) = h.ask(&ask).await.unwrap_err();
+            assert!(code == 502 && why.contains("10 Mbps"), "{code} {why}");
+        }
+        assert_eq!((h.town.tuned.load(SeqCst), h.rig.state.pieces.book().aerials[&h.at].tables), (1, None));
+        h.ask(&makers).await.expect("what is small is still read once for the house");
+        // A new cable, and it is the Companion's again within a minute.
+        line(Some(1000));
+        assert_eq!(h.ask(&ask).await.unwrap().1, "ok");
+        assert_eq!((h.town.tuned.load(SeqCst), h.rig.state.pieces.book().aerials[&h.at].tables_trouble.clone()), (2, None));
     }
 
     #[tokio::test]

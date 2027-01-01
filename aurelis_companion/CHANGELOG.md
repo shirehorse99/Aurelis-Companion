@@ -2,6 +2,15 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.78 — 1 Jan 2027
+
+- **It says when its own network line is slow.** The Overview page and the log give the speed when the computer's network cable runs below 100 Mbps. A worn cable or socket can bring it down to 10, which is too
+  little for two HD channels at once, and nothing said so until now.
+- **The aerial's guide is only kept when it was heard properly.** The first reading stopped after 18 seconds, because the tuner did not answer while it was sending, and a small part of the guide was given to the
+  house as the whole. A tuner that is slow to answer is now listened to all the same. A reading that is cut short in its first half minute is not kept.
+- **What the Companion cannot read well is left to the televisions.** On a slow line, or when it cannot reach the tuner, it says so, and each television reads the aerial for itself. An old copy is no longer
+  given out in place of that.
+
 ## 0.2.77 — 1 Jan 2027
 
 - **It keeps every guide the house uses, not only the guide files.** The aerial's own guide, Freeview's week ahead and the listings some providers give one channel at a time were read by every television for

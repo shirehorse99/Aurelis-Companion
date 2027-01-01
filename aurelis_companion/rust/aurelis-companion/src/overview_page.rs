@@ -158,6 +158,9 @@ fn needs_doing(view: &PageView, operator: bool) -> String {
     for p in view.dvr_places.iter().filter(|p| p.problem.is_some()) {
         out.push(format!("<strong>Nothing can be recorded to {}.</strong> {}", escape(&place_name(p)), escape(&first_up(&plain(p.problem.as_deref().unwrap_or(""))))));
     }
+    if let Some(mbps) = view.slow_line {
+        out.push(format!("<strong>This machine's network line is running at {mbps} Mbps.</strong> Most run at 1000. Recordings, downloads and shared channels can break up on it, and the televisions read the aerial's guide for themselves. A worn cable or socket is the usual reason: try another."));
+    }
     if c.host.disk_free_mb < LOW_DISK_MB {
         out.push(format!("<strong>This machine's disk is nearly full.</strong> {} is left.", size_mb(c.host.disk_free_mb)));
     }
@@ -753,7 +756,9 @@ fn every(minutes: u64) -> String {
 /// Why a guide could not be downloaded, in a sentence; the network's own words when they say more than that.
 fn guide_trouble(why: &str) -> String {
     if why.contains("error sending request") || why.contains("tcp connect") || why.contains("timed out") {
-        "the provider is not answering.".to_string()
+        // A tuner is the household's own box, and no provider.
+        let own = why.split(": ").next().filter(|w| w.starts_with("the tuner") || w.starts_with("the box"));
+        own.map_or("the provider is not answering.".to_string(), |w| format!("{}.", escape(w)))
     } else {
         format!("{}.", escape(plain(why).trim_end_matches('.')))
     }
@@ -1242,5 +1247,17 @@ mod tests {
         assert_eq!(needs_doing(&view, true), "");
         view.card.host.disk_free_mb = 900;
         assert!(needs_doing(&view, true).contains("900 MB is left"));
+        view.card.host.disk_free_mb = 50_000;
+        s.update_facts(crate::host::HostFacts { line_mbps: Some(10), ..s.facts() });
+        view.slow_line = s.page_view().slow_line;
+        assert!(needs_doing(&view, true).contains("network line is running at 10 Mbps"));
+        s.update_facts(crate::host::HostFacts { line_mbps: Some(100), ..s.facts() });
+        assert_eq!(s.page_view().slow_line, None);
+    }
+
+    #[test]
+    fn a_tuner_that_does_not_answer_is_not_called_a_provider() {
+        assert_eq!(guide_trouble("the tuner did not answer: error sending request: tcp connect error: No route to host"), "the tuner did not answer.");
+        assert_eq!(guide_trouble("error sending request: tcp connect error: No route to host"), "the provider is not answering.");
     }
 }
