@@ -182,7 +182,7 @@ async fn writes_sample_pages() {
         ("lineup", crate::lineup_tv::render(&busy, &state.lineup, true, &crate::lineup_tv::page_query(""))),
         ("table", status_page::render_lineup(&busy, &state.lineup, true, &table)),
         ("sports-extra", crate::sports_extra_page::render(&busy, &state.lineup, true, "SPORT_EXTRA")),
-        ("diagnostics", crate::diagnostics_page::render(&crate::diagnostics::run_diagnostics(&state, &state.diagnostics).await)),
+        ("diagnostics", crate::diagnostics_page::render(&crate::diagnostics::run_diagnostics(&state, &state.diagnostics).await, &state.dvr.list())),
         ("ai-models", crate::ai_models::render(&state.ai_models, state.wall_ms())),
         ("sources", crate::sources_ui::sample_page()),
     ];

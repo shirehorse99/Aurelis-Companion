@@ -2,6 +2,16 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.79 — 1 Jan 2027
+
+- **A channel's own trailers come out with the adverts.** They were left in, because they run for no fixed length as adverts do. The Companion now listens for what comes round again in the same file, such as the sponsor's clip at each
+  end of a break and the channel's sting, and takes a break out as far as that. A clip that belongs to the programme, such as a quiz's sting, is left alone.
+- **A download begins and ends with its programme,** also when that was over some minutes before its listed time and the channel went on with adverts and trailers.
+- **A break with a piece missing goes whole.** When a few seconds of the provider's stream were lost in the middle of a break, half of its adverts stayed in.
+- **What you already have is gone over once more,** one at a time, when nothing is recording and nobody is watching it. Downloads are cut again where something was left. In recordings, which are never cut, the marked breaks reach further.
+- **Diagnostics shows what was heard in a recording.** When adverts or a channel's own trailers are left in, or something is missing, its silences and how loud it was are listed there, for the last twelve recordings. Until
+  now a recording had to be copied off the computer to find out why.
+
 ## 0.2.78 — 1 Jan 2027
 
 - **It says when its own network line is slow.** The Overview page and the log give the speed when the computer's network cable runs below 100 Mbps. A worn cable or socket can bring it down to 10, which is too

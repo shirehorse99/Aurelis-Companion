@@ -9,13 +9,23 @@
 //! hundredth of a second or two. The pauses in a programme do not.
 //!
 //! **Only what is certain goes.** One such gap is chance and proves nothing; a break is a run of them.
-//! What cannot be placed on that measure (a trailer, the channel's own voice) stays in, because an advert
-//! left in is a nuisance and a scene cut out is a loss nobody can see has happened.
+//! An advert left in is a nuisance and a scene cut out is a loss nobody can see has happened.
+//!
+//! A channel's own trailers keep to no such length. What ends them is the sponsor's clip or the channel's
+//! sting, and those are known by being heard more than once in the file (`again.rs`). So a break that is
+//! certain reaches as far as the clip that closes it ([`find`]); what opens a programme shows where it
+//! starts, and heard again near the listed end, where it is over (owner, 1 Jan 2027: "some adverts which
+//! are owned by the channel advertising new programs etc , these are still left in").
 
+use crate::again::{self, Clip};
 use crate::ts_cut::{self, Keep};
 use crate::ts_file::{self, Key, Reading, SECOND};
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
+
+/// Raised when what can be told from the sound changes, so that what was looked through before is looked
+/// through once more. 1: the channel's own clips, by being heard again (1 Jan 2027).
+pub const RULES: u32 = 1;
 
 /// A silence shorter than this is a pause, longer than this is not a join.
 const JOIN: std::ops::RangeInclusive<i64> = SECOND * 3 / 10..=4 * SECOND;
@@ -53,6 +63,23 @@ const CLIPS: usize = 3;
 const CLIPS_FROM: i64 = 2 * 60 * SECOND;
 const CLIPS_TO: i64 = 60 * SECOND;
 const STILL: i64 = 10 * 60 * SECOND;
+/// How far after its last advert a break can go on to the clip that closes it. Three on Sky Documentaries went
+/// 47, 57 and 57 seconds: trailers, and the sponsor.
+const REACH: i64 = 90 * SECOND;
+/// And how far before its first one the clip that opens it can begin.
+const REACH_BACK: i64 = 30 * SECOND;
+/// A run this close to a break, with such a clip at its other end, is the rest of it, and some of the stream
+/// between them was lost: four seconds were, and a minute and a half of adverts stayed in.
+const LOST: i64 = 45 * SECOND;
+/// A clip of the channel's is heard about its breaks and nowhere else: some way after one, and never more than a
+/// moment ([`LOST`]) before. One heard anywhere else is the programme's.
+const ABOUT: i64 = 100 * SECOND;
+/// Two clips this close follow on.
+const NEXT: i64 = SECOND;
+/// A programme starts no later than this into its file, and is over no longer than this before its listed
+/// end: one was by 3 minutes 45.
+const OPENING: i64 = 4 * 60 * SECOND;
+const CLOSING: i64 = 8 * 60 * SECOND;
 /// When more than this much in ten looks like adverts, the measure is wrong, not the programme.
 const MOST_IN_TEN: i64 = 4;
 
@@ -167,6 +194,193 @@ pub fn over(silences: &[(i64, i64)], heard_to: i64) -> Vec<Run> {
     found
 }
 
+/// Whether two silences are a whole number of tens of seconds apart, as the joins of an advert are.
+fn tens(a: (i64, i64), b: (i64, i64)) -> bool {
+    fits(a, b) == Some(true)
+}
+
+/// How many silences between these times end an advert that began at another of them.
+fn adverts_in(silences: &[(i64, i64)], from: i64, to: i64) -> usize {
+    let here: Vec<_> = silences.iter().filter(|s| s.0 >= from && s.1 <= to).collect();
+    (1..here.len()).filter(|j| here[..*j].iter().any(|a| tens(**a, *here[*j]))).count()
+}
+
+/// Whether what plays between two silences runs for a whole number of seconds. Everything a channel puts in
+/// a break does: from the last advert's start to the sponsor's end was 66.97, 66.99 and 57.00.
+fn whole_seconds(a: (i64, i64), b: (i64, i64)) -> bool {
+    let long = b.0 - a.1 + HUSH;
+    (long - (long + SECOND / 2) / SECOND * SECOND).abs() <= NEAR
+}
+
+/// What the sound says of a file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Found {
+    pub breaks: Vec<Run>,
+    /// Where the clip that opens the programme ends.
+    pub starts: Option<i64>,
+    /// The silence the programme ends in, before the same clip closes it.
+    pub over: Option<(i64, i64)>,
+}
+
+/// The breaks, each as far as the clips that open and close it, and where the programme starts and is over.
+/// `cut` is for a file whose breaks were taken out before this was known: what was left of each is beside
+/// the place it was taken from.
+pub fn find(reading: &Reading, listed: Option<i64>, cut: bool) -> Found {
+    let silences = &reading.silences;
+    let mut found = breaks(silences);
+    if cut {
+        for seam in &reading.seams {
+            // Half a silence from each side of the cut, and then the end of an advert and the silence after it.
+            let Some(first) = silences.iter().find(|s| s.0 - NEAR <= *seam && *seam <= s.1 + NEAR).copied() else { continue };
+            let last = silences.iter().rfind(|s| s.0 >= first.0 && s.0 <= seam + NEXT).copied().unwrap_or(first);
+            if !found.iter().any(|b| b.first.0 <= first.0 && last.1 <= b.last.1) {
+                found.push(Run { first, last, exact: 0 });
+            }
+        }
+        found.sort_by_key(|b| b.first.0);
+    }
+    let end = listed.map(|l| reading.from + l);
+    let lesser: Vec<Run> = runs(silences).into_iter().filter(|r| r.exact > 0).collect();
+    // Two adverts in a row are not enough to cut by, but a clip beside them is no further from a break.
+    let about = |t: i64| t - reading.from <= OPENING || end.is_some_and(|e| t >= e - CLOSING)
+        || found.iter().chain(lesser.iter().filter(|r| r.exact > 1)).any(|b| t >= b.first.0 - LOST && t <= b.last.1 + ABOUT);
+    let heard = again::clips(silences, &reading.print, about);
+    let opening = opening(reading, &found, &heard);
+    let (clips, its_own): (Vec<Clip>, Vec<Clip>) = heard.iter().cloned().partition(|c| c.heard.iter().all(|t| about(*t)));
+    for b in &mut found {
+        draw_in(b, silences, &its_own);
+    }
+
+    let was = found.clone();
+    // A sponsor's clip touches a break somewhere. One that is only ever heard a minute away from any is a show's.
+    let touches = |c: &Clip| c.heard.iter().any(|t| was.iter().chain(lesser.iter().filter(|r| r.exact > 1)).any(|b| t + c.length() >= b.first.0 - NEXT && *t <= b.last.1 + NEXT));
+    let clips: Vec<Clip> = clips.into_iter().filter(touches).collect();
+    let mut closing: Vec<Clip> = Vec::new();
+    for b in &mut found {
+        closing.extend(reach(b, &clips, &lesser));
+    }
+    // A sponsor has several clips, and may use none of them twice. Its others are cut like it and stand in the same place.
+    for (b, twin) in found.iter_mut().zip(twins(&was, silences, &its_own)) {
+        if let Some(c) = twin.filter(|c| c.after.0 > b.last.0 && c.after.0 - b.first.1 <= *BREAK.end()) {
+            b.last = c.after;
+            closing.push(c);
+        }
+    }
+    for b in &mut found {
+        if !closing.iter().any(|c| c.after == b.last) {
+            let like: Vec<Clip> = closing.iter().flat_map(|c| again::cut_like(silences, c)).collect();
+            reach(b, &like, &[]);
+        }
+    }
+    closing.retain(|c| found.iter().any(|b| b.last == c.after));
+    // A place where a break was cut, and nothing of it left.
+    let found: Vec<Run> = found.into_iter().zip(&was).filter(|(b, was)| b.exact > 0 || b.last.0 > was.last.0).map(|(b, _)| b).collect();
+    let mut whole: Vec<Run> = Vec::new();
+    for b in found {
+        match whole.last_mut().filter(|w| b.first.0 <= w.last.1) {
+            Some(w) => w.last = w.last.max(b.last),
+            None => whole.push(b),
+        }
+    }
+    let over = opening.as_ref().zip(end).and_then(|((clip, _), end)| over_at(reading, clip, &closing, end));
+    Found { breaks: whole, starts: opening.map(|o| o.1), over }
+}
+
+/// For each break, the clip that closes it where another break is closed by one cut to the same pattern: as long,
+/// with as long a silence either side, and each of them over a whole number of seconds after its break's last
+/// join. On Sky Documentaries one was 4.45 and the other 4.48, and both were over 57 seconds after it. Any one of
+/// these can be chance; all of them together were never so in 3,900 made-up shows. An advert's ten seconds say nothing here.
+fn twins(breaks: &[Run], silences: &[(i64, i64)], its_own: &[Clip]) -> Vec<Option<Clip>> {
+    let beyond: Vec<Vec<Clip>> = breaks.iter().map(|b| {
+        silences.windows(2).filter(|w| w[0].0 >= b.last.0 && w[0].0 - b.last.1 <= REACH)
+            .filter(|w| again::LENGTH.contains(&(w[1].0 - w[0].1)) && whole_seconds(w[0], w[1]) && !tens(w[0], w[1]) && whole_seconds(b.last, w[1]))
+            .map(|w| Clip { before: w[0], after: w[1], heard: vec![w[0].1] })
+            .filter(|c| !its_own.iter().any(|o| o.heard.iter().any(|t| (t - c.before.1).abs() <= SECOND / 3)))
+            .collect()
+    }).collect();
+    (0..breaks.len()).map(|i| {
+        let others = || beyond.iter().enumerate().filter(move |(j, _)| *j != i).flat_map(|(_, c)| c);
+        beyond[i].iter().rfind(|c| others().any(|o| o.before != c.before && o.is_cut_like(c))).cloned()
+    }).collect()
+}
+
+/// A break ends at its last certain join where what follows is the programme's own: a pause a loose fit from
+/// the last advert, and then a sting heard all through the show, had been enough to take a minute with them.
+fn draw_in(b: &mut Run, silences: &[(i64, i64)], its_own: &[Clip]) {
+    let places: Vec<(i64, i64)> = its_own.iter().flat_map(|c| c.heard.iter().map(|t| (*t, *t + c.length()))).collect();
+    let beside = |s: &(i64, i64)| places.iter().any(|p| (p.0 - s.1).abs() <= SECOND / 3 || (p.1 - s.0).abs() <= SECOND / 3);
+    let joins: Vec<(i64, i64)> = silences.iter().copied().filter(|s| s.0 >= b.first.0 && s.1 <= b.last.1 && !beside(s)).collect();
+    let sure: Vec<(i64, i64)> = (0..joins.len()).filter(|i| (0..joins.len()).any(|j| tens(joins[*i.min(&j)], joins[*i.max(&j)]))).map(|i| joins[i]).collect();
+    let (Some(first), Some(last)) = (sure.first(), sure.last()) else { return };
+    if places.iter().any(|p| p.1 > last.1 && p.0 < b.last.1) {
+        b.last = *last;
+    }
+    if places.iter().any(|p| p.0 < first.0 && p.1 > b.first.0) {
+        b.first = *first;
+    }
+}
+
+/// Takes a break as far as the channel's own clips either side of it. The one it ends with, if any.
+fn reach(b: &mut Run, clips: &[Clip], lesser: &[Run]) -> Option<Clip> {
+    let was = *b;
+    let (mut first, mut last) = (b.first, b.last);
+    // The far side of something lost.
+    for r in lesser {
+        if r.first.0 < first.0 && r.last.0 <= first.0 && first.0 - r.last.1 <= LOST {
+            let opens = clips.iter().filter(|c| c.before.0 >= r.first.0 - REACH_BACK && c.before.0 <= r.first.1 + REACH_BACK && c.after.0 <= r.last.1);
+            first = opens.map(|c| c.before).min().unwrap_or(first);
+        }
+        if r.last.0 > last.0 && r.first.0 >= last.0 && r.first.0 - last.1 <= LOST && clips.iter().any(|c| c.before.0 >= r.last.0 && c.before.0 - r.last.1 <= REACH) {
+            last = r.last;
+        }
+    }
+    let after = |last: (i64, i64), far: i64| clips.iter().rev().find(|c| {
+        c.after.1 > last.1 && c.before.1 >= last.0 && c.before.0 - last.1 <= far && (c.before.0 - last.1 <= NEXT || whole_seconds(last, c.after))
+    });
+    let mut ends = after(last, REACH);
+    while let Some(c) = ends.and_then(|c| after(c.after, NEXT)) {
+        ends = Some(c);
+    }
+    last = ends.map_or(last, |c| c.after);
+    while let Some(c) = clips.iter().find(|c| {
+        c.before.0 < first.0 && c.after.0 <= first.1 && first.0 - c.after.1 <= REACH_BACK && (first.0 - c.after.1 <= NEXT || whole_seconds(c.before, first))
+    }) {
+        first = c.before;
+    }
+    if last.0 - first.1 > *BREAK.end() {
+        return None;
+    }
+    (b.first, b.last) = (first, last);
+    ends.filter(|_| b.last != was.last).cloned()
+}
+
+/// The last clip before the programme starts, and where it ends: two of the channel's own, one straight after
+/// the other, with an advert before them. The same two open a break, so not with adverts after them.
+fn opening(reading: &Reading, found: &[Run], heard: &[Clip]) -> Option<(Clip, i64)> {
+    let places: Vec<(i64, i64, &Clip)> = heard.iter().flat_map(|c| c.heard.iter().map(move |t| (*t, t + c.length(), c)))
+        .filter(|p| p.0 - reading.from <= OPENING).collect();
+    places.iter().filter(|b| {
+        let follows = places.iter().any(|a| (-NEXT / 5..=NEXT).contains(&(b.0 - a.1)) && adverts_in(&reading.silences, reading.from, a.0 + NEAR) > 0);
+        follows && adverts_in(&reading.silences, b.1 - NEAR, b.1 + REACH) == 0
+            && !found.iter().any(|f| f.first.0 - reading.from > EDGE && f.first.0 <= b.1 + REACH)
+    }).max_by_key(|b| b.1).map(|b| (b.2.clone(), b.1))
+}
+
+/// The silence before the clip that opened the programme is heard again about its listed end, with adverts
+/// after it and nothing that brings a programme back from a break.
+fn over_at(reading: &Reading, clip: &Clip, closing: &[Clip], end: i64) -> Option<(i64, i64)> {
+    let places: Vec<i64> = clip.heard.iter().copied().filter(|t| *t >= end - CLOSING).collect();
+    places.iter().filter(|t| **t <= end + LISTED_END).find_map(|t| {
+        let next = places.iter().copied().find(|n| n > t).unwrap_or(reading.to);
+        let back = closing.iter().flat_map(|c| {
+            let like = again::cut_like(&reading.silences, c);
+            c.heard.iter().copied().chain(like.into_iter().map(|l| l.before.1)).collect::<Vec<_>>()
+        }).any(|b| b > t + EDGE && b < next);
+        let before = reading.silences.iter().copied().find(|s| (s.1 - t).abs() <= SECOND / 3)?;
+        (!back && adverts_in(&reading.silences, *t, t + 3 * 60 * SECOND) >= 2).then_some(before)
+    })
+}
+
 /// What stays of a file, and what went.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
@@ -178,15 +392,17 @@ pub struct Plan {
     pub after: i64,
 }
 
-/// What to keep, or why the file is left as it is. `listed` is how long the programme was to run for.
-pub fn plan(reading: &Reading, listed: Option<i64>) -> Result<Plan, String> {
-    let found = breaks(&reading.silences);
+/// What to keep, or why the file is left as it is. `listed` is how long the programme was to run for, and
+/// `cut` whether its breaks were taken out once before.
+pub fn plan(reading: &Reading, listed: Option<i64>, cut: bool) -> Result<Plan, String> {
+    let Found { breaks: found, starts, over } = find(reading, listed, cut);
     let mut plan = Plan { keep: Vec::new(), breaks: 0, before: 0, after: 0 };
-    let mut from: Option<Key> = None;
-    let mut open = true;
-    for b in &found {
+    let mut from: Option<Key> = starts.and_then(|at| starts_on(at, reading));
+    plan.before = from.map_or(0, |k| k.at - reading.from);
+    let (began, mut open) = (from, true);
+    for b in found.iter().filter(|b| began.is_none_or(|f| b.first.0 > f.at) && over.is_none_or(|o| b.first.0 < o.0)) {
         let back = comes_back(b.last, &reading.keys);
-        if b.first.0 - reading.from <= EDGE {
+        if began.is_none() && b.first.0 - reading.from <= EDGE {
             let Some(key) = back else { continue };
             plan.before = key.at - reading.from;
             from = Some(key);
@@ -194,8 +410,8 @@ pub fn plan(reading: &Reading, listed: Option<i64>) -> Result<Plan, String> {
         }
         let (to, end) = goes_out(b.first, &reading.keys);
         let left = reading.to - b.last.1;
-        let over = listed.is_some_and(|l| b.last.1 - reading.from >= l - LISTED_END && left <= RUN_ON);
-        if left <= EDGE || over {
+        let last = listed.is_some_and(|l| b.last.1 - reading.from >= l - LISTED_END && left <= RUN_ON);
+        if left <= EDGE || last {
             plan.after = reading.to - to;
             plan.keep.push(Keep { from, to, end });
             open = false;
@@ -206,6 +422,12 @@ pub fn plan(reading: &Reading, listed: Option<i64>) -> Result<Plan, String> {
         plan.keep.push(Keep { from, to, end });
         plan.breaks += 1;
         from = Some(key);
+    }
+    if let Some(end) = over.filter(|_| open) {
+        let (to, end) = goes_out(end, &reading.keys);
+        plan.after = reading.to - to;
+        plan.keep.push(Keep { from, to, end });
+        open = false;
     }
     if let Some(next) = listed.filter(|_| open).and_then(|l| next_programme(reading, &found, reading.from + l)) {
         let (to, end) = goes_out(next, &reading.keys);
@@ -239,7 +461,7 @@ const LEFT_AFTER: i64 = 12 * SECOND;
 pub fn mark(from: impl std::io::Read, mut go_on: impl FnMut() -> Result<(), String>) -> Result<Vec<(i64, i64)>, String> {
     let reading = ts_file::read(from, |_| go_on())?;
     let ms = |t: i64| (t - reading.from) / (SECOND / 1000);
-    let found = breaks(&reading.silences);
+    let found = find(&reading, None, false).breaks;
     let marked: Vec<(i64, i64)> = found.iter().filter_map(|b| {
         let start = if b.first.0 - reading.from <= EDGE { reading.from } else { goes_out(b.first, &reading.keys).0 };
         let end = comes_back(b.last, &reading.keys)?.at;
@@ -272,6 +494,14 @@ fn next_programme(reading: &Reading, breaks: &[Run], end: i64) -> Option<(i64, i
         let before = own[..i].iter().filter(|s| s.1 >= own[i].0 - STILL).count();
         (clips >= CLIPS && before <= 1 && reading.to - own[i].1 <= RUN_ON + CLIPS_FROM).then(|| if sponsor(own[i], own[i + 1]) { own[i] } else { own[i + 1] })
     })
+}
+
+/// The picture a programme starts on, where the clip before it ends at `at`.
+fn starts_on(at: i64, reading: &Reading) -> Option<Key> {
+    match reading.silences.iter().find(|s| (s.0 - at).abs() <= SECOND / 3) {
+        Some(s) => comes_back(*s, &reading.keys),
+        None => reading.keys.iter().rev().find(|k| k.at <= at + NEAR).copied(),
+    }
 }
 
 /// Where the programme leaves off for a break that starts with this silence.
@@ -308,10 +538,13 @@ pub struct Tidied {
 
 /// Looks through `path` and writes what is worth keeping to `new`, or says why it was left alone. The
 /// file at `path` is not touched, and `new` is only whole when this succeeds.
-pub fn tidy(path: &Path, new: &Path, listed_ms: i64, mut go_on: impl FnMut() -> Result<(), String>) -> Result<Tidied, String> {
+///
+/// `cut` is for one whose breaks have been taken out before. `listed_ms` is then what is left of its time, or
+/// nought when its end is as it should be already.
+pub fn tidy(path: &Path, new: &Path, listed_ms: i64, cut: bool, mut go_on: impl FnMut() -> Result<(), String>) -> Result<Tidied, String> {
     let open = || std::fs::File::open(path).map_err(|e| format!("the file could not be opened: {e}"));
     let reading = ts_file::read(open()?, |_| go_on())?;
-    let plan = plan(&reading, (listed_ms > 0).then_some(listed_ms * (SECOND / 1000)))?;
+    let plan = plan(&reading, (listed_ms > 0).then_some(listed_ms * (SECOND / 1000)), cut)?;
     let out = std::fs::File::create(new).map_err(|e| format!("no new file could be made: {e}"))?;
     ts_cut::cut(BufReader::with_capacity(1 << 20, open()?), BufWriter::with_capacity(1 << 20, &out), &reading, &plan.keep, |_| go_on())?;
     out.sync_all().map_err(|e| format!("the new file could not be written: {e}"))?;
@@ -346,13 +579,17 @@ mod look {
         for x in runs(&r.silences) { println!("run   {:.2} to {:.2} exact {}", s(x.first.0), s(x.last.1), x.exact); }
         for x in breaks(&r.silences) { println!("BREAK {:.2} to {:.2} exact {}", s(x.first.0), s(x.last.1), x.exact); }
         let listed: i64 = std::env::var("LISTED_S").ok().and_then(|l| l.parse().ok()).unwrap_or(0);
-        match plan(&r, (listed > 0).then_some(listed * SECOND)) {
+        let cut = std::env::var("CUT").is_ok();
+        let told = find(&r, (listed > 0).then_some(listed * SECOND), cut);
+        for x in &told.breaks { println!("FOUND {:.2} to {:.2}", s(x.first.0), s(x.last.1)); }
+        println!("starts {:?} over {:?}", told.starts.map(s), told.over.map(|o| s(o.1)));
+        match plan(&r, (listed > 0).then_some(listed * SECOND), cut) {
             Ok(p) => for k in &p.keep { println!("KEEP from {:?} to {:.2} key {}", k.from.map(|f| s(f.at)), s(k.to.min(r.to)), k.end.is_some()); },
             Err(why) => println!("LEFT: {why}"),
         }
         if let Ok(new) = std::env::var("NEW_TS") {
             let began = std::time::Instant::now();
-            println!("{:?} in {:.1} s", tidy(Path::new(&std::env::var("READ_TS").unwrap()), Path::new(&new), listed * 1000, || Ok(())), began.elapsed().as_secs_f64());
+            println!("{:?} in {:.1} s", tidy(Path::new(&std::env::var("READ_TS").unwrap()), Path::new(&new), listed * 1000, cut, || Ok(())), began.elapsed().as_secs_f64());
         }
         if std::env::var("ALL").is_ok() { for x in &r.silences { println!("silence {:.3} {:.3} {:.3}", s(x.0), s(x.1), s(x.1 - x.0)); } }
     }

@@ -472,6 +472,37 @@ async fn one_that_finished_before_is_seen_to_when_nobody_has_it_open() {
     assert_eq!(house.now(&id).download.unwrap().adverts, None);
 }
 
+/// What was looked through before more could be told from the sound is looked through once more, and what was
+/// taken out of it then is still counted.
+#[tokio::test]
+async fn one_looked_through_by_older_rules_is_looked_through_once_more() {
+    let (house, sent) = (house(), with_adverts());
+    let p = provider(sent.clone(), Manner::Well).await;
+    let id = house.ask(vec![source("a", &p, 1)]).unwrap().id;
+    step(&house.state).await;
+    let adverts = || house.now(&id).download.unwrap().adverts.unwrap();
+    let (first, cut) = (adverts(), house.file(&id));
+    assert_eq!(first.rules, crate::adverts::RULES);
+
+    // Nothing was left of the break, so nothing more goes, and what was done is still what it says.
+    house.state.dvr.note_download(&id, |d| d.adverts.as_mut().unwrap().rules = 0);
+    tidy_one(&house.state).await;
+    assert_eq!((adverts(), house.file(&id)), (first.clone(), cut));
+
+    // One the older rules found nothing in.
+    std::fs::write(house.state.dvr.file_path(&id), &sent).unwrap();
+    house.state.dvr.note_download(&id, |d| d.adverts = Some(Adverts { why: Some("no advert breaks were found".into()), ..Default::default() }));
+    tidy_one(&house.state).await;
+    assert_eq!(adverts(), first);
+
+    // And one that two minutes went from already, with a break in it still.
+    std::fs::write(house.state.dvr.file_path(&id), &sent).unwrap();
+    house.state.dvr.note_download(&id, |d| d.adverts = Some(Adverts { breaks: 1, removed_ms: 120_000, before_ms: 30_000, ..Default::default() }));
+    tidy_one(&house.state).await;
+    let now = adverts();
+    assert_eq!((now.breaks, now.removed_ms, now.before_ms, now.why), (1, first.removed_ms + 120_000, 30_000, None));
+}
+
 #[tokio::test]
 async fn one_whose_adverts_cannot_be_found_is_whole_all_the_same_and_says_why() {
     let house = house();
@@ -534,6 +565,10 @@ async fn a_recordings_breaks_are_marked_and_the_recording_left_whole() {
     assert!(mark_one(&house.state).await);
     assert_eq!(house.now("older").advert_breaks.unwrap().why.as_deref(), Some("no advert breaks were found"));
     assert!(!mark_one(&house.state).await, "each is looked through once");
+    house.state.dvr.note_breaks("newer", Marks { at: "1-2".into(), ..Default::default() });
+    assert!(mark_one(&house.state).await, "and once more when more can be told");
+    assert_eq!(house.now("newer").advert_breaks.unwrap(), marks);
+    assert!(!mark_one(&house.state).await);
     tidy_one(&house.state).await;
     assert_eq!(house.file("newer"), sent, "a recording is never cut");
 }

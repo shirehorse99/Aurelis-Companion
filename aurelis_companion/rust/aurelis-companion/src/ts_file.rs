@@ -214,15 +214,42 @@ pub struct Reading {
     /// Where its clock first jumps. A player counts the jump as time and this does not, so past it the
     /// two no longer agree on where anything is.
     pub joined: Option<i64>,
+    /// How loud it was at its loudest in each tenth of a second, 1.0 being as loud as can be, and when the
+    /// first of them began. Empty unless asked for.
+    pub levels: Vec<f32>,
+    pub levels_from: i64,
+    pub print: Print,
+    /// Where one piece of sound does not follow on from the last to the thousandth of a second: something was
+    /// lost there, or cut out. A file that has had its breaks taken out has one at seven cuts in eight.
+    pub seams: Vec<i64>,
+}
+
+/// How strong the sound was in each fiftieth of a second, in half decibels above silence: enough to know
+/// a clip again when it comes round, in 180 KB an hour.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Print {
+    pub from: i64,
+    pub steps: Vec<u8>,
+}
+
+/// One step of a [`Print`].
+pub const STEP: i64 = SECOND / 50;
+
+/// As [`read`], keeping the levels too.
+pub fn read_with_levels(from: impl Read, go_on: impl FnMut(u64) -> Result<(), String>) -> Result<Reading, String> {
+    read_as(from, Ear { measures: true, prints: true, ..Default::default() }, go_on)
 }
 
 /// Reads the whole file. `go_on` is asked every few megabytes, and says why to stop.
-pub fn read(from: impl Read, mut go_on: impl FnMut(u64) -> Result<(), String>) -> Result<Reading, String> {
+pub fn read(from: impl Read, go_on: impl FnMut(u64) -> Result<(), String>) -> Result<Reading, String> {
+    read_as(from, Ear { prints: true, ..Default::default() }, go_on)
+}
+
+fn read_as(from: impl Read, mut ear: Ear, mut go_on: impl FnMut(u64) -> Result<(), String>) -> Result<Reading, String> {
     let mut packets = Packets::new(from);
     let mut programme = Programme::default();
     let mut clock = Clock::default();
     let mut out = Reading { from: i64::MAX, to: i64::MIN, ..Default::default() };
-    let mut ear = Ear::default();
     let mut look = Look::default();
     let mut asked = 0u64;
     while let Some((offset, p)) = packets.next().map_err(|e| format!("the file could not be read: {e}"))? {
@@ -363,9 +390,51 @@ struct Ear {
     latm: Option<Latm>,
     samples: Vec<f32>,
     quiet_from: Option<f64>,
+    /// Whether it keeps how loud everything was.
+    measures: bool,
+    /// Whether it keeps a [`Print`], and the step of it that is being added up: which, the sum and how many.
+    prints: bool,
+    adding: (usize, f64, u32),
 }
 
+/// Further on than this from the last one is the clock jumping, not time passing.
+const LEVELS_APART: usize = 6000;
+
 impl Ear {
+    fn add_to_print(&mut self, at: f64, part: &[f32], out: &mut Reading) {
+        if out.print.steps.is_empty() && self.adding.2 == 0 {
+            out.print.from = at as i64;
+        }
+        let step = ((at - out.print.from as f64) / STEP as f64).max(0.0) as usize;
+        if step != self.adding.0 {
+            self.end_step(out);
+            self.adding = (step, 0.0, 0);
+        }
+        self.adding.1 += part.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>();
+        self.adding.2 += part.len() as u32;
+    }
+
+    fn end_step(&mut self, out: &mut Reading) {
+        let (step, sum, n) = self.adding;
+        if n > 0 && step >= out.print.steps.len() && step < out.print.steps.len() + LEVELS_APART * 5 {
+            out.print.steps.resize(step, 0);
+            out.print.steps.push((20.0 * (sum / f64::from(n)).max(1e-12).log10() + 120.0) as u8);
+        }
+    }
+
+    fn measure(at: f64, part: &[f32], out: &mut Reading) {
+        if out.levels.is_empty() {
+            out.levels_from = at as i64;
+        }
+        let tenth = ((at - out.levels_from as f64) / (SECOND / 10) as f64).max(0.0) as usize;
+        if tenth < out.levels.len() + LEVELS_APART {
+            if tenth >= out.levels.len() {
+                out.levels.resize(tenth + 1, 0.0);
+            }
+            out.levels[tenth] = part.iter().fold(out.levels[tenth], |m, s| m.max(s.abs()));
+        }
+    }
+
     fn hear(&mut self, bytes: &[u8], when: Option<i64>, kind: u8, out: &mut Reading) {
         if let Some(at) = when {
             self.due = Some((self.held.len(), at));
@@ -379,6 +448,9 @@ impl Ear {
                 break;
             }
             if let Some((_, at)) = self.due.take_if(|d| d.0 <= i) {
+                if self.now.is_some_and(|n| (at as f64 - n).abs() > (SECOND / 1000) as f64) {
+                    out.seams.push(at);
+                }
                 self.now = Some(at as f64);
             }
             if let Some(now) = self.now {
@@ -417,17 +489,24 @@ impl Ear {
             self.loud(now, out);
             return;
         }
-        let channels = (self.samples.len() / samples.max(1)).max(1);
+        let samples_heard = std::mem::take(&mut self.samples);
+        let channels = (samples_heard.len() / samples.max(1)).max(1);
         let step = 128 * channels;
-        for n in 0..self.samples.len().div_ceil(step) {
-            let part = &self.samples[n * step..((n + 1) * step).min(self.samples.len())];
+        for (n, part) in samples_heard.chunks(step).enumerate() {
             let at = now + (n * 128) as f64 * SECOND as f64 / f64::from(rate);
+            if self.measures {
+                Self::measure(at, part, out);
+            }
+            if self.prints {
+                self.add_to_print(at, part, out);
+            }
             if part.iter().all(|s| s.abs() < QUIET) {
                 self.quiet_from.get_or_insert(at);
             } else {
                 self.loud(at, out);
             }
         }
+        self.samples = samples_heard;
     }
 
     fn loud(&mut self, at: f64, out: &mut Reading) {
@@ -442,6 +521,7 @@ impl Ear {
         if let Some(now) = self.now {
             self.loud(now, out);
         }
+        self.end_step(out);
     }
 }
 

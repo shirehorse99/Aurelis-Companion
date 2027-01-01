@@ -116,6 +116,19 @@ pub struct Adverts {
     pub why: Option<String>,
     /// When to look again, for a reason that may pass; nought when this is the last word.
     pub again_at_ms: i64,
+    /// What could be told from the sound when it was looked through ([`crate::adverts::RULES`]).
+    pub rules: u32,
+}
+
+impl Adverts {
+    /// Whether it is to be looked through once more: what stood in the way may have passed, or more can be told now.
+    fn is_due(&self, now: i64) -> bool {
+        due(self.again_at_ms, self.rules, now)
+    }
+}
+
+fn due(again_at_ms: i64, rules: u32, now: i64) -> bool {
+    if again_at_ms > 0 { again_at_ms <= now } else { rules < crate::adverts::RULES }
 }
 
 /// Where the advert breaks are in a recording. A download can be fetched again if a cut were wrong and a
@@ -131,6 +144,8 @@ pub struct Marks {
     /// When to look again, for a reason that may pass; nought when this is the last word.
     #[serde(skip_serializing_if = "is_nought")]
     pub again_at_ms: i64,
+    /// As [`Adverts::rules`].
+    pub rules: u32,
 }
 
 fn is_nought(n: &i64) -> bool {
@@ -252,7 +267,7 @@ async fn mark_one(state: &Arc<AppState>) -> bool {
     let now = state.wall_ms();
     let next = state.dvr.list().into_iter().filter(|e| {
         matches!(e.status, RecordingStatus::Finished | RecordingStatus::Partial) && e.download.is_none()
-            && e.advert_breaks.as_ref().is_none_or(|m| m.again_at_ms > 0 && m.again_at_ms <= now)
+            && e.advert_breaks.as_ref().is_none_or(|m| due(m.again_at_ms, m.rules, now))
             && !state.dvr.in_use(&e.id)
     }).max_by_key(|e| e.scheduled_start_ms);
     let Some(entry) = next else { return false };
@@ -277,11 +292,11 @@ async fn mark_one(state: &Arc<AppState>) -> bool {
     let marks = match came {
         Ok(found) => {
             eprintln!("recording {id}: {} advert breaks marked in {secs:.0} s", found.len());
-            Marks { at: found.iter().map(|(from, to)| format!("{from}-{to}")).collect::<Vec<_>>().join(","), ..Default::default() }
+            Marks { at: found.iter().map(|(from, to)| format!("{from}-{to}")).collect::<Vec<_>>().join(","), rules: crate::adverts::RULES, ..Default::default() }
         }
         Err((why, may_pass)) => {
             eprintln!("recording {id}: adverts not marked after {secs:.0} s: {why}");
-            Marks { why: Some(why), again_at_ms: if may_pass { state.wall_ms() + LOOK_AGAIN_MS } else { 0 }, ..Default::default() }
+            Marks { why: Some(why), again_at_ms: if may_pass { state.wall_ms() + LOOK_AGAIN_MS } else { 0 }, rules: crate::adverts::RULES, ..Default::default() }
         }
     };
     state.dvr.note_breaks(&id, marks);
@@ -298,7 +313,7 @@ async fn tidy_one(state: &Arc<AppState>) {
     }
     let next = all.into_iter().find(|e| {
         matches!(e.status, RecordingStatus::Finished | RecordingStatus::Partial)
-            && e.download.as_ref().is_some_and(|d| d.adverts.as_ref().is_none_or(|a| a.again_at_ms > 0 && a.again_at_ms <= now))
+            && e.download.as_ref().is_some_and(|d| d.adverts.as_ref().is_none_or(|a| a.is_due(now)))
             && !state.dvr.in_use(&e.id)
     });
     if let Some(entry) = next {
@@ -310,7 +325,13 @@ async fn tidy_one(state: &Arc<AppState>) {
 /// changed for one that has been written whole, read back and found to be the right length.
 async fn take_adverts_out(state: &Arc<AppState>, id: &str) {
     let Some(entry) = state.dvr.get(id) else { return };
-    let listed = entry.scheduled_end_ms - entry.scheduled_start_ms;
+    // One whose breaks were taken out before is looked through for what was left of them.
+    let was = entry.download.as_ref().and_then(|d| d.adverts.clone()).filter(|a| a.removed_ms > 0);
+    let listed = match &was {
+        Some(w) if w.after_ms > 0 => 0,
+        _ => entry.scheduled_end_ms - entry.scheduled_start_ms - was.as_ref().map_or(0, |w| w.removed_ms),
+    };
+    let cut = was.is_some();
     let path = state.dvr.file_path(id);
     let new = path.with_extension(crate::dvr::CUT);
     let began = Instant::now();
@@ -318,7 +339,7 @@ async fn take_adverts_out(state: &Arc<AppState>, id: &str) {
         Err(why) => Err((why, true)),
         Ok(()) => {
             let (dvr, watch, from, to) = (state.dvr.clone(), id.to_string(), path.clone(), new.clone());
-            let job = tokio::task::spawn_blocking(move || crate::adverts::tidy(&from, &to, listed, || {
+            let job = tokio::task::spawn_blocking(move || crate::adverts::tidy(&from, &to, listed, cut, || {
                 // A television may be reading from the same disk.
                 std::thread::sleep(Duration::from_millis(10));
                 match dvr.get(&watch).map(|e| e.status) {
@@ -346,12 +367,24 @@ async fn take_adverts_out(state: &Arc<AppState>, id: &str) {
                 done.breaks, done.before / 1000, done.after / 1000, done.removed / 60_000, done.length / 60_000,
             );
             state.dvr.download_progress(id, done.bytes, done.length);
-            Adverts { breaks: done.breaks, removed_ms: done.removed, before_ms: done.before, after_ms: done.after, length_ms: done.length, ..Default::default() }
+            let was = was.unwrap_or_default();
+            Adverts {
+                breaks: done.breaks.max(was.breaks),
+                removed_ms: done.removed + was.removed_ms,
+                before_ms: done.before + was.before_ms,
+                after_ms: done.after + was.after_ms,
+                length_ms: done.length,
+                rules: crate::adverts::RULES,
+                ..Default::default()
+            }
         }
         Err((why, may_pass)) => {
             let _ = std::fs::remove_file(&new);
             eprintln!("download {id}: adverts left in after {secs:.0} s: {why}");
-            Adverts { why: Some(why), again_at_ms: if may_pass { state.wall_ms() + LOOK_AGAIN_MS } else { 0 }, ..Default::default() }
+            let again_at_ms = if may_pass { state.wall_ms() + LOOK_AGAIN_MS } else { 0 };
+            // What was taken out before is still out.
+            let (why, was) = (was.is_none().then_some(why), was.unwrap_or_default());
+            Adverts { why, again_at_ms, rules: crate::adverts::RULES, ..was }
         }
     };
     state.dvr.note_download(id, |d| d.adverts = Some(adverts));

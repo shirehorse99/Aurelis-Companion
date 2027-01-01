@@ -1,7 +1,9 @@
 mod adverts;
+mod again;
 mod ai_jobs;
 mod starter;
 mod guide_channels;
+mod heard;
 mod guide_listings;
 mod guide_login;
 mod ai_runner;
@@ -184,7 +186,7 @@ async fn diagnostics_view(State(state): State<Arc<AppState>>, peer: Option<Conne
     if !lineup_editor_request(peer, &headers) {
         return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Diagnostics is only available from Home Assistant or this machine").into_response();
     }
-    let page = diagnostics_page::render(&diagnostics::run_diagnostics(&state, &state.diagnostics).await);
+    let page = diagnostics_page::render(&diagnostics::run_diagnostics(&state, &state.diagnostics).await, &state.dvr.list());
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
 }
 
@@ -252,7 +254,7 @@ async fn protect_request(mut req: Request, next: Next) -> Response {
     }
     let path = req.uri().path();
     let ui_action = path.starts_with("/ui/");
-    let browser_page = matches!(path, "/" | "/lineup" | "/sources" | "/sports-extra" | "/ai-models" | "/diagnostics" | "/metrics");
+    let browser_page = matches!(path, "/" | "/lineup" | "/sources" | "/sports-extra" | "/ai-models" | "/diagnostics" | "/diagnostics/heard" | "/metrics");
     if (ui_action || browser_page)
         && peer.is_some_and(|ip| !status_page::is_lineup_editor(Some(ip), req.headers().contains_key("x-ingress-path")))
     {
@@ -1351,6 +1353,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/lineup", get(lineup_view))
         .route("/sports-extra", get(sports_extra_view))
         .route("/diagnostics", get(diagnostics_view))
+        .route("/diagnostics/heard", get(heard::route))
         .route("/ai-models", get(ai_models_view))
         .route("/sources", get(sources_ui::get))
         .route("/ui/guide_channels", get(ui_guide_channels))
