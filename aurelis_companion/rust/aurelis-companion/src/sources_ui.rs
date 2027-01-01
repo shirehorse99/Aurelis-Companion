@@ -110,6 +110,20 @@ struct Revision {
     bundle: Value,
 }
 
+/// A source on the household's list, by kind and name alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub kind: String,
+    pub name: String,
+}
+
+/// The household's sources, or None while there is no list to read.
+pub async fn listed(state: &AppState) -> Option<Vec<Listed>> {
+    let held = load(state).await.ok()?;
+    let of = |s: &Value| Some(Listed { kind: s["type"].as_str()?.trim().to_ascii_lowercase(), name: s["name"].as_str()?.trim().to_string() });
+    Some(held.bundle["sources"].as_array()?.iter().filter_map(of).collect())
+}
+
 async fn load(state: &AppState) -> Result<Revision, (StatusCode, &'static str)> {
     let key = state.auth.household_secret().ok_or((
         StatusCode::CONFLICT,

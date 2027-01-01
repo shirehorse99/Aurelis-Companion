@@ -521,7 +521,7 @@ impl GuideSources {
     }
 
     /// The guide a television means by `id`, which may be the id another address of the same login has.
-    fn answering(&self, id: &str) -> Option<Source> {
+    pub fn answering(&self, id: &str) -> Option<Source> {
         self.source(id).or_else(|| self.lock().sources.iter().find(|s| s.other_ids.iter().any(|o| o == id)).cloned())
     }
 

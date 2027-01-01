@@ -21,7 +21,9 @@ mod downloads;
 mod dvr;
 mod live_feed;
 mod glm_jwt;
+mod aerial_guide;
 mod guide_parse;
+mod guide_pieces;
 mod guide_store;
 mod host;
 mod household;
@@ -48,6 +50,7 @@ pub mod stream_probe;
 pub mod transcode;
 pub mod ts_cut;
 pub mod ts_file;
+mod ts_tables;
 pub mod stage;
 pub mod tuner;
 mod update_hold;
@@ -1246,6 +1249,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/picture/get", post(picture_store::get_route))
         .route("/v1/broadcasters", post(broadcasters::route))
         .route("/v1/guide_listings", post(guide_listings::route))
+        .route("/v1/guide/piece", post(guide_pieces::route))
         .route(ai_jobs::PATH, post(ai_jobs::submit_route))
         .route("/v1/ai/jobs/mine", get(ai_jobs::mine_route))
         .route("/v1/ai/jobs/:id", get(ai_jobs::get_route).delete(ai_jobs::delete_route))
@@ -1441,10 +1445,11 @@ async fn tracing_middleware(req: Request, next: Next) -> Response {
 /// Whether a request is worth a line in the log. Five televisions ask these every few seconds all day, and a log of nothing else had
 /// pushed out what happened to a paused channel an hour before (24 Dec 2026). One that was refused, failed or was slow always is.
 fn worth_a_line(path: &str, status: u16, seconds: f64) -> bool {
-    const ROUTINE: [&str; 18] = [
+    const ROUTINE: [&str; 19] = [
         "/healthz", "/metrics", "/v1/card", "/v1/challenge", "/v1/device/seen", "/v1/notifications/poll", "/v1/notifications/active",
         "/v1/tv/commands", "/v1/tv/state", "/v1/tv/states", "/v1/tuner/heartbeat", "/v1/tuner/status", "/v1/relay/status",
         "/v1/relay/timeshift/info", "/v1/dvr/boxes/report", "/v1/ai/get", "/v1/ai/jobs/:id", "/v1/ai/jobs/mine",
+        "/v1/guide/piece",
     ];
     // Held open on purpose until something changes, so its time says nothing.
     if path == "/v1/lineup/tv/overrides" {
@@ -1597,6 +1602,7 @@ async fn main() {
     tokio::spawn(guide_store::run_scheduler(state.clone()));
     // Once: clear a stale "parsing" and parse what is held but unparsed, out of date or missing its file.
     tokio::spawn(guide_store::startup_sweep(state.clone()));
+    tokio::spawn(guide_pieces::run(state.clone()));
     tokio::spawn(monitor_devices(state.clone()));
     // Reads nothing until a television asks for it, and stops when they stop asking.
     tokio::spawn(broadcasters::run(state.clone()));

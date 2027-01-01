@@ -83,6 +83,8 @@ pub struct AppState {
     disk: Box<dyn DiskUsage>,
     pub stores: Arc<Stores>,
     pub guides: crate::guide_store::GuideSources,
+    /// Guides that do not come as one file: the aerial's, Freeview's week, and channels' own listings.
+    pub pieces: crate::guide_pieces::Pieces,
     /// The master's sealed household bundle, held opaque for followers (Task 9b).
     pub bundle: crate::bundle_store::BundleStore,
     /// Provider calls a television handed over, sealed at rest (stage 2).
@@ -150,6 +152,10 @@ pub struct PageView {
     pub betfair_last: Option<crate::betfair_relay::LastCall>,
     /// Each registered guide and what became of its parse.
     pub guides: Vec<crate::guide_store::GuideRow>,
+    /// What is held of the guides that do not come as one file.
+    pub pieces: crate::guide_pieces::Book,
+    /// The household's sources, by kind and name, for which of them have no guide.
+    pub sources: Vec<crate::sources_ui::Listed>,
     /// Household DVR recordings.
     pub dvr_recordings: Vec<crate::dvr::RecordingEntry>,
     pub dvr_places: Vec<crate::dvr::RecordingPlace>,
@@ -192,6 +198,7 @@ impl AppState {
             budget_mb,
             disk: Box::new(stores.budget.clone()),
             guides: crate::guide_store::GuideSources::load(&config.data_dir),
+            pieces: crate::guide_pieces::Pieces::open(&config.data_dir),
             bundle: crate::bundle_store::BundleStore::open(&config.data_dir),
             ai_jobs: crate::ai_jobs::JobStore::open(&config.data_dir, wall.clone()),
             betfair: crate::betfair_relay::Relay::new(),
@@ -305,15 +312,17 @@ impl AppState {
     }
 
     /// The card as the wire carries it: the protocol's card plus `aiJobs`, the counts of jobs the
-    /// runner holds, and `capabilities.betfairRelay`. (The extra keys are read by televisions that
+    /// runner holds, and `capabilities.betfairRelay` and `guidePieces`. (The extra keys are read by televisions that
     /// know them and ignored by the rest; the protocol crate, which ships inside every television's
     /// native library, is left alone.)
     pub fn card_json(&self) -> serde_json::Result<String> {
         let card = self.card();
         let relay_on = !card.declined.contains_key(crate::betfair_relay::CAPABILITY);
+        let pieces = card.capabilities.guide_store;
         let mut v = serde_json::to_value(card)?;
         v["aiJobs"] = serde_json::to_value(self.ai_jobs.counts())?;
         v["capabilities"][crate::betfair_relay::CAPABILITY] = serde_json::Value::Bool(relay_on);
+        v["capabilities"][crate::guide_pieces::CAPABILITY] = serde_json::Value::Bool(pieces);
         serde_json::to_string(&v)
     }
 
@@ -354,6 +363,8 @@ impl AppState {
             now_ms,
             betfair_last: self.betfair.last_call(),
             guides: self.guides.page_rows(&self.stores.guide),
+            pieces: self.pieces.book(),
+            sources: self.pieces.listed(),
             dvr_recordings: self.dvr.list(),
             dvr_places: self.dvr.places(),
             broadcasters: self.broadcasters.view(now_ms),
@@ -613,6 +624,7 @@ pub async fn unpair(state: &Arc<AppState>) -> Result<(), crate::auth::Refusal> {
             if let Err(why) = s.guides.clear().await {
                 eprintln!("unpair: {why}");
             }
+            s.pieces.clear();
             // Only the Companion's own subfolder: the rest of the operator's folder is theirs.
             if let Some(dir) = s.config.picture_dir.as_ref().map(|d| crate::store::picture_root(Some(d), &s.config.data_dir)) {
                 match tokio::fs::remove_dir_all(&dir).await {

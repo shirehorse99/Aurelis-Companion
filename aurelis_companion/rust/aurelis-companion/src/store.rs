@@ -694,27 +694,38 @@ impl BlobStore {
 
     /// Stores `bytes` under `id`, replacing what was there.
     pub async fn put_bytes(&self, id: &str, bytes: &[u8], meta: Meta) -> Result<(), StoreRefusal> {
-        self.put_inner(id, bytes, Some(bytes.len() as u64), meta, Conflict::Replace).await
+        self.put_inner(id, bytes, Some(bytes.len() as u64), meta, Conflict::Replace, self.at_once()).await
+    }
+
+    /// For a piece of a guide: there are hundreds in a row, each cheap to fetch again, and the whole index is not
+    /// written after every one. A crash in the second or so before it is costs those pieces.
+    pub async fn put_small(&self, id: &str, bytes: &[u8], meta: Meta) -> Result<(), StoreRefusal> {
+        self.put_inner(id, bytes, Some(bytes.len() as u64), meta, Conflict::Replace, false).await
+    }
+
+    /// Whether a put of this kind is on disk, index and all, before it returns.
+    fn at_once(&self) -> bool {
+        self.kind == Kind::Guide
     }
 
     pub async fn put_bytes_with(&self, id: &str, bytes: &[u8], meta: Meta, conflict: Conflict) -> Result<(), StoreRefusal> {
-        self.put_inner(id, bytes, Some(bytes.len() as u64), meta, conflict).await
+        self.put_inner(id, bytes, Some(bytes.len() as u64), meta, conflict, self.at_once()).await
     }
 
     /// Stores a stream of any size. It is written to a temporary file as it arrives and refused
     /// the moment it passes the whole budget.
     pub async fn put<R: AsyncRead + Unpin>(&self, id: &str, reader: R, meta: Meta) -> Result<(), StoreRefusal> {
-        self.put_inner(id, reader, None, meta, Conflict::Replace).await
+        self.put_inner(id, reader, None, meta, Conflict::Replace, self.at_once()).await
     }
 
     /// A stream whose size the caller knows (a Content-Length): the floor and the budget are
     /// judged up front and room is made before a byte is written.
     #[allow(dead_code)] // Task 7's guides and pictures
     pub async fn put_sized<R: AsyncRead + Unpin>(&self, id: &str, reader: R, size_hint: Option<u64>, meta: Meta) -> Result<(), StoreRefusal> {
-        self.put_inner(id, reader, size_hint, meta, Conflict::Replace).await
+        self.put_inner(id, reader, size_hint, meta, Conflict::Replace, self.at_once()).await
     }
 
-    async fn put_inner<R: AsyncRead + Unpin>(&self, id: &str, mut reader: R, hint: Option<u64>, meta: Meta, conflict: Conflict) -> Result<(), StoreRefusal> {
+    async fn put_inner<R: AsyncRead + Unpin>(&self, id: &str, mut reader: R, hint: Option<u64>, meta: Meta, conflict: Conflict, at_once: bool) -> Result<(), StoreRefusal> {
         let size_hint = hint.unwrap_or(0);
         if id.is_empty() {
             return refuse("not stored: the id is empty");
@@ -764,9 +775,9 @@ impl BlobStore {
         // R13: a guide or picture is expensive to fetch again, so its index is on disk before
         // the put returns and a crash cannot make the next start delete it. AI answers wait for
         // the 5 s flush.
-        // R14: a picture index is flushed at most once a second (a screen of pictures is dozens of
-        // puts); the 5 s maintenance tick writes what this skipped.
-        if self.kind == Kind::Guide || (self.kind == Kind::Picture && budget.flush_due(self.kind, crate::state::now_ms())) {
+        // R14: for pictures, and for pieces of guides, the index is flushed at most once a second (a screen
+        // of pictures is dozens of puts); the 5 s maintenance tick writes what this skipped.
+        if at_once || (self.kind != Kind::Ai && budget.flush_due(self.kind, crate::state::now_ms())) {
             if let Err(why) = budget.flush_kind(self.kind).await {
                 return refuse(format!("stored, but the {} index could not be written ({why}); it will be retried", self.kind.name()));
             }
@@ -1052,6 +1063,11 @@ mod tests {
         r.guide.put_bytes("g1", b"1", Meta::at(1)).await.unwrap();
         r.guide.put_bytes("g2", b"2", Meta::at(1)).await.unwrap();
         assert_eq!(listed("guide"), 2, "guides flush on every put");
+        r.guide.put_small("g3", b"3", Meta::at(1)).await.unwrap();
+        r.guide.put_small("g4", b"4", Meta::at(1)).await.unwrap();
+        assert_eq!(listed("guide"), 2, "but not one channel of a provider's hundreds");
+        r.budget.maintain(crate::state::now_ms()).await;
+        assert_eq!(listed("guide"), 4);
     }
 
     #[tokio::test]

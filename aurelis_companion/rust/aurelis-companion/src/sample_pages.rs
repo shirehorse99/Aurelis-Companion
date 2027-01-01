@@ -35,7 +35,7 @@ pub fn job(now: i64, label: &str, state: JobState, mins: i64, provider: Option<&
     }
 }
 
-fn a_busy_house(state: &AppState) -> PageView {
+pub fn a_busy_house(state: &AppState) -> PageView {
     state.set_pairing(true, Some("a1b2c3".into()), None);
     for name in ["Lounge", "Bedroom", "Box room", "Kitchen"] {
         state.see_device(name.into(), name.into(), None);
@@ -97,6 +97,16 @@ fn a_busy_house(state: &AppState) -> PageView {
         guide("ga16ecd493259a70326f5d0e4ea184d21", "Example TV", "parsed 33419 programmes in 1 s", 1_400, Some("error sending request: client error (Connect): tcp connect error: No route to host (os error 113)"), Some("the same login, over http")),
         guide("gc6ab87454dbdd28df8584fda193f69ac", "Second provider", "not parsed: needs 1290 MB free, 850 MB free", 12, None, None),
     ];
+    let read = |programmes: usize, channels: usize, ago: i64| crate::guide_pieces::Read { at: now - ago * MIN, programmes, channels, until: now + 7 * 1_440 * MIN };
+    let failed = |why: &str| Some(crate::guide_pieces::Trouble { at: now - 4 * MIN, why: why.into() });
+    v.pieces.aerials.insert("192.168.1.40".into(), crate::guide_pieces::Aerial {
+        name: "HDHomeRun CONNECT".into(), listings: Some(read(652, 120, 25)), tables: Some(read(9_812, 176, 47)),
+        tables_trouble: failed("a tuner is in use, and the guide waits until none is"), ..Default::default()
+    });
+    v.pieces.regions.insert(64_418, crate::guide_pieces::Region { name: "Wales".into(), days: (0..8).map(|d| (d * 86_400, read(4_342, 163, 300))).collect(), trouble: None });
+    v.pieces.channels.insert("gc6ab87454dbdd28df8584fda193f69ac".into(), crate::guide_pieces::Channels { held: (0..1_204).map(|n| (n, read(61, 1, 12))).collect(), trouble: None });
+    v.sources = [("hdhomerun", "HDHomeRun CONNECT"), ("xtream", "Example TV"), ("xtream", "Second provider"), ("emby", "Films at home"), ("cctv", "Drive"), ("unifi-protect", "Front door"), ("dahua", "Garage")]
+        .map(|(kind, name)| crate::sources_ui::Listed { kind: kind.into(), name: name.into() }).into();
     v.broadcasters.asked = true;
     v.broadcasters.radio_times = 31;
     v.broadcasters.fetched_ahead = 212;

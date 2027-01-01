@@ -2,6 +2,16 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.77 — 1 Jan 2027
+
+- **It keeps every guide the house uses, not only the guide files.** The aerial's own guide, Freeview's week ahead and the listings some providers give one channel at a time were read by every television for
+  itself. The Companion now reads each of them once and gives it to all.
+- **"TV guides" lists them all,** and says of every source without a guide why it has none, such as a camera or a library of films.
+- **It borrows an aerial tuner only when nobody needs one.** About once an hour, for up to a minute, when no tuner is in use and no recording from the aerial is about to begin. It gives
+  it back the moment somebody starts to watch. A box with one tuner is left alone.
+- **A website or provider that says no is left alone by the whole house** for some hours, and what is held goes on being used.
+- The televisions need the app of the same day. Older ones go on reading these guides for themselves, as before.
+
 ## 0.2.76 — 31 Dec 2026
 
 - **A television that joins a recording has a picture at once.** Some providers send ten seconds of a channel at a time, and a television that joined between two of them had to wait for the next. The Companion now

@@ -759,9 +759,92 @@ fn guide_trouble(why: &str) -> String {
     }
 }
 
+/// `a`, `a and b`, `a, b and c`.
+fn listed(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// A guide that is put together here from pieces: whose it is, what it holds, and how often it is read.
+struct PieceRow {
+    name: String,
+    of: String,
+    holds: String,
+    besides: String,
+    every: &'static str,
+    read_at: Option<i64>,
+    trouble: Option<String>,
+}
+
+fn piece_rows(view: &PageView) -> Vec<PieceRow> {
+    let (book, mut rows) = (&view.pieces, Vec::new());
+    let programmes = |n: usize| count(n, "programme", "programmes");
+    let on = |r: &crate::guide_pieces::Read| format!("{} on {}", programmes(r.programmes), count(r.channels, "channel", "channels"));
+    for a in book.aerials.values() {
+        let why = |t: &Option<crate::guide_pieces::Trouble>| t.as_ref().map(|t| t.why.clone());
+        rows.push(PieceRow {
+            name: if a.name.is_empty() { "HDHomeRun".into() } else { a.name.clone() },
+            of: "Read from the aerial while no tuner is in use".into(),
+            holds: a.tables.as_ref().map_or("Nothing heard yet".into(), on),
+            besides: a.listings.as_ref().map_or(String::new(), |r| format!("and {} from HDHomeRun's own listings", programmes(r.programmes))),
+            every: "About every hour",
+            read_at: a.tables.or(a.listings).map(|r| r.at),
+            trouble: why(&a.tables_trouble).or_else(|| why(&a.listings_trouble)),
+        });
+    }
+    let days: Vec<_> = book.regions.values().flat_map(|r| &r.days).collect();
+    if !book.regions.is_empty() {
+        let names: Vec<&str> = book.regions.values().map(|r| r.name.as_str()).filter(|n| !n.is_empty()).collect();
+        let most = book.regions.values().map(|r| r.days.len()).max().unwrap_or(0);
+        rows.push(PieceRow {
+            name: "Freeview, the week ahead".into(),
+            of: if names.is_empty() { String::new() } else { format!("For {}", listed(&names)) },
+            holds: if days.is_empty() { "Nothing held yet".into() } else { format!("{} over {}", programmes(days.iter().map(|(_, r)| r.programmes).sum()), count(most, "day", "days")) },
+            besides: String::new(),
+            every: "Twice a day",
+            read_at: days.iter().map(|(_, r)| r.at).max(),
+            trouble: book.regions.values().filter_map(|r| r.trouble.as_ref()).max_by_key(|t| t.at).map(|t| t.why.clone()),
+        });
+    }
+    for (id, c) in &book.channels {
+        let Some(guide) = view.guides.iter().find(|g| g.id == *id) else { continue };
+        rows.push(PieceRow {
+            name: if guide.name.is_empty() { id.chars().take(12).collect() } else { guide.name.clone() },
+            of: "One channel at a time, for what its guide file leaves out".into(),
+            holds: if c.held.is_empty() { "Nothing held yet".into() } else { format!("{} on {}", programmes(c.held.values().map(|r| r.programmes).sum()), count(c.held.len(), "channel", "channels")) },
+            besides: String::new(),
+            every: "As televisions ask",
+            read_at: c.held.values().map(|r| r.at).max(),
+            trouble: c.trouble.as_ref().map(|t| t.why.clone()),
+        });
+    }
+    rows
+}
+
+/// The household's sources that have no guide here, each with the reason (owner, 1 Jan 2027: "i notice that only two
+/// are stored but we have more sources than 2").
+fn without_a_guide(view: &PageView) -> Vec<String> {
+    let of = |kinds: &[&str]| -> Vec<&str> { view.sources.iter().filter(|s| kinds.contains(&s.kind.as_str())).map(|s| s.name.as_str()).collect() };
+    let are = |names: &[&str], one: &str, many: &str| (!names.is_empty()).then(|| format!("{} {}", listed(names), if names.len() == 1 { one } else { many }));
+    let registered = |name: &&str| view.guides.iter().any(|g| g.name == *name);
+    let to_come: Vec<&str> = of(&["xtream", "m3u", "enigma2", "stalker", "tvheadend", "xmltv"]).into_iter().filter(|n| !registered(n)).collect();
+    let aerials = if view.pieces.aerials.is_empty() { of(&["hdhomerun"]) } else { Vec::new() };
+    [
+        are(&aerials, "has a guide that is read here as soon as a television asks for it.", "have guides that are read here as soon as a television asks for them."),
+        are(&to_come, "has no guide file kept here. Each television gets its guide for itself.", "have no guide files kept here. Each television gets those guides for itself."),
+        are(&of(&["emby", "jellyfin", "plex"]), "is a library of films and series, which has no TV guide.", "are libraries of films and series, which have no TV guide."),
+        are(&of(&["cctv", "unifi-protect", "onvif", "hikvision", "dahua", "ring", "blink"]), "is a camera, which has no TV guide.", "are cameras, which have no TV guide."),
+        are(&of(&["local-media", "kodi", "coreelec"]), "plays your own files, which have no TV guide.", "play your own files, which have no TV guide."),
+    ].into_iter().flatten().collect()
+}
+
 fn guides(view: &PageView) -> String {
     let mut h = String::from("<h2 id=\"guides\">TV guides</h2>");
-    if view.guides.is_empty() {
+    let pieces = piece_rows(view);
+    if view.guides.is_empty() && pieces.is_empty() {
         h.push_str("<p>No guides are registered.</p>");
     } else {
         h.push_str("<table class=\"guides\"><thead><tr><th>Guide</th><th>What it holds</th><th>Checked</th></tr></thead><tbody>");
@@ -776,7 +859,16 @@ fn guides(view: &PageView) -> String {
                 &trouble, 3,
             ));
         }
+        for r in pieces {
+            let meta = |t: &str| if t.is_empty() { String::new() } else { format!("<div class=\"meta\">{}</div>", escape(t)) };
+            let read = r.read_at.map(|at| format!("<div class=\"meta\">Last read {}</div>", age_of(view.now_ms, at))).unwrap_or_default();
+            let trouble = r.trouble.map(|why| format!("The last try failed: {}{}", guide_trouble(&why), if r.read_at.is_some() { " What is held stays in use." } else { "" })).unwrap_or_default();
+            h.push_str(&with_note(&format!("<td>{}{}</td><td>{}{}</td><td>{}{read}</td>", escape(&r.name), meta(&r.of), escape(&r.holds), meta(&r.besides), r.every), &trouble, 3));
+        }
         h.push_str("</tbody></table>");
+    }
+    for line in without_a_guide(view) {
+        h.push_str(&format!("<p class=\"meta\">{}</p>", escape(&line)));
     }
     h.push_str(&format!(
         "<p class=\"meta\">{} on the household's list, {} of them changed here. <a href=\"lineup\">Open the channel editor</a></p>",
@@ -962,6 +1054,31 @@ mod tests {
         assert!(html.contains("<li>Records programmes</li>"));
         assert!(!html.contains("Shared live streams"), "none is the usual state, so it takes no room");
         assert!(html.contains("<section data-live=\"relays\" class=\"card\"></section>"), "but the script has somewhere to put one");
+    }
+
+    /// 1 Jan 2027: "i notice that only two are stored but we have more sources than 2".
+    #[test]
+    fn every_source_has_its_guide_listed_or_the_reason_it_has_none() {
+        let s = test_state(test_config());
+        let mut view = crate::sample_pages::a_busy_house(&s);
+        let html = guides(&view);
+        for said in [
+            "9,812 programmes on 176 channels", "and 652 programmes from HDHomeRun&#39;s own listings", "The last try failed: a tuner is in use, and the guide waits until none is. What is held stays in use.",
+            "For Wales", "34,736 programmes over 8 days", "73,444 programmes on 1,204 channels",
+            "Films at home is a library of films and series, which has no TV guide.", "Drive, Front door and Garage are cameras, which have no TV guide.",
+        ] {
+            assert!(html.contains(said), "{said}\n{html}");
+        }
+        assert!(!html.contains("192.168"), "where the tuner is helps nobody here");
+        for source in &view.sources {
+            assert!(html.contains(&source.name), "{} is not accounted for", source.name);
+        }
+        // Before anything has been read, the same house: nothing is left out, and nothing is said to be held.
+        (view.guides, view.pieces) = Default::default();
+        let html = guides(&view);
+        assert!(html.contains("HDHomeRun CONNECT has a guide that is read here as soon as a television asks for it."), "{html}");
+        assert!(html.contains("Example TV and Second provider have no guide files kept here. Each television gets those guides for itself."), "{html}");
+        assert!(html.contains("No guides are registered.") && !html.contains("<table"));
     }
 
     #[test]
