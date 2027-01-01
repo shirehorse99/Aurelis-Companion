@@ -156,6 +156,7 @@ async fn writes_sample_pages() {
         .map(|(i, (name, group))| json!({ "id": format!("ch{i}"), "epgId": (i == 1).then_some("bbc2.uk"), "name": name, "countryCode": "GB", "aurelisCategory": group, "channelNumber": 101 + i, "sportsExtraGroup": if *group == "SPORT_EXTRA" { Some("Darts") } else { None } }))
         .collect();
     state.lineup.report_channels(serde_json::from_value(json!(channels)).unwrap()).unwrap();
+    crate::lineup::sample_to_sort(&state.lineup);
     let busy = a_busy_house(&state);
     let mut xml = String::from("<tv>");
     for (id, name, titles) in [("bbc1.uk", "BBC One", ["Bargain Hunt", "BBC News at One"]), ("BBCOne.london", "BBC One London HD", ["Bargain Hunt", "BBC News at One"]), ("bbc2.uk", "BBC Two", ["Politics Live", "Impossible"]), ("itv1.uk", "ITV1", ["This Morning", "Loose Women"]), ("c4.uk", "Channel 4", ["Countdown", "A Place in the Sun"])] {
@@ -180,6 +181,7 @@ async fn writes_sample_pages() {
         ("network.html", status_page::render(&busy, false)),
         ("new.html", status_page::render(&new.page_view(), true)),
         ("lineup", crate::lineup_tv::render(&busy, &state.lineup, true, &crate::lineup_tv::page_query(""))),
+        ("to-sort", crate::lineup_tv::render(&busy, &state.lineup, true, &crate::lineup_tv::page_query("list=to-sort"))),
         ("table", status_page::render_lineup(&busy, &state.lineup, true, &table)),
         ("sports-extra", crate::sports_extra_page::render(&busy, &state.lineup, true, "SPORT_EXTRA")),
         ("diagnostics", crate::diagnostics_page::render(&crate::diagnostics::run_diagnostics(&state, &state.diagnostics).await, &state.dvr.list())),
@@ -192,4 +194,26 @@ async fn writes_sample_pages() {
     }
     std::fs::create_dir_all(folder.join("ui")).unwrap();
     std::fs::write(folder.join("ui/guide_channels"), guide_list).unwrap();
+}
+
+/// The Channels page to click about in: `SERVE_PAGES=8799 cargo test -p aurelis-companion serves_a_made_up_house -- --ignored`,
+/// then open http://127.0.0.1:8799/lineup. `LINEUP=<file>` takes the channels from a `/v1/lineup/channels` answer
+/// instead. Nothing leaves this computer and no television hears of it. Stops after ten minutes.
+#[tokio::test]
+#[ignore = "serves pages to try; name a port in SERVE_PAGES"]
+async fn serves_a_made_up_house() {
+    let Some(port) = std::env::var("SERVE_PAGES").ok().and_then(|p| p.parse::<u16>().ok()) else { return };
+    let dir = crate::household::TempDir::new();
+    let mut config = test_config();
+    config.data_dir = dir.0.clone();
+    let state = Arc::new(test_state(config));
+    let channels = std::env::var_os("LINEUP").map_or_else(
+        || json!([{ "id": "bbc1", "name": "BBC One", "countryCode": "GB", "aurelisCategory": "ENTERTAINMENT" }, { "id": "news", "name": "Sky News", "countryCode": "GB", "aurelisCategory": "NEWS" }]),
+        |file| serde_json::from_slice::<serde_json::Value>(&std::fs::read(file).unwrap()).unwrap()["channels"].take(),
+    );
+    state.lineup.report_channels(serde_json::from_value(channels).unwrap()).unwrap();
+    crate::lineup::sample_to_sort(&state.lineup);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let served = axum::serve(listener, crate::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(600), async { served.await }).await;
 }

@@ -118,3 +118,34 @@ body.saving .tv-list { opacity: .7; pointer-events: none; }
 .category-settings form { display: grid; gap: .75rem; }
 .category-settings h2 { margin: 0; }
 .category-settings-actions { display: flex; justify-content: end; gap: .5rem; }
+
+/* The list to sort: above the groups and set off from them, because it is not one. */
+.sort-row { margin-bottom: .35rem; padding-bottom: .35rem; border-bottom: 1px solid var(--border); border-radius: 0; }
+.sort-tools { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.sort-tools select, .sort-tools button { font: inherit; max-width: 13rem; padding: .4rem .55rem; border-radius: .4rem; border: 1px solid var(--border); background: var(--field); color: var(--text); }
+.sort-tools button { cursor: pointer; }
+.sort-tools button:disabled { opacity: .45; cursor: default; }
+.sort-tools button.btn-save:not(:disabled) { background: color-mix(in srgb, var(--accent) 30%, var(--card)); border-color: var(--accent); font-weight: 600; }
+.sort-all, .sort-pick { display: flex; align-items: center; gap: .6rem; cursor: pointer; }
+.sort-all { min-width: 9rem; }
+.sort-pick { flex: 1; min-width: 14rem; }
+.sort-pick input, .sort-all input { width: 1.15rem; height: 1.15rem; flex: none; accent-color: var(--accent); }
+.sort-cc { min-width: 1.8rem; color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.sort-name { font-weight: 600; min-width: 0; overflow-wrap: break-word; }
+.sort-head { display: flex; align-items: baseline; gap: .5rem; padding: .6rem .6rem .3rem; border-top: 1px solid var(--border); background: var(--surface); }
+.sort-head:first-child { border-top: 0; border-radius: .5rem .5rem 0 0; }
+.sort-head h3 { margin: 0; font-size: 1rem; }
+#sort-list .ch-meta { align-items: center; gap: .5rem; color: var(--muted); font-size: .85rem; }
+.linkish { font: inherit; min-height: 0; padding: .15rem 0; border: 0; background: none; color: inherit; text-decoration: underline dotted; cursor: pointer; }
+.linkish:hover { color: var(--text); }
+@media (max-width: 52rem) {
+    #sort-list .tv-row { flex-wrap: wrap; }
+    .sort-pick { flex-basis: 100%; min-width: 0; }
+    /* The bar stays in view down the list: it is what the ticks are for. */
+    #sort-view .tv-head { display: contents; }
+    #sort-view .tab-tools { margin: .5rem 0; }
+    .sort-tools { position: sticky; top: 5rem; z-index: 3; padding: .5rem 0; background: var(--surface); border-bottom: 1px solid var(--border); }
+    .sort-tools select { flex: 1 1 45%; min-width: 0; max-width: none; order: -1; }
+    .sort-tools button { flex: none; }
+    .sort-all { flex: 1 1 6rem; min-width: 6rem; }
+}

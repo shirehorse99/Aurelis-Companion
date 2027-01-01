@@ -639,7 +639,9 @@ pub fn dial_category_key(category: &str) -> Option<String> {
     if crate::household_groups::is_household_key(category) {
         return Some(category.to_owned());
     }
-    AURELIS_GROUPS.iter().find(|&&(_, label)| tab_category(label) == category || label == category).map(|&(k, _)| k.to_owned())
+    // Its own label, and no other drawn in the same tab: Local is listed first, and with it standing
+    // for Entertainment no folder of Entertainment's ever had its country.
+    AURELIS_GROUPS.iter().find(|&&(_, label)| label == category).map(|&(k, _)| k.to_owned())
 }
 
 /// The dial-group category a channel is listed under ("Sports Extra", "HC_3").
@@ -715,6 +717,11 @@ fn projected_channel_dial(
 
 #[path = "lineup_groups.rs"]
 mod groups;
+#[path = "lineup_to_sort.rs"]
+mod to_sort;
+pub use to_sort::{Destination, Moved, ToSortCount};
+#[cfg(test)]
+pub(crate) use to_sort::tests::sample_to_sort;
 
 pub struct LineupStore {
     dir: PathBuf,
@@ -730,6 +737,8 @@ pub struct LineupStore {
     country_order: Mutex<Vec<String>>,
     /// The household's own categories and folders (see [`crate::household_groups`]).
     groups: Mutex<crate::household_groups::HouseholdGroups>,
+    /// The channels this house has had, so that a new one can be told (see [`to_sort`]).
+    seen: Mutex<to_sort::Seen>,
     wall: WallClock,
 }
 
@@ -984,8 +993,10 @@ impl LineupStore {
                     }
                 }
             }
-            Mutex::new(map)
+            map
         };
+        let seen = Mutex::new(to_sort::Seen::load(&dir, &channels));
+        let channels = Mutex::new(channels);
 
         let store = Self {
             dir,
@@ -1001,6 +1012,7 @@ impl LineupStore {
                     .unwrap_or_default(),
             ),
             groups: Mutex::new(crate::household_groups::HouseholdGroups::load(&dir_for_order)),
+            seen,
             wall,
         };
         store.renumber_sports_extra_once();
@@ -1441,6 +1453,7 @@ impl LineupStore {
     pub fn report_channels_from(&self, channels: Vec<ChannelSummary>, reporter: Option<&str>) -> Result<usize, String> {
         let now = (self.wall)();
         let mut lock = self.channels.lock().unwrap();
+        let held: HashSet<String> = lock.keys().cloned().collect();
         let mut updated = 0;
         let mut seen = std::collections::HashSet::new();
         for mut ch in channels {
@@ -1492,6 +1505,7 @@ impl LineupStore {
         if dropped > 0 {
             eprintln!("lineup: {dropped} channels no television has reported for 21 days left the editor");
         }
+        self.note_new_channels(&lock, &held, reporter);
         self.persist_channels(&lock)?;
         Ok(updated)
     }
@@ -2112,24 +2126,32 @@ impl LineupStore {
             }
         }
 
-        // Validate that country/group moves did not create duplicate dial numbers within a DialGroup.
+        // A country or group move must not put a channel on a dial number another one has. Only what
+        // is being moved is looked at, and twins share a number: two televisions' ids of one channel
+        // held the same number in 42 places of the household's list, and every move was refused for it.
         if matches!(req.action, BulkAction::SetCountry(_) | BulkAction::SetGroup { .. }) {
-            let mut seen_dials: HashMap<(DialGroup, i32), String> = HashMap::new();
-            let all_ids: BTreeSet<&String> = channels.keys().chain(updated.keys()).collect();
-            for id in all_ids {
+            let name_of = |id: &String| updated.get(id).and_then(|r| r.display_name.as_deref())
+                .or_else(|| channels.get(id).map(|c| c.name.as_str())).unwrap_or(id).to_owned();
+            let mut on_dial: HashMap<(DialGroup, i32), Vec<&String>> = HashMap::new();
+            for id in channels.keys().chain(updated.keys().filter(|id| !channels.contains_key(*id))) {
                 let (group, num) = projected_channel_dial(channels.get(id), updated.get(id), &household);
                 if let Some(number) = num {
-                    if let Some(other_id) = seen_dials.insert((group.clone(), number), id.clone()) {
-                        let name_a = updated.get(&other_id).and_then(|r| r.display_name.as_deref())
-                            .or_else(|| channels.get(&other_id).map(|c| c.name.as_str()))
-                            .unwrap_or(&other_id);
-                        let name_b = updated.get(id).and_then(|r| r.display_name.as_deref())
-                            .or_else(|| channels.get(id).map(|c| c.name.as_str()))
-                            .unwrap_or(id);
-                        return Err(format!(
-                            "Bulk move would assign dial {number} to both {name_a} and {name_b} in {group}. Clear or change one dial number first."
-                        ));
-                    }
+                    on_dial.entry((group, number)).or_default().push(id);
+                }
+            }
+            for id in &unique_ids {
+                let now_on = projected_channel_dial(channels.get(id), updated.get(id), &household);
+                if now_on == projected_channel_dial(channels.get(id), overrides.get(id), &household) {
+                    continue;
+                }
+                let (group, Some(number)) = now_on else { continue };
+                let (name_a, key) = (name_of(id), twin_name_key(&name_of(id)));
+                let other = on_dial.get(&(group.clone(), number)).into_iter().flatten()
+                    .filter(|other| **other != id).map(|other| name_of(other)).find(|name| twin_name_key(name) != key);
+                if let Some(name_b) = other {
+                    return Err(format!(
+                        "Bulk move would assign dial {number} to both {name_a} and {name_b} in {group}. Clear or change one dial number first."
+                    ));
                 }
             }
         }

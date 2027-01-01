@@ -1379,6 +1379,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/ui/dvr_delete", post(ui_dvr_delete))
         .route("/ui/box_recording", post(ui_box_recording))
         .route("/ui/tab", get(lineup_tv::get_tab))
+        .route("/ui/to_sort", get(lineup_tv::get_to_sort).post(lineup_tv::post_to_sort).layer(DefaultBodyLimit::max(1024 * 1024)))
         .route("/ui/tab_order", post(lineup_tv::post_order).layer(DefaultBodyLimit::max(1024 * 1024)))
         .route("/ui/tab_sort", post(lineup_tv::post_sort))
         .route("/ui/country_order", post(lineup_tv::post_country_order))

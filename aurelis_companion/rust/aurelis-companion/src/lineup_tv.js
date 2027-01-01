@@ -5,6 +5,8 @@
   const editor = BOOT.editor;
   let data = BOOT.data;
   let busy = false;
+  // The list of channels to sort is on the page in place of a group.
+  let sorting = !!BOOT.toSort;
   const $ = (id) => document.getElementById(id);
   const el = (tag, attrs, ...kids) => {
     const n = document.createElement(tag);
@@ -49,12 +51,13 @@
       if (!resp.ok || !answer || answer.ok === false) {
         const why = (answer && answer.reason) || ("The Companion answered HTTP " + resp.status + ".");
         toast("Not saved: " + why, true);
-        await reload();
+        await (sorting ? openToSort() : reload());
         return;
       }
-      data = answer;
-      draw();
+      if (sorting && !answer.toSort) await openToSort();
+      else show(answer);
       if (answer.message) toast(answer.message);
+      return true;
     } catch (e) {
       toast("Could not reach the Companion: " + e.message, true);
     } finally {
@@ -63,7 +66,23 @@
     }
   }
 
+  // The list to sort comes without a group, so the one behind it is kept.
+  function show(answer) {
+    data = answer.toSort ? Object.assign({}, data, answer) : answer;
+    if (answer.toSort) toSort.set(answer.toSort);
+    draw();
+  }
+
+  async function openToSort() {
+    const resp = await fetch("ui/to_sort", { credentials: "same-origin" });
+    const answer = await resp.json();
+    sorting = true;
+    show(answer);
+    history.replaceState(null, "", "lineup?list=to-sort");
+  }
+
   async function reload(t) {
+    sorting = false;
     const ref = tabRef(t);
     const q = new URLSearchParams(ref).toString();
     const resp = await fetch("ui/tab?" + q, { credentials: "same-origin" });
@@ -210,7 +229,7 @@
     };
     const country = (data.tab && data.tab.country) || countries[0] || "GB";
     const here = data.tabs.filter((t) => t.country === country);
-    const isActive = (key, folder) => data.tab && data.tab.group === key && (data.tab.folder || "") === (folder || "");
+    const isActive = (key, folder) => !sorting && data.tab && data.tab.group === key && (data.tab.folder || "") === (folder || "");
     const open = (key, folder) => reload(folder ? { country, group: key, folder } : { country, group: key });
     const keys = [...new Set(here.map((t) => t.group))];
     if (!keys.includes("SPORT_EXTRA") && householdFolders("SPORT_EXTRA", country).length) {
@@ -219,8 +238,13 @@
     }
     for (const c of household().categories) if (!keys.includes(c.key) && listedIn(c, country)) keys.push(c.key);
 
-    const items = [];
-    const options = [];
+    const waiting = data.toSortCount || { new: 0, ungrouped: 0 };
+    const unsorted = waiting.new + waiting.ungrouped;
+    const items = [el("div", { class: "group-row sort-row" + (sorting ? " active" : "") },
+      el("button", { type: "button", class: "group-item" + (sorting ? " active" : ""), "aria-current": sorting ? "true" : false, onclick: openToSort,
+        title: "New channels, and channels in no group, to be put in the right one" },
+        el("span", { text: "To sort" }), el("span", { class: "count", text: (waiting.new ? waiting.new + " new of " : "") + unsorted })))];
+    const options = [el("option", { value: "to-sort", selected: sorting, text: "To sort (" + unsorted + ")" })];
     const tool = (label, title, fn, disabled = false) => el("button", { type: "button", class: "mv small tool", title, "aria-label": title, disabled, onclick: (e) => { e.stopPropagation(); fn(); } }, label);
     const savedOrder = household().category_order?.[country] || [];
     const rank = new Map(savedOrder.map((category, index) => [category, index]));
@@ -235,7 +259,7 @@
       }, index === -1 || index + direction < 0 || index + direction >= keys.length);
       return [button(-1, "↑", "up"), button(1, "↓", "down")];
     };
-    $("category-order-mobile").replaceChildren(...(editor && data.tab ? reorderButtons(data.tab.group) : []));
+    $("category-order-mobile").replaceChildren(...(editor && data.tab && !sorting ? reorderButtons(data.tab.group) : []));
     for (const key of keys) {
       const tabs = here.filter((t) => t.group === key);
       const root = tabs.find((t) => !t.folder);
@@ -356,11 +380,11 @@
     $("groups").replaceChildren(...items);
     const gsel = $("group-select");
     gsel.replaceChildren(...options);
-    gsel.onchange = () => { const [key, folder] = JSON.parse(gsel.value); open(key, folder); };
+    gsel.onchange = () => { if (gsel.value === "to-sort") { openToSort(); return; } const [key, folder] = JSON.parse(gsel.value); open(key, folder); };
   }
 
   // Every category and folder a channel can be moved to, from the live list.
-  function moveOptions() {
+  function moveOptions(country = data.tab?.country) {
     const out = [];
     const keys = BOOT.groups.map((g) => g.key).filter((k) => k !== "HIDDEN");
     keys.splice(keys.indexOf("SPORT") + 1, 0, "SPORT_EXTRA");
@@ -369,7 +393,6 @@
     for (const key of keys) {
       const label = categoryLabel(key);
       if (key !== "SPORT_EXTRA") out.push(el("option", { value: key, text: label }));
-      const country = data.tab?.country;
       let folders = householdFolders(key, country);
       if (key === "SPORT_EXTRA") {
         const reported = data.tabs.filter((t) => t.group === key && t.country === country && t.folder).map((t) => t.folder);
@@ -600,8 +623,17 @@
     list.classList.toggle("filtered", !!find);
   }
 
+  const toSort = makeToSort({
+    el, editor, moveOptions, save: call,
+    placeName: (key, folder) => categoryLabel(key) + (folder ? " / " + folderLabel(folder) : ""),
+  });
+  if (BOOT.toSort) toSort.set(BOOT.toSort);
+
   function draw() {
     drawPickers();
+    $("sort-view").hidden = !sorting;
+    $("tab-view").hidden = sorting;
+    if (sorting) { toSort.draw(); return; }
     drawStatus();
     drawList();
   }

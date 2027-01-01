@@ -879,7 +879,19 @@ fn guides(view: &PageView) -> String {
         "<p class=\"meta\">{} on the household's list, {} of them changed here. <a href=\"lineup\">Open the channel editor</a></p>",
         count(view.lineup_channels_count, "channel", "channels"), grouped(view.lineup_overrides_count as u64),
     ));
+    h.push_str(&to_sort_line(view.lineup_to_sort));
     h
+}
+
+/// The channels waiting to be put in a group; nothing when there are none.
+fn to_sort_line(waiting: crate::lineup::ToSortCount) -> String {
+    let new = (waiting.new > 0).then(|| count(waiting.new, "new channel", "new channels"));
+    let rest = (waiting.ungrouped > 0).then(|| format!("{} in no group", count(waiting.ungrouped, "channel", "channels")));
+    let what: Vec<String> = new.into_iter().chain(rest).collect();
+    if what.is_empty() {
+        return String::new();
+    }
+    format!("<p class=\"meta\">{}. <a href=\"lineup?list=to-sort\">Sort them</a></p>", what.join(" and "))
 }
 
 fn pictures(view: &PageView) -> String {

@@ -2,6 +2,17 @@
 
 Newest first. Home Assistant shows this on the add-on's page and when an update is offered.
 
+## 0.2.80 — 1 Jan 2027
+
+- **Channels to sort, in a list of their own.** "To sort" is at the top of the groups on the Channels page. It holds the channels that are new to your house, and any that are in no group or have no country. Tick one, several or
+  all of them, choose a category, a folder or a country, and press Move. Shift picks a run of them, and pressing a provider's category lists only its channels.
+- **Right where it is? Say so,** with "Leave where they are", and it goes off the list and does not come back.
+- **The list is only on this page.** Until you move a channel, the televisions keep it where they put it. Everything you have today counts as known, so the list starts with what is in no group. The Overview page says when
+  something is waiting.
+- **Channels moved from the list go to the end of a group you have put in order,** with the next number, and a group you have not ordered stays in its own order.
+- **Moving channels in the Spreadsheet works again.** When two televisions listed the same channel under one number, every move of several channels was refused, whichever they were.
+- **A folder in Entertainment keeps to its country.** A country given to one had no effect.
+
 ## 0.2.79 — 1 Jan 2027
 
 - **A channel's own trailers come out with the adverts.** They were left in, because they run for no fixed length as adverts do. The Companion now listens for what comes round again in the same file, such as the sponsor's clip at each

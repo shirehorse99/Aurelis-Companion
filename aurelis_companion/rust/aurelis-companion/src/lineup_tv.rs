@@ -74,9 +74,98 @@ fn tab_json(store: &LineupStore, tab: &TabRef) -> Value {
             "tab": view.tab,
             "channels": view.channels.iter().map(|ch| channel_json(ch, &view, store.get_override(&ch.id).and_then(|row| row.epg_id))).collect::<Vec<_>>(),
             "tabs": tabs,
+            "toSortCount": store.to_sort_count(),
         }),
-        None => json!({ "ok": true, "household": store.household_groups(), "countryOrder": store.country_order(), "tab": null, "channels": [], "tabs": tabs }),
+        None => json!({ "ok": true, "household": store.household_groups(), "countryOrder": store.country_order(), "tab": null, "channels": [], "tabs": tabs, "toSortCount": store.to_sort_count() }),
     }
+}
+
+/// The list of channels to sort, with what the side list needs to stay current.
+fn to_sort_json(store: &LineupStore) -> Value {
+    let rows = store.to_sort();
+    json!({
+        "ok": true,
+        "household": store.household_groups(),
+        "countryOrder": store.country_order(),
+        "tabs": store.tabs(),
+        "toSortCount": lineup::ToSortCount::of(&rows),
+        "toSort": rows,
+    })
+}
+
+pub async fn get_to_sort(State(state): State<Arc<AppState>>) -> Response {
+    reply(StatusCode::OK, to_sort_json(&state.lineup))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToSortRequest {
+    /// `move`, or `leave`: they are right where they are.
+    action: String,
+    ids: Vec<String>,
+    /// "NEWS", "HC_3", or either with a folder ("NEWS::Rolling"); "" keeps the group.
+    #[serde(default)]
+    move_to_group: String,
+    /// "" keeps each channel's own.
+    #[serde(default)]
+    country_code: String,
+}
+
+/// What is done to the ticked channels of the list to sort, in one write.
+pub async fn post_to_sort(
+    State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = guard(peer, &headers) { return resp; }
+    let req: ToSortRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(e) => return refuse(format!("Unreadable request: {e}")),
+    };
+    let store = &state.lineup;
+    let named = |n: usize| if n == 1 { store.channel_display_name(&req.ids[0]) } else { format!("{n} channels") };
+    let done = match req.action.as_str() {
+        "leave" => store.leave_in_place(&req.ids).map(|n| format!("{} {} where {}.", named(n), if n == 1 { "stays" } else { "stay" }, if n == 1 { "it is" } else { "they are" })),
+        "move" => move_to_sort(store, &req).map(|(moved, place)| {
+            let gone = match moved.gone {
+                0 => String::new(),
+                1 => " One more has gone from every television.".to_owned(),
+                n => format!(" {n} more have gone from every television."),
+            };
+            format!("Moved {} to {place}.{gone}", named(moved.moved))
+        }),
+        other => Err(format!("Unknown action '{other}'.")),
+    };
+    match done {
+        Ok(message) => {
+            state.push_job(&format!("lineup: {message}"));
+            let mut body = to_sort_json(store);
+            body["message"] = Value::String(message);
+            reply(StatusCode::OK, body)
+        }
+        Err(e) => refuse(e),
+    }
+}
+
+fn move_to_sort(store: &LineupStore, req: &ToSortRequest) -> Result<(lineup::Moved, String), String> {
+    let (group, country) = (req.move_to_group.trim(), req.country_code.trim());
+    if !country.is_empty() && !(country.len() == 2 && country.chars().all(|c| c.is_ascii_alphabetic())) {
+        return Err("Enter a two-letter country code, such as GB.".into());
+    }
+    let (key, folder) = group.split_once("::").map_or((group, None), |(key, folder)| (key, Some(folder.to_owned())));
+    let category = if group.is_empty() { None } else { Some(lineup::folder_category_key(key).ok_or("Choose a group from the list.")?) };
+    let country = (!country.is_empty()).then(|| lineup::dial_country(Some(country)));
+    let mut place = Vec::new();
+    if let Some(key) = &category {
+        place.push(store.household_groups().label(key).unwrap_or_default());
+    }
+    place.extend(folder.as_deref().map(|f| f.replace("::", " / ")));
+    let mut place = place.join(" / ");
+    if let Some(country) = &country {
+        place = if place.is_empty() { country.clone() } else { format!("{place} in {country}") };
+    }
+    store.file_channels(&req.ids, &lineup::Destination { category, folder, country }).map(|moved| (moved, place))
 }
 
 #[derive(Deserialize)]
@@ -527,6 +616,9 @@ pub struct PageQuery {
     pub group: Option<String>,
     #[serde(default)]
     pub folder: Option<String>,
+    /// `list=to-sort`: the channels to sort, in place of a tab.
+    #[serde(default)]
+    pub to_sort: bool,
 }
 
 pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, query: &PageQuery) -> String {
@@ -540,12 +632,15 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
         .or(tabs.first());
     let initial = match first {
         Some(t) => tab_json(store, &TabRef { country: t.country.clone(), group: t.group.to_string(), folder: t.folder.clone() }),
-        None => json!({ "ok": true, "tab": null, "channels": [], "tabs": tabs }),
+        None => json!({ "ok": true, "tab": null, "channels": [], "tabs": tabs, "toSortCount": store.to_sort_count() }),
     };
     let groups: Vec<Value> = lineup::AURELIS_GROUPS.iter()
         .filter(|(key, _)| *key != "SPORT_EXTRA")
         .map(|(key, label)| json!({ "key": key, "label": label })).collect();
-    let boot = json!({ "editor": editor, "data": initial, "groups": groups });
+    let mut boot = json!({ "editor": editor, "data": initial, "groups": groups });
+    if query.to_sort {
+        boot["toSort"] = json!(store.to_sort());
+    }
 
     let mut sync = String::new();
     let mut devices: Vec<_> = view.devices.iter().collect();
@@ -575,6 +670,7 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
     h.push_str("</aside>");
     // Right: the group as a television draws it.
     h.push_str("<section class=\"tv-main\">");
+    h.push_str("<div id=\"sort-view\" hidden></div><div id=\"tab-view\">");
     h.push_str("<div class=\"tv-head\"><div id=\"tab-status\" class=\"tab-status\"></div>");
     if editor {
         h.push_str("<div id=\"tab-tools\" class=\"tab-tools\"><input id=\"find\" type=\"search\" placeholder=\"Find in this group\" aria-label=\"Find in this group\"><select id=\"group-action\" aria-label=\"Re-order this group\"><option value=\"\">Re-order this group…</option><option value=\"name\">Sort A to Z</option><option value=\"provider\">Sort by provider number</option><option value=\"release\">Hand back to automatic order</option></select></div>");
@@ -586,13 +682,14 @@ pub fn render(view: &crate::state::PageView, store: &LineupStore, editor: bool, 
     if editor {
         h.push_str("<p class=\"job-meta hint\">Drag a channel or use ▲ ▼. ⋯ (or the name) opens a channel: rename, choose its TV guide, hide, move group, dial number, to top or bottom. Every change saves at once.</p>");
     }
-    h.push_str("</section></div><div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div></main>");
+    h.push_str("</div></section></div><div id=\"toast\" class=\"toast\" role=\"status\" aria-live=\"polite\"></div></main>");
     h.push_str("<script>const BOOT=");
     // Inside <script>, a "</" in data would end the element early.
     h.push_str(&script_json(&boot));
     h.push_str(";</script><script>");
     h.push_str(include_str!("country_select.js"));
     h.push_str(include_str!("guide_pick.js"));
+    h.push_str(include_str!("to_sort.js"));
     h.push_str(include_str!("lineup_tv.js"));
     h.push_str("</script></body></html>");
     h
@@ -634,6 +731,7 @@ pub fn page_query(raw: &str) -> PageQuery {
         country: map.get("country").cloned().filter(|v| !v.is_empty()),
         group: map.get("group").cloned().filter(|v| !v.is_empty()),
         folder: map.get("folder").cloned().filter(|v| !v.is_empty()),
+        to_sort: map.get("list").is_some_and(|v| v == "to-sort"),
     }
 }
 
